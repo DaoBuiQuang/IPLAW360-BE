@@ -38,7 +38,7 @@ router.post("/application_sd_nh_vn/add", authenticateUser, authorizeRoles("admin
  *       200:
  *         description: Lấy danh sách thành công
  */
-router.post("/application_sd_nh_vn/list", authenticateUser, authorizeRoles("admin", "staff"), getAllApplicationSD_VN);
+router.post("/application_sd_nh_vn/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getAllApplicationSD_VN);
 
 /**
  * @swagger
@@ -52,8 +52,8 @@ router.post("/application_sd_nh_vn/list", authenticateUser, authorizeRoles("admi
  *       200:
  *         description: Lấy chi tiết thành công
  */
-router.post("/application_sd_nh_vn/detail", authenticateUser, authorizeRoles("admin", "staff"), getApplicationSD_VNDetail);
-router.get("/application_sd_nh_vn/detail/:id", authenticateUser, authorizeRoles("admin", "staff"), getApplicationSD_VNDetail);
+router.post("/application_sd_nh_vn/detail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplicationSD_VNDetail);
+router.get("/application_sd_nh_vn/detail/:id", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplicationSD_VNDetail);
 
 /**
  * @swagger

@@ -127,6 +127,28 @@ export const DonCQSH_KH = sequelize.define(
             allowNull: false,
             defaultValue: false,
         },
+        khongTheoDuoiDonGoc: {
+            type: DataTypes.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: "Kịch bản A: Đánh dấu đơn gốc không còn theo đuổi / ngừng theo đuổi",
+        },
+        khongCoDonGocIPAC: {
+            type: DataTypes.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: "Kịch bản B: Không có đơn đăng ký gốc do IPAC quản lý (duyệt không sinh đơn mới)",
+        },
+        soQuyetDinh: {
+            type: DataTypes.STRING(100),
+            allowNull: true,
+            comment: "Số quyết định chấp thuận hoặc quyết định từ chối của Cục SHTT",
+        },
+        ngayQuyetDinh: {
+            type: DataTypes.DATEONLY,
+            allowNull: true,
+            comment: "Ngày quyết định chấp thuận hoặc quyết định từ chối của Cục SHTT",
+        },
     },
     {
         timestamps: true,

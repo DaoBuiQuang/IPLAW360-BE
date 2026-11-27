@@ -26,6 +26,8 @@ import { Op, literal, fn, col } from "sequelize";
 
 const VALID_LOAI_THAY_DOI = new Set(["CHUYEN_NHUONG", "THUA_KE_KE_THUA"]);
 
+const parseBoolFlag = (val) => val === true || val === "true" || val === 1 || val === "1";
+
 const normalizeLoaiThayDoi = (v) => {
     const s = String(v || "").trim().toUpperCase();
     return VALID_LOAI_THAY_DOI.has(s) ? s : "CHUYEN_NHUONG";
@@ -37,6 +39,9 @@ const normalizeOptionalSoDon = (val) => {
     const trimmed = String(val).trim();
     return trimmed === "" ? null : trimmed;
 };
+
+const normalizeOptionalText = normalizeOptionalSoDon;
+const normalizeOptionalDate = normalizeOptionalSoDon;
 
 // Helper sinh mã đơn đăng ký mới
 const generateMaDonDangKy = (maHoSo) => {
@@ -149,6 +154,42 @@ export const approveDonCQSH_VN = async (record, payload = {}, transaction) => {
         record.ngayGhiNhanCQ ||
         todayVN();
 
+    const isKhongCoDonGocIPAC =
+        payload.khongCoDonGocIPAC !== undefined
+            ? parseBoolFlag(payload.khongCoDonGocIPAC)
+            : Boolean(record.khongCoDonGocIPAC);
+    const isKhongTheoDuoiDonGoc =
+        payload.khongTheoDuoiDonGoc !== undefined
+            ? parseBoolFlag(payload.khongTheoDuoiDonGoc)
+            : Boolean(record.khongTheoDuoiDonGoc);
+
+    const incomingSoQD = normalizeOptionalText(payload.soQuyetDinh);
+    const resolvedSoQuyetDinh = incomingSoQD !== undefined ? incomingSoQD : (record.soQuyetDinh ?? null);
+    const incomingNgayQD = normalizeOptionalDate(payload.ngayQuyetDinh);
+    const resolvedNgayQuyetDinh = incomingNgayQD !== undefined ? incomingNgayQD : (record.ngayQuyetDinh ?? null);
+
+    // Kịch bản B: Không có đơn đăng ký gốc do IPAC quản lý -> KHÔNG sinh DonDangKy mới, KHÔNG đóng băng donCu
+    if (isKhongCoDonGocIPAC) {
+        await record.update(
+            {
+                maDonDangKy: null,
+                khongCoDonGocIPAC: true,
+                khongTheoDuoiDonGoc: isKhongTheoDuoiDonGoc,
+                trangThaiDuyet: 1,
+                ngayChapThuan,
+                ngayGhiNhanCQ: payload.ngayGhiNhanChuyenQuyen || payload.ngayGhiNhanCQ || ngayChapThuan,
+                soQuyetDinh: resolvedSoQuyetDinh,
+                ngayQuyetDinh: resolvedNgayQuyetDinh,
+                ngayTuChoi: null,
+                lyDoTuChoi: null,
+                hanTraLoi: null,
+                tuDongTuChoi: false,
+            },
+            { transaction }
+        );
+        return null;
+    }
+
     if (!record.maDonDangKy) {
         const donCu = await DonDangKy.findOne({
             where: { maDonDangKy: record.maDonDangKyGoc },
@@ -188,11 +229,14 @@ export const approveDonCQSH_VN = async (record, payload = {}, transaction) => {
             (cloneDonData.soDon ? `CQ_${String(cloneDonData.soDon).replace(/[^a-zA-Z0-9]/g, "")}` : "CQ");
         const maDonDangKyMoi = generateMaDonDangKy(prefix);
 
+        const isScenarioA = !isKhongCoDonGocIPAC && (isKhongTheoDuoiDonGoc || String(donCu.trangThaiVuViec) === "6");
+
         const childFields = {
             ...cloneDonData,
             maDonDangKy: maDonDangKyMoi,
             loaiDon: 4, // 4 = Sau chuyển quyền sở hữu
             donGoc: 0,
+            ...(isScenarioA ? { trangThaiVuViec: "6" } : {}),
             idKhachHang: idKhachHangMoi,
             idDoiTac: payload.idDoiTac ?? changes.idDoiTac ?? cloneDonData.idDoiTac,
             clientsRef: payload.clientsRef ?? changes.clientsRef ?? cloneDonData.clientsRef,
@@ -289,6 +333,8 @@ export const approveDonCQSH_VN = async (record, payload = {}, transaction) => {
                 trangThaiDuyet: 1,
                 ngayChapThuan,
                 ngayGhiNhanCQ: payload.ngayGhiNhanChuyenQuyen || payload.ngayGhiNhanCQ || ngayChapThuan,
+                soQuyetDinh: resolvedSoQuyetDinh,
+                ngayQuyetDinh: resolvedNgayQuyetDinh,
                 ngayTuChoi: null,
                 lyDoTuChoi: null,
                 hanTraLoi: null,
@@ -302,6 +348,8 @@ export const approveDonCQSH_VN = async (record, payload = {}, transaction) => {
                 trangThaiDuyet: 1,
                 ngayChapThuan,
                 ngayGhiNhanCQ: payload.ngayGhiNhanChuyenQuyen || payload.ngayGhiNhanCQ || ngayChapThuan,
+                soQuyetDinh: resolvedSoQuyetDinh,
+                ngayQuyetDinh: resolvedNgayQuyetDinh,
                 ngayTuChoi: null,
                 lyDoTuChoi: null,
                 hanTraLoi: null,
@@ -357,6 +405,10 @@ export const addApplicationCQNHVN = async (req, res) => {
             daiDienSHTT,
             taiLieuCQ,
             taiLieuList,
+            soQuyetDinh,
+            ngayQuyetDinh,
+            khongTheoDuoiDonGoc = false,
+            khongCoDonGocIPAC = false,
         } = req.body || {};
 
         const targetMaDonGoc = maDonDangKyCu || maDonDangKyGoc;
@@ -423,6 +475,8 @@ export const addApplicationCQNHVN = async (req, res) => {
         const rawIncomingSoDon = soDonChuyenQuyen !== undefined ? soDonChuyenQuyen : soDon;
         const targetSoDon = parsedState === 2 ? null : (normalizeOptionalSoDon(rawIncomingSoDon) ?? null);
         const todayStr = todayVN();
+        const normSoQuyetDinh = normalizeOptionalText(soQuyetDinh) ?? null;
+        const normNgayQuyetDinh = normalizeOptionalDate(ngayQuyetDinh) ?? null;
 
         const newCQ = await DonCQSH_VN.create(
             {
@@ -443,14 +497,18 @@ export const addApplicationCQNHVN = async (req, res) => {
                 lanChuyenQuyen,
                 trangThaiDuyet: parsedState === 2 ? 2 : 0,
                 ngayChapThuan: null,
-                ngayTuChoi: parsedState === 2 ? (ngayTuChoi || todayStr) : null,
+                ngayTuChoi: parsedState === 2 ? (normalizeOptionalDate(ngayTuChoi) || normNgayQuyetDinh || todayStr) : null,
                 lyDoTuChoi: parsedState === 2 ? (lyDoTuChoi || null) : null,
+                soQuyetDinh: parsedState === 2 ? normSoQuyetDinh : null,
+                ngayQuyetDinh: parsedState === 2 ? normNgayQuyetDinh : null,
                 duLieuThayDoi: parsedDuLieuThayDoi,
                 giayUyQuyenGoc: giayUyQuyenGoc === undefined || giayUyQuyenGoc === null ? null : Boolean(giayUyQuyenGoc),
                 maUyQuyen: maUyQuyen || null,
                 idGUQ: idGUQ ? Number(idGUQ) : null,
                 hanTraLoi: null,
                 tuDongTuChoi: false,
+                khongTheoDuoiDonGoc: parseBoolFlag(khongTheoDuoiDonGoc),
+                khongCoDonGocIPAC: parseBoolFlag(khongCoDonGocIPAC),
                 maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || null,
                 isAutoImport: false,
             },
@@ -674,11 +732,15 @@ export const getAllApplicationCQ_VN = async (req, res) => {
                 loaiThayDoi: plain.loaiThayDoi || "CHUYEN_NHUONG",
                 trangThaiDuyet: plain.trangThaiDuyet,
                 tuDongTuChoi: Boolean(plain.tuDongTuChoi),
+                khongTheoDuoiDonGoc: Boolean(plain.khongTheoDuoiDonGoc),
+                khongCoDonGocIPAC: Boolean(plain.khongCoDonGocIPAC),
                 ngayYeuCau: plain.ngayYeuCau,
                 ngayGhiNhanCQ: isApproved ? plain.ngayGhiNhanCQ : null,
                 ngayChapThuan: isApproved ? plain.ngayChapThuan : null,
                 ngayTuChoi: plain.ngayTuChoi,
                 lyDoTuChoi: plain.lyDoTuChoi,
+                soQuyetDinh: Number(plain.trangThaiDuyet) === 0 ? null : (plain.soQuyetDinh || null),
+                ngayQuyetDinh: Number(plain.trangThaiDuyet) === 0 ? null : (plain.ngayQuyetDinh || null),
                 hanTraLoi: plain.hanTraLoi || null,
                 lanChuyenQuyen: plain.lanChuyenQuyen,
                 soLanThongBao: Number(stat?.soLan) || 0,
@@ -815,6 +877,8 @@ export const getApplicationCQ_VNDetail = async (req, res) => {
             attributes: [
                 "id", "soDon", "loaiThayDoi", "lanChuyenQuyen", "ngayYeuCau", "ngayGhiNhanCQ",
                 "trangThaiDuyet", "ngayChapThuan", "ngayTuChoi", "hanTraLoi", "tuDongTuChoi",
+                "soQuyetDinh", "ngayQuyetDinh",
+                "khongTheoDuoiDonGoc", "khongCoDonGocIPAC",
                 "maDonDangKy", "maDonDangKyGoc", "idKhachHang", "createdAt",
             ],
             include: [
@@ -847,8 +911,12 @@ export const getApplicationCQ_VNDetail = async (req, res) => {
                 ngayGhiNhanCQ: ok ? p.ngayGhiNhanCQ : null,
                 ngayChapThuan: ok ? p.ngayChapThuan : null,
                 ngayTuChoi: p.ngayTuChoi,
+                soQuyetDinh: Number(p.trangThaiDuyet) === 0 ? null : (p.soQuyetDinh || null),
+                ngayQuyetDinh: Number(p.trangThaiDuyet) === 0 ? null : (p.ngayQuyetDinh || null),
                 hanTraLoi: p.hanTraLoi,
                 tuDongTuChoi: Boolean(p.tuDongTuChoi),
+                khongTheoDuoiDonGoc: Boolean(p.khongTheoDuoiDonGoc),
+                khongCoDonGocIPAC: Boolean(p.khongCoDonGocIPAC),
                 trangThaiDuyet: p.trangThaiDuyet,
                 maDonDangKy: p.maDonDangKy,
                 maDonDangKyGoc: p.maDonDangKyGoc,
@@ -879,6 +947,10 @@ export const getApplicationCQ_VNDetail = async (req, res) => {
         plain.dangChoTraLoiCuc = (plain.phanHoiList || []).some((p) => !p.ngayTraLoi);
         plain.nhanSuCapNhap = nhanSuCapNhap;
         plain.tenNhanSuCapNhap = nhanSuCapNhap?.hoTen || null;
+        plain.soQuyetDinh = Number(plain.trangThaiDuyet) === 0 ? null : (plain.soQuyetDinh || null);
+        plain.ngayQuyetDinh = Number(plain.trangThaiDuyet) === 0 ? null : (plain.ngayQuyetDinh || null);
+        plain.khongTheoDuoiDonGoc = Boolean(plain.khongTheoDuoiDonGoc);
+        plain.khongCoDonGocIPAC = Boolean(plain.khongCoDonGocIPAC);
 
         return res.status(200).json(plain);
     } catch (error) {
@@ -929,6 +1001,10 @@ export const updateApplicationCQ_VN = async (req, res) => {
             taiLieuCQ,
             taiLieuList,
             maNhanSuCapNhap,
+            soQuyetDinh,
+            ngayQuyetDinh,
+            khongTheoDuoiDonGoc,
+            khongCoDonGocIPAC,
         } = req.body || {};
 
         const targetId = id || idDonCQSH;
@@ -993,6 +1069,12 @@ export const updateApplicationCQ_VN = async (req, res) => {
         }
         if (moTa !== undefined) updateData.moTa = moTa;
         if (lanChuyenQuyen !== undefined) updateData.lanChuyenQuyen = lanChuyenQuyen;
+        if (khongTheoDuoiDonGoc !== undefined) {
+            updateData.khongTheoDuoiDonGoc = parseBoolFlag(khongTheoDuoiDonGoc);
+        }
+        if (khongCoDonGocIPAC !== undefined) {
+            updateData.khongCoDonGocIPAC = parseBoolFlag(khongCoDonGocIPAC);
+        }
 
         const existingDuLieu = parseDuLieuThayDoi(record.duLieuThayDoi);
         const incomingDuLieu = duLieuThayDoi !== undefined ? parseDuLieuThayDoi(duLieuThayDoi) : {};
@@ -1017,12 +1099,19 @@ export const updateApplicationCQ_VN = async (req, res) => {
 
         await record.update(updateData, { transaction });
 
+        const incomingSoQD = normalizeOptionalText(soQuyetDinh);
+        const incomingNgayQD = normalizeOptionalDate(ngayQuyetDinh);
+
         let donMoi = null;
         if (targetState === 1) {
             donMoi = await approveDonCQSH_VN(record, req.body, transaction);
             await record.update({ hanTraLoi: null, tuDongTuChoi: false }, { transaction });
         } else if (targetState === 2) {
-            await rollbackSpawnedChildDon(record, transaction);
+            if (record.maDonDangKy) {
+                await rollbackSpawnedChildDon(record, transaction);
+            }
+            const resolvedSoQD = incomingSoQD !== undefined ? incomingSoQD : (record.soQuyetDinh ?? null);
+            const resolvedNgayQD = incomingNgayQD !== undefined ? incomingNgayQD : (record.ngayQuyetDinh ?? null);
             await record.update(
                 {
                     trangThaiDuyet: 2,
@@ -1030,15 +1119,19 @@ export const updateApplicationCQ_VN = async (req, res) => {
                     soDon: null,
                     ngayChapThuan: null,
                     ngayGhiNhanCQ: null,
-                    ngayTuChoi: ngayTuChoi || record.ngayTuChoi || todayVN(),
+                    ngayTuChoi: normalizeOptionalDate(ngayTuChoi) || resolvedNgayQD || record.ngayTuChoi || todayVN(),
                     lyDoTuChoi: lyDoTuChoi !== undefined ? lyDoTuChoi : record.lyDoTuChoi,
+                    soQuyetDinh: resolvedSoQD,
+                    ngayQuyetDinh: resolvedNgayQD,
                     hanTraLoi: null,
                     tuDongTuChoi: currentState === 2 && req.body.tuDongTuChoi !== false ? Boolean(record.tuDongTuChoi) : false,
                 },
                 { transaction }
             );
         } else {
-            await rollbackSpawnedChildDon(record, transaction);
+            if (record.maDonDangKy) {
+                await rollbackSpawnedChildDon(record, transaction);
+            }
             await record.update(
                 {
                     trangThaiDuyet: 0,
@@ -1047,6 +1140,8 @@ export const updateApplicationCQ_VN = async (req, res) => {
                     ngayGhiNhanCQ: null,
                     ngayTuChoi: null,
                     lyDoTuChoi: null,
+                    soQuyetDinh: null,
+                    ngayQuyetDinh: null,
                     tuDongTuChoi: false,
                 },
                 { transaction }
@@ -1086,7 +1181,9 @@ export const deleteApplicationCQ_VN = async (req, res) => {
             return res.status(404).json({ message: "Không tìm thấy tờ khai chuyển quyền sở hữu!" });
         }
 
-        await rollbackSpawnedChildDon(record, transaction);
+        if (record.maDonDangKy) {
+            await rollbackSpawnedChildDon(record, transaction);
+        }
         await record.destroy({ transaction });
         await transaction.commit();
         return res.status(200).json({ message: "Đã xóa tờ khai chuyển quyền sở hữu thành công!", data: { id } });
@@ -1558,9 +1655,9 @@ export const getAllGCN_CQ_VN = async (req, res) => {
                     required: false,
                     attributes: ["id", "soBang", "soDon", "maHoSo", "ngayCapBang", "ngayHetHanBang", "loaiBang", "bangGoc", "idGCN_NH_Goc"],
                     include: [
-                        { model: NhanHieu, as: "NhanHieu", attributes: ["tenNhanHieu", "linkAnh"] },
-                        { model: DoiTac, as: "DoiTac", attributes: ["tenDoiTac", "maDoiTac"] },
-                        { model: KhachHangCuoi, as: "KhachHangCuoi", attributes: ["tenKhachHang", "maKhachHang"] },
+                        { model: NhanHieu, as: "NhanHieu", required: false, attributes: ["tenNhanHieu", "linkAnh"] },
+                        { model: DoiTac, as: "DoiTac", required: false, attributes: ["tenDoiTac", "maDoiTac"] },
+                        { model: KhachHangCuoi, as: "KhachHangCuoi", required: false, attributes: ["tenKhachHang", "maKhachHang"] },
                     ],
                 },
                 {
@@ -1569,9 +1666,9 @@ export const getAllGCN_CQ_VN = async (req, res) => {
                     required: false,
                     attributes: ["id", "soBang", "soDon", "maHoSo", "idKhachHang", "ngayCapBang", "ngayHetHanBang", "loaiBang", "bangGoc"],
                     include: [
-                        { model: NhanHieu, as: "NhanHieu", attributes: ["tenNhanHieu", "linkAnh"] },
-                        { model: DoiTac, as: "DoiTac", attributes: ["tenDoiTac", "maDoiTac"] },
-                        { model: KhachHangCuoi, as: "KhachHangCuoi", attributes: ["tenKhachHang", "maKhachHang"] },
+                        { model: NhanHieu, as: "NhanHieu", required: false, attributes: ["tenNhanHieu", "linkAnh"] },
+                        { model: DoiTac, as: "DoiTac", required: false, attributes: ["tenDoiTac", "maDoiTac"] },
+                        { model: KhachHangCuoi, as: "KhachHangCuoi", required: false, attributes: ["tenKhachHang", "maKhachHang"] },
                     ],
                 },
                 {
@@ -1636,9 +1733,9 @@ export const getGCN_CQ_VNDetail = async (req, res) => {
                     as: "gcnMoi",
                     required: false,
                     include: [
-                        { model: NhanHieu, as: "NhanHieu" },
-                        { model: DoiTac, as: "DoiTac" },
-                        { model: KhachHangCuoi, as: "KhachHangCuoi" },
+                        { model: NhanHieu, as: "NhanHieu", required: false },
+                        { model: DoiTac, as: "DoiTac", required: false },
+                        { model: KhachHangCuoi, as: "KhachHangCuoi", required: false },
                     ],
                 },
                 {
@@ -1646,9 +1743,9 @@ export const getGCN_CQ_VNDetail = async (req, res) => {
                     as: "gcnGoc",
                     required: false,
                     include: [
-                        { model: NhanHieu, as: "NhanHieu" },
-                        { model: DoiTac, as: "DoiTac" },
-                        { model: KhachHangCuoi, as: "KhachHangCuoi" },
+                        { model: NhanHieu, as: "NhanHieu", required: false },
+                        { model: DoiTac, as: "DoiTac", required: false },
+                        { model: KhachHangCuoi, as: "KhachHangCuoi", required: false },
                     ],
                 },
                 {

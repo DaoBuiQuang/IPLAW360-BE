@@ -75,6 +75,7 @@ import { DonCQSH_GCN_VN } from "./VN_ChuyenQuyenSH/donCQSH_GCN_VNModel.js";
 import { LichSuPhanHoiCQSH_NH_VN } from "./VN_ChuyenQuyenSH/lichSuPhanHoiCQSH_NH_VNModel.js";
 import { DonCQSH_KH, DonCQSH_NH_KH } from "./KH_ChuyenQuyenSH/donCQSH_KHModel.js";
 import { LichSuPhanHoiCQSH_NH_KH } from "./KH_ChuyenQuyenSH/lichSuPhanHoiCQSH_NH_KHModel.js";
+import { TraineeApprovalRequest } from "./traineeApprovalRequestModel.js";
 
 Auth.belongsTo(NhanSu, {
     foreignKey: 'maNhanSu',
@@ -720,6 +721,28 @@ DonCQSH_GCN_VN.belongsTo(KhachHangCuoi, {
     as: "khachHangMoi",
 });
 
+// ========= Quan hệ Yêu cầu phê duyệt Thực tập sinh (TraineeApprovalRequest) =========
+TraineeApprovalRequest.belongsTo(NhanSu, {
+    foreignKey: "maNhanSu",
+    targetKey: "maNhanSu",
+    as: "requester",
+});
+NhanSu.hasMany(TraineeApprovalRequest, {
+    foreignKey: "maNhanSu",
+    sourceKey: "maNhanSu",
+    as: "traineeRequests",
+});
+TraineeApprovalRequest.belongsTo(NhanSu, {
+    foreignKey: "reviewedBy",
+    targetKey: "maNhanSu",
+    as: "reviewer",
+});
+NhanSu.hasMany(TraineeApprovalRequest, {
+    foreignKey: "reviewedBy",
+    sourceKey: "maNhanSu",
+    as: "reviewedTraineeRequests",
+});
+
 export {
     sequelize,
     NganhNghe,
@@ -775,4 +798,5 @@ export {
     DonCQSH_NH_KH,
     LichSuPhanHoiCQSH_NH_KH,
     DonCQSH_GCN_VN,
+    TraineeApprovalRequest,
 };

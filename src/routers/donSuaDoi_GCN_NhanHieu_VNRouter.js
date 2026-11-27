@@ -40,7 +40,7 @@ router.post("/gcn_nh_sd_vn/add", authenticateUser, authorizeRoles("admin", "staf
  *       200:
  *         description: Lấy danh sách thành công
  */
-router.post("/gcn_nh_sd_vn/list", authenticateUser, authorizeRoles("admin", "staff"), getAllApplication_SD_GCN_VN);
+router.post("/gcn_nh_sd_vn/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getAllApplication_SD_GCN_VN);
 
 /**
  * @swagger
@@ -54,8 +54,8 @@ router.post("/gcn_nh_sd_vn/list", authenticateUser, authorizeRoles("admin", "sta
  *       200:
  *         description: Lấy chi tiết thành công
  */
-router.post("/gcn_nh_sd_vn/detail", authenticateUser, authorizeRoles("admin", "staff"), getApplication_SD_GCN_VNDetail);
-router.get("/gcn_nh_sd_vn/detail/:id", authenticateUser, authorizeRoles("admin", "staff"), getApplication_SD_GCN_VNDetail);
+router.post("/gcn_nh_sd_vn/detail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplication_SD_GCN_VNDetail);
+router.get("/gcn_nh_sd_vn/detail/:id", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplication_SD_GCN_VNDetail);
 
 /**
  * @swagger
@@ -83,9 +83,9 @@ router.delete("/gcn_nh_sd_vn/delete/:id", authenticateUser, authorizeRoles("admi
 // 2. Prefix tương thích ngược: /application_sd_gcn_nh_vn/...
 // =========================================================================
 router.post("/application_sd_gcn_nh_vn/add", authenticateUser, authorizeRoles("admin", "staff"), addApplicationSD_GCN_NHVN);
-router.post("/application_sd_gcn_nh_vn/list", authenticateUser, authorizeRoles("admin", "staff"), getAllApplication_SD_GCN_VN);
-router.post("/application_sd_gcn_nh_vn/detail", authenticateUser, authorizeRoles("admin", "staff"), getApplication_SD_GCN_VNDetail);
-router.get("/application_sd_gcn_nh_vn/detail/:id", authenticateUser, authorizeRoles("admin", "staff"), getApplication_SD_GCN_VNDetail);
+router.post("/application_sd_gcn_nh_vn/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getAllApplication_SD_GCN_VN);
+router.post("/application_sd_gcn_nh_vn/detail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplication_SD_GCN_VNDetail);
+router.get("/application_sd_gcn_nh_vn/detail/:id", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplication_SD_GCN_VNDetail);
 router.put("/application_sd_gcn_nh_vn/update", authenticateUser, authorizeRoles("admin", "staff"), updateApplication_SD_GCN_VN);
 router.post("/application_sd_gcn_nh_vn/update", authenticateUser, authorizeRoles("admin", "staff"), updateApplication_SD_GCN_VN);
 router.put("/application_sd_gcn_nh_vn/edit", authenticateUser, authorizeRoles("admin", "staff"), updateApplication_SD_GCN_VN);

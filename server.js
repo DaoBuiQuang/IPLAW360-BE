@@ -48,6 +48,7 @@ import { autoRejectExpiredDonSuaDoi_KH } from "./src/controllers/KH/donSuaDoi_NH
 import { autoRejectExpiredDonCQSH_VN } from "./src/controllers/NH_CQSH/donCQSH_NHController.js";
 import { autoRejectExpiredDonCQSH_KH } from "./src/controllers/KH/donCQSH_NH_KHController.js";
 import donCQSH_NhanHieu_KHRouter from "./src/routers/donCQSH_NhanHieu_KHRouter.js";
+import traineeRequestRouter from "./src/routers/traineeRequestRouter.js";
 import { swaggerUi, swaggerSpec } from "./src/config/swagger.js";
 
 import cors from "cors";
@@ -118,6 +119,7 @@ app.use("/api", dsCongViecRouter);
 app.use("/api", nhomNhanSuRouter);
 app.use("/api", donCQSH_NhanHieu_VNRouter);
 app.use("/api", donCQSH_NhanHieu_KHRouter);
+app.use("/api", traineeRequestRouter);
 connectDB();
 syncDatabase();
 

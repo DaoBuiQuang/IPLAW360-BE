@@ -723,7 +723,7 @@ export const resolveOriginalLoaiBang = async (idGCN, transaction = null) => {
  * ============================================================================
  */
 export const rollbackSpawnedChildDon = async (record, transaction = null) => {
-    if (!record) return;
+    if (!record || !record.maDonDangKy) return;
 
     const parentMaDon = record.maDonDangKyGoc;
     const childMaDon = record.maDonDangKy;

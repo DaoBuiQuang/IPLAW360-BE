@@ -1,5 +1,6 @@
 import express from "express";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
+import { authorizeExportOrTraineeRequest } from "../controllers/traineeRequestController.js";
 import { createApplication_KH, deleteApplication_KH, getAllApplication_KH, getApplicationById_KH, getApplicationsByMaKhachHang_KH, getFullApplicationDetail_KH, getMaKhachHangByMaHoSoVuViec_KH, updateApplication_KH, exportApplicationsToExcel_KH } from "../controllers/KH/donDangKyNhanHieu_KHController.js";
 const router = express.Router();
 
@@ -300,6 +301,6 @@ router.post("/application_kh/getApplicationByGiayUyQuyenGoc", getApplicationsByM
  *       404:
  *         description: Không có dữ liệu để xuất
  */
-router.post("/application_kh/export-excel", authenticateUser, exportApplicationsToExcel_KH);
+router.post("/application_kh/export-excel", authenticateUser, authorizeExportOrTraineeRequest("admin", "staff", "manager"), exportApplicationsToExcel_KH);
 
 export default router;

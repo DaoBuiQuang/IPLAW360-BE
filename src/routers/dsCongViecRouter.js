@@ -12,7 +12,7 @@ import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.j
 import { TIMESHEET_STAFF_ROLE } from "../utils/accountRoles.js";
 
 const router = express.Router();
-const allowedRoles = ["admin", "ceo", "manager", "staff", TIMESHEET_STAFF_ROLE];
+const allowedRoles = ["admin", "ceo", "manager", "staff", "trainee", TIMESHEET_STAFF_ROLE];
 
 /**
  * @swagger

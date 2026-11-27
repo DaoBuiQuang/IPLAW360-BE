@@ -162,9 +162,9 @@ export const getApplicationById_GH_KH = async (req, res) => {
                         "dsNhomSPDV",
                     ],
                     include: [
-                        { model: NhanHieu, as: "NhanHieu", attributes: ["tenNhanHieu", "linkAnh"] },
-                        { model: KhachHangCuoi, as: "KhachHangCuoi", attributes: ["tenKhachHang"] },
-                        { model: DoiTac, as: "DoiTac", attributes: ["tenDoiTac"] },
+                        { model: NhanHieu, as: "NhanHieu", required: false, attributes: ["tenNhanHieu", "linkAnh"] },
+                        { model: KhachHangCuoi, as: "KhachHangCuoi", required: false, attributes: ["tenKhachHang"] },
+                        { model: DoiTac, as: "DoiTac", required: false, attributes: ["tenDoiTac"] },
                     ],
                 },
             ],
