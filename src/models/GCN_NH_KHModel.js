@@ -15,7 +15,6 @@ export const GCN_NH_KH = sequelize.define("GCN_NH_KH", {
     soBang: {
         type: DataTypes.STRING,
         allowNull: false,
-        unique: true,
     },
     maDonDangKy: {
         type: DataTypes.STRING,
@@ -182,6 +181,28 @@ export const GCN_NH_KH = sequelize.define("GCN_NH_KH", {
     },
     maNhanSuCapNhap: {
         type: DataTypes.STRING,
+        allowNull: true,
+    },
+    maNguoiTiepNhan: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        references: {
+            model: NhanSu,
+            key: "maNhanSu",
+        },
+    },
+    tinhTrangPhapLy: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        defaultValue: "CON_HIEU_LUC",
+    },
+    laBangChiDinhNghiepVu: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    tinhTrangAffidavit: {
+        type: DataTypes.STRING(50),
         allowNull: true,
     },
 }, {

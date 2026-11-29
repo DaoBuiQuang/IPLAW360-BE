@@ -73,8 +73,13 @@ import { NhomNhanSu } from "./nhomNhanSuModel.js";
 import { DonCQSH_VN, DonCQSH_NH_VN } from "./VN_ChuyenQuyenSH/donCQSH_VNModel.js";
 import { DonCQSH_GCN_VN } from "./VN_ChuyenQuyenSH/donCQSH_GCN_VNModel.js";
 import { LichSuPhanHoiCQSH_NH_VN } from "./VN_ChuyenQuyenSH/lichSuPhanHoiCQSH_NH_VNModel.js";
+import { LichSuPhanHoiGiaHan_NH_VN } from "./VN_GiaHan_NH/lichSuPhanHoiGiaHanNH_VNModel.js";
+import { LichSuPhanHoiSuaDoiGCN_NH_VN } from "./VN_SuaDoi_NH/lichSuPhanHoiSuaDoiGCN_NH_VNModel.js";
+import { LichSuPhanHoiCQSH_GCN_VN } from "./VN_ChuyenQuyenSH/lichSuPhanHoiCQSH_GCN_VNModel.js";
 import { DonCQSH_KH, DonCQSH_NH_KH } from "./KH_ChuyenQuyenSH/donCQSH_KHModel.js";
 import { LichSuPhanHoiCQSH_NH_KH } from "./KH_ChuyenQuyenSH/lichSuPhanHoiCQSH_NH_KHModel.js";
+import { DonCapLaiGCN_NH_VN } from "./VN_CapLai_NH/donCapLaiGCN_NH_VNModel.js";
+import { LichSuPhanHoiCapLaiGCN_NH_VN } from "./VN_CapLai_NH/lichSuPhanHoiCapLaiGCN_NH_VNModel.js";
 import { TraineeApprovalRequest } from "./traineeApprovalRequestModel.js";
 
 Auth.belongsTo(NhanSu, {
@@ -310,6 +315,16 @@ GCN_NH.belongsTo(NhanHieu, {
     foreignKey: "maNhanHieu",
     as: "NhanHieu",
 });
+GCN_NH.belongsTo(NhanSu, {
+    foreignKey: "maNguoiTiepNhan",
+    targetKey: "maNhanSu",
+    as: "nguoiTiepNhan",
+});
+GCN_NH.belongsTo(GiayUyQuyen, {
+    foreignKey: "idGUQ",
+    targetKey: "id",
+    as: "GiayUyQuyen",
+});
 
 GCN_NH_KH.belongsTo(KhachHangCuoi, {
     foreignKey: "idKhachHang",
@@ -322,6 +337,16 @@ GCN_NH_KH.belongsTo(DoiTac, {
 GCN_NH_KH.belongsTo(NhanHieu, {
     foreignKey: "maNhanHieu",
     as: "NhanHieu",
+});
+GCN_NH_KH.belongsTo(NhanSu, {
+    foreignKey: "maNguoiTiepNhan",
+    targetKey: "maNhanSu",
+    as: "nguoiTiepNhan",
+});
+GCN_NH_KH.belongsTo(GiayUyQuyen, {
+    foreignKey: "idGUQ",
+    targetKey: "id",
+    as: "GiayUyQuyen",
 });
 
 
@@ -347,6 +372,21 @@ DonGiaHan_NH_VN.belongsTo(GCN_NH, {
     targetKey: 'id',
     as: 'gcn',
     onDelete: 'CASCADE'
+});
+DonGiaHan_NH_VN.belongsTo(GiayUyQuyen, {
+    foreignKey: "idGUQ",
+    targetKey: "id",
+    as: "giayUyQuyen",
+});
+DonGiaHan_NH_VN.hasMany(LichSuPhanHoiGiaHan_NH_VN, {
+    foreignKey: "idDonGiaHan",
+    as: "lichSuPhanHoi",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+LichSuPhanHoiGiaHan_NH_VN.belongsTo(DonGiaHan_NH_VN, {
+    foreignKey: "idDonGiaHan",
+    as: "donGiaHan",
 });
 
 Affidavit.hasMany(TaiLieuAffidavit, { foreignKey: 'idAffidavit', as: 'taiLieu' });
@@ -421,6 +461,21 @@ DonSuaDoiGCN_NH_VN.belongsTo(GCN_NH, {
     foreignKey: 'idGCN_NH',
     targetKey: 'id',
     as: 'gcnMoi'
+});
+DonSuaDoiGCN_NH_VN.belongsTo(GiayUyQuyen, {
+    foreignKey: "idGUQ",
+    targetKey: "id",
+    as: "giayUyQuyen",
+});
+DonSuaDoiGCN_NH_VN.hasMany(LichSuPhanHoiSuaDoiGCN_NH_VN, {
+    foreignKey: "idDonSuaDoiGCN",
+    as: "lichSuPhanHoi",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+LichSuPhanHoiSuaDoiGCN_NH_VN.belongsTo(DonSuaDoiGCN_NH_VN, {
+    foreignKey: "idDonSuaDoiGCN",
+    as: "donSuaDoiGCN",
 });
 GCN_NH.belongsTo(GCN_NH, {
     foreignKey: 'idGCN_NH_Goc',
@@ -720,6 +775,48 @@ DonCQSH_GCN_VN.belongsTo(KhachHangCuoi, {
     targetKey: "id",
     as: "khachHangMoi",
 });
+DonCQSH_GCN_VN.belongsTo(GiayUyQuyen, {
+    foreignKey: "idGUQ",
+    targetKey: "id",
+    as: "giayUyQuyen",
+});
+DonCQSH_GCN_VN.hasMany(LichSuPhanHoiCQSH_GCN_VN, {
+    foreignKey: "idDonCQSHGCN",
+    as: "phanHoiList",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+LichSuPhanHoiCQSH_GCN_VN.belongsTo(DonCQSH_GCN_VN, {
+    foreignKey: "idDonCQSHGCN",
+    as: "donCQSHGCN",
+});
+
+// ========= Quan hệ Cấp lại Giấy chứng nhận (DonCapLaiGCN_NH_VN) =========
+GCN_NH.hasMany(DonCapLaiGCN_NH_VN, {
+    foreignKey: "idGCN_NH",
+    sourceKey: "id",
+    as: "dsDonCapLaiGCN",
+});
+DonCapLaiGCN_NH_VN.belongsTo(GCN_NH, {
+    foreignKey: "idGCN_NH",
+    targetKey: "id",
+    as: "gcn",
+});
+DonCapLaiGCN_NH_VN.belongsTo(GiayUyQuyen, {
+    foreignKey: "idGUQ",
+    targetKey: "id",
+    as: "giayUyQuyen",
+});
+DonCapLaiGCN_NH_VN.hasMany(LichSuPhanHoiCapLaiGCN_NH_VN, {
+    foreignKey: "idDonCapLaiGCN",
+    as: "lichSuPhanHoi",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+LichSuPhanHoiCapLaiGCN_NH_VN.belongsTo(DonCapLaiGCN_NH_VN, {
+    foreignKey: "idDonCapLaiGCN",
+    as: "donCapLai",
+});
 
 // ========= Quan hệ Yêu cầu phê duyệt Thực tập sinh (TraineeApprovalRequest) =========
 TraineeApprovalRequest.belongsTo(NhanSu, {
@@ -798,5 +895,10 @@ export {
     DonCQSH_NH_KH,
     LichSuPhanHoiCQSH_NH_KH,
     DonCQSH_GCN_VN,
+    LichSuPhanHoiGiaHan_NH_VN,
+    LichSuPhanHoiSuaDoiGCN_NH_VN,
+    LichSuPhanHoiCQSH_GCN_VN,
+    DonCapLaiGCN_NH_VN,
+    LichSuPhanHoiCapLaiGCN_NH_VN,
     TraineeApprovalRequest,
 };

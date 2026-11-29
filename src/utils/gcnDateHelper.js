@@ -70,3 +70,56 @@ export const resolveHanGiaHanForRead = (hanGiaHan, ngayNopDon) => {
     return computeHanGiaHan(ngayNopDon);
 };
 
+/**
+ * Chuẩn hóa hạn nộp tuyên thệ (Campuchia) trước khi lưu:
+ * - KHÔNG tự động ghi đè +5 năm khi người dùng để trống hoặc nhập tay.
+ * - Chỉ gợi ý tính +5 năm khi có cờ autoSuggestHanNopTuyenThe === true và hanNopTuyenThe đang trống.
+ */
+export const resolveHanNopTuyenTheForSave = ({
+    hanNopTuyenThe,
+    autoSuggestHanNopTuyenThe = false,
+    baseDate = null,
+} = {}) => {
+    if (!isEmptyDate(hanNopTuyenThe)) {
+        return hanNopTuyenThe;
+    }
+    if (autoSuggestHanNopTuyenThe === true) {
+        return computeHanNopTuyenThe(baseDate);
+    }
+    return null;
+};
+
+/**
+ * Tính ngày hết hạn mới & hạn gia hạn mới theo chuẩn Luật SHTT VN:
+ * - ngayHetHanMoi: ưu tiên customNgayHetHanMoi; nếu trống thì (currentNgayHetHanBang || ngayNopDon + 10 năm) + 10 năm
+ * - hanGiaHanMoi: ưu tiên customHanGiaHanMoi; nếu trống thì ngayHetHanMoi - 6 tháng
+ */
+export const computeRenewalDates = ({
+    currentNgayHetHanBang,
+    ngayNopDon,
+    customNgayHetHanMoi,
+    customHanGiaHanMoi,
+} = {}) => {
+    let ngayHetHanMoi = !isEmptyDate(customNgayHetHanMoi) ? customNgayHetHanMoi : null;
+
+    if (!ngayHetHanMoi) {
+        const baseHetHan = !isEmptyDate(currentNgayHetHanBang)
+            ? currentNgayHetHanBang
+            : computeNgayHetHanBang(ngayNopDon);
+        if (baseHetHan && dayjs(baseHetHan).isValid()) {
+            ngayHetHanMoi = dayjs(baseHetHan).add(10, "year").format("YYYY-MM-DD");
+        }
+    }
+
+    let hanGiaHanMoi = !isEmptyDate(customHanGiaHanMoi) ? customHanGiaHanMoi : null;
+    if (!hanGiaHanMoi && ngayHetHanMoi && dayjs(ngayHetHanMoi).isValid()) {
+        hanGiaHanMoi = dayjs(ngayHetHanMoi).subtract(6, "month").format("YYYY-MM-DD");
+    }
+
+    return {
+        ngayHetHanMoi: ngayHetHanMoi || null,
+        hanGiaHanMoi: hanGiaHanMoi || null,
+    };
+};
+
+

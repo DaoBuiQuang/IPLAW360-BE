@@ -4,6 +4,7 @@ import { sequelize } from "../../config/db.js";
 
 import { DonDangKy } from "../donDangKyModel.js";
 import { GCN_NH } from "../GCN_NHModel.js";
+import { GiayUyQuyen } from "../GiayUyQuyenModel.js";
 
 export const DonSuaDoiGCN_NH_VN = sequelize.define("DonSuaDoiGCN_NH_VN", {
     id: {
@@ -131,7 +132,57 @@ export const DonSuaDoiGCN_NH_VN = sequelize.define("DonSuaDoiGCN_NH_VN", {
     duLieuThayDoi: {
         type: DataTypes.JSON,
         allowNull: true,
-    }
+    },
+    maHoSoTTHC: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    suaQuyCheNhanHieu: {
+        type: DataTypes.BOOLEAN,
+        allowNull: true,
+        defaultValue: false,
+    },
+    ndSuaQuyCheNhanHieu: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    ndSuaDoiNoiDungKhac: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    giayUyQuyenGoc: {
+        type: DataTypes.BOOLEAN,
+        allowNull: true,
+    },
+    maUyQuyen: {
+        type: DataTypes.STRING,
+        allowNull: true,
+    },
+    idGUQ: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        references: {
+            model: GiayUyQuyen,
+            key: "id",
+        },
+    },
+    hanTraLoi: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    tuDongTuChoi: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    soQuyetDinh: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    ngayQuyetDinh: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "DonSuaDoiGCN_NH_VN",

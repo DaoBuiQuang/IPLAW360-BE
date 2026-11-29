@@ -14,7 +14,8 @@ import { deleteApplication_SD_GCN_VN } from "./NH_VN_SD/donSuaDoiGCN_NH_VNContro
 import { deleteApplicationCQ_VN, deleteGCN_CQ_VN } from "./NH_CQSH/donCQSH_NHController.js";
 import { deleteApplicationCQ_KH } from "./KH/donCQSH_NH_KHController.js";
 import { deleteApplication_GH_VN } from "./NH_VN_GH/giaHanNhanHieu_VNController.js";
-import { deleteGCN_NH_VN } from "./gcn_nhController.js";
+import { deleteApplication_CL_GCN_VN } from "./NH_VN_CL/donCapLaiGCN_NH_VNController.js";
+import { deleteGCN_NH_VN, deleteGCN_NH_CAM } from "./gcn_nhController.js";
 import { deleteCustomer } from "./khachHangCuoiController.js";
 import { deletePartner } from "./doiTacController.js";
 import { deleteContact } from "./nguoiLienHeController.js";
@@ -46,11 +47,16 @@ const DELETE_WHITELIST = [
     { method: "POST", pattern: /^\/application_cq_nh_vn\/delete$/, handler: deleteApplicationCQ_VN },
     { method: "DELETE", pattern: /^\/application_cq_nh_vn\/delete\/([^/]+)$/, paramNames: ["id"], handler: deleteApplicationCQ_VN },
     { method: "POST", pattern: /^\/gcn_cq_nh_vn\/delete$/, handler: deleteGCN_CQ_VN },
+    { method: "DELETE", pattern: /^\/gcn_cq_nh_vn\/delete\/([^/]+)$/, paramNames: ["id"], handler: deleteGCN_CQ_VN },
     { method: "POST", pattern: /^\/application_cq_nh_kh\/delete$/, handler: deleteApplicationCQ_KH },
     { method: "DELETE", pattern: /^\/application_cq_nh_kh\/delete\/([^/]+)$/, paramNames: ["id"], handler: deleteApplicationCQ_KH },
     { method: "POST", pattern: /^\/application_gh_nh_vn\/delete$/, handler: deleteApplication_GH_VN },
+    { method: "POST", pattern: /^\/application_cl_gcn_nh_vn\/delete$/, handler: deleteApplication_CL_GCN_VN },
+    { method: "DELETE", pattern: /^\/application_cl_gcn_nh_vn\/delete\/([^/]+)$/, paramNames: ["id"], handler: deleteApplication_CL_GCN_VN },
     { method: "POST", pattern: /^\/gcn_nh_vn\/delete$/, handler: deleteGCN_NH_VN },
     { method: "DELETE", pattern: /^\/gcn_nh_vn\/delete\/([^/]+)$/, paramNames: ["id"], handler: deleteGCN_NH_VN },
+    { method: "POST", pattern: /^\/gcn_nh_cam\/delete$/, handler: deleteGCN_NH_CAM },
+    { method: "DELETE", pattern: /^\/gcn_nh_cam\/delete\/([^/]+)$/, paramNames: ["id"], handler: deleteGCN_NH_CAM },
     { method: "POST", pattern: /^\/customer\/delete$/, handler: deleteCustomer },
     { method: "POST", pattern: /^\/partner\/delete$/, handler: deletePartner },
     { method: "POST", pattern: /^\/contacts\/delete$/, handler: deleteContact },

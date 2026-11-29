@@ -45,8 +45,12 @@ import { syncDatabase } from "./src/models/index.js";
 import cron from "node-cron";
 import { autoRejectExpiredDonSuaDoi } from "./src/controllers/NH_VN_SD/donSuaDoi_NH_VNController.js";
 import { autoRejectExpiredDonSuaDoi_KH } from "./src/controllers/KH/donSuaDoi_NH_KHController.js";
-import { autoRejectExpiredDonCQSH_VN } from "./src/controllers/NH_CQSH/donCQSH_NHController.js";
+import { autoRejectExpiredDonCQSH_VN, autoRejectExpiredDonCQSH_GCN_VN } from "./src/controllers/NH_CQSH/donCQSH_NHController.js";
 import { autoRejectExpiredDonCQSH_KH } from "./src/controllers/KH/donCQSH_NH_KHController.js";
+import { autoRejectExpiredDonGiaHan_VN } from "./src/controllers/NH_VN_GH/giaHanNhanHieu_VNController.js";
+import { autoRejectExpiredDonSuaDoiGCN_VN } from "./src/controllers/NH_VN_SD/donSuaDoiGCN_NH_VNController.js";
+import { autoRejectExpiredDonCapLaiGCN_VN } from "./src/controllers/NH_VN_CL/donCapLaiGCN_NH_VNController.js";
+import donCapLai_GCN_NhanHieu_VNRouter from "./src/routers/donCapLai_GCN_NhanHieu_VNRouter.js";
 import donCQSH_NhanHieu_KHRouter from "./src/routers/donCQSH_NhanHieu_KHRouter.js";
 import traineeRequestRouter from "./src/routers/traineeRequestRouter.js";
 import { swaggerUi, swaggerSpec } from "./src/config/swagger.js";
@@ -119,11 +123,12 @@ app.use("/api", dsCongViecRouter);
 app.use("/api", nhomNhanSuRouter);
 app.use("/api", donCQSH_NhanHieu_VNRouter);
 app.use("/api", donCQSH_NhanHieu_KHRouter);
+app.use("/api", donCapLai_GCN_NhanHieu_VNRouter);
 app.use("/api", traineeRequestRouter);
 connectDB();
 syncDatabase();
 
-// Cron hằng ngày (00:05 giờ VN): tự động Từ chối Đơn sửa đổi & Chuyển quyền NH (VN & KH) quá hạn trả lời Cục SHTT
+// Cron hằng ngày (00:05 giờ VN): tự động Từ chối Đơn sửa đổi, Chuyển quyền, Gia hạn (VN & KH) quá hạn trả lời Cục SHTT
 cron.schedule(
   "5 0 * * *",
   () => {
@@ -131,6 +136,10 @@ cron.schedule(
     autoRejectExpiredDonSuaDoi_KH({ force: true });
     autoRejectExpiredDonCQSH_VN({ force: true });
     autoRejectExpiredDonCQSH_KH({ force: true });
+    autoRejectExpiredDonGiaHan_VN({ force: true });
+    autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
+    autoRejectExpiredDonCQSH_GCN_VN({ force: true });
+    autoRejectExpiredDonCapLaiGCN_VN({ force: true });
   },
   { timezone: "Asia/Ho_Chi_Minh" }
 );
@@ -140,6 +149,10 @@ setTimeout(() => {
   autoRejectExpiredDonSuaDoi_KH({ force: true });
   autoRejectExpiredDonCQSH_VN({ force: true });
   autoRejectExpiredDonCQSH_KH({ force: true });
+  autoRejectExpiredDonGiaHan_VN({ force: true });
+  autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
+  autoRejectExpiredDonCQSH_GCN_VN({ force: true });
+  autoRejectExpiredDonCapLaiGCN_VN({ force: true });
 }, 15 * 1000);
 const PORT = process.env.PORT || 3000;
 // app.listen(PORT, () => {
