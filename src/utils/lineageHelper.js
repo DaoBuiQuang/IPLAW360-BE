@@ -6,6 +6,7 @@ import { DonTachNH_VN } from "../models/VN_TachDon_NH/donTachNH_VNModel.js";
 import { DonCQSH_VN } from "../models/VN_ChuyenQuyenSH/donCQSH_VNModel.js";
 import { DonSuaDoiGCN_NH_VN } from "../models/VN_SuaDoi_NH/donSuaDoiGCN_NH_VNModel.js";
 import { DonCQSH_GCN_VN } from "../models/VN_ChuyenQuyenSH/donCQSH_GCN_VNModel.js";
+import { DonGiaHan_NH_VN } from "../models/VN_GiaHan_NH/donGiaHanNH_VNModel.js";
 import { DonDK_SPDV } from "../models/donDK_SPDVMolel.js";
 import { TaiLieu } from "../models/taiLieuModel.js";
 import { LichSuThamDinh } from "../models/lichSuThamDinhModel.js";
@@ -583,7 +584,7 @@ export const getGCNPendingBienDongMap = async (idList) => {
                 idGCN_NH_Goc: { [Op.in]: normalizedIds },
                 trangThaiDuyet: 0,
             },
-            attributes: ["id", "idGCN_NH_Goc", "soDon", "ngayYeuCau", "lanSuaDoi", "moTa", "trangThaiDuyet", "duLieuThayDoi"],
+            attributes: ["id", "idGCN_NH_Goc", "soDon", "ngayYeuCau", "lanSuaDoi", "hanTraLoi", "moTa", "trangThaiDuyet", "duLieuThayDoi"],
             raw: true,
         }).catch(() => []),
         DonCQSH_GCN_VN.findAll({
@@ -591,7 +592,7 @@ export const getGCNPendingBienDongMap = async (idList) => {
                 idGCN_NH_Goc: { [Op.in]: normalizedIds },
                 trangThaiDuyet: 0,
             },
-            attributes: ["id", "idGCN_NH_Goc", "soDon", "ngayYeuCau", "lanChuyenQuyen", "idKhachHang", "noiDung", "moTa", "trangThaiDuyet", "duLieuThayDoi"],
+            attributes: ["id", "idGCN_NH_Goc", "soDon", "ngayYeuCau", "lanChuyenQuyen", "hanTraLoi", "idKhachHang", "noiDung", "moTa", "trangThaiDuyet", "duLieuThayDoi"],
             raw: true,
         }).catch(() => []),
     ]);
@@ -621,6 +622,7 @@ export const getGCNPendingBienDongMap = async (idList) => {
                 soDon: sd.soDon,
                 ngayYeuCau: sd.ngayYeuCau,
                 lanBienDong: sd.lanSuaDoi,
+                hanTraLoi: sd.hanTraLoi || null,
                 moTa: sd.moTa,
                 trangThaiDuyet: 0,
             };
@@ -641,6 +643,7 @@ export const getGCNPendingBienDongMap = async (idList) => {
                 soDon: cq.soDon,
                 ngayYeuCau: cq.ngayYeuCau,
                 lanBienDong: cq.lanChuyenQuyen,
+                hanTraLoi: cq.hanTraLoi || null,
                 idKhachHangMoi: cq.idKhachHang,
                 noiDung: cq.noiDung,
                 moTa: cq.moTa,
@@ -723,7 +726,7 @@ export const resolveOriginalLoaiBang = async (idGCN, transaction = null) => {
  * ============================================================================
  */
 export const rollbackSpawnedChildDon = async (record, transaction = null) => {
-    if (!record) return;
+    if (!record || !record.maDonDangKy) return;
 
     const parentMaDon = record.maDonDangKyGoc;
     const childMaDon = record.maDonDangKy;
@@ -826,22 +829,23 @@ export const rollbackSpawnedChildDon = async (record, transaction = null) => {
 };
 
 export const rollbackSpawnedChildGCN = async (record, transaction = null) => {
-    if (!record) return;
+    if (!record || !record.idGCN_NH) return;
 
     const parentIdGCN = record.idGCN_NH_Goc;
     const childIdGCN = record.idGCN_NH;
 
     if (childIdGCN && Number(childIdGCN) !== Number(parentIdGCN)) {
-        // Bước 1: Kiểm tra xem bằng con có đang làm idGCN_NH_Goc cho bất kỳ tờ khai biến động cấp sau nào không
-        const [downstreamSD, downstreamCQ, downstreamGCN] = await Promise.all([
+        // Bước 1: Kiểm tra xem bằng con có đang làm idGCN_NH_Goc / idGCN_NH cho bất kỳ tờ khai biến động cấp sau nào không
+        const [downstreamSD, downstreamCQ, downstreamGH, downstreamGCN] = await Promise.all([
             DonSuaDoiGCN_NH_VN.count({ where: { idGCN_NH_Goc: childIdGCN }, transaction }),
             DonCQSH_GCN_VN.count({ where: { idGCN_NH_Goc: childIdGCN }, transaction }),
+            DonGiaHan_NH_VN.count({ where: { idGCN_NH: childIdGCN }, transaction }),
             GCN_NH.count({ where: { idGCN_NH_Goc: childIdGCN }, transaction }),
         ]);
 
-        if (downstreamSD > 0 || downstreamCQ > 0 || downstreamGCN > 0) {
+        if (downstreamSD > 0 || downstreamCQ > 0 || downstreamGH > 0 || downstreamGCN > 0) {
             throw new Error(
-                `Giấy chứng nhận con (ID: ${childIdGCN}) đã phát sinh tờ khai biến động cấp sau. Vui lòng hoàn tác hoặc xóa tờ khai cấp sau trước!`
+                `Giấy chứng nhận con (ID: ${childIdGCN}) đã phát sinh tờ khai biến động cấp sau (Sửa đổi/Chuyển nhượng/Gia hạn). Vui lòng hoàn tác hoặc xóa tờ khai cấp sau trước!`
             );
         }
 
@@ -890,16 +894,41 @@ export const rollbackSpawnedChildGCN = async (record, transaction = null) => {
         await record.update({ idGCN_NH: null }, { transaction });
     }
 
-    // Bước 4: Khôi phục bằng cha (bangGoc = 0 và loaiBang gốc)
+    // Bước 4: Khôi phục bằng cha (bangGoc = 0 và loaiBang gốc) chỉ khi không còn tờ khai SĐ/CQ toàn phần khác đang duyệt từ bằng cha
     if (parentIdGCN) {
-        const originalLoaiBang = await resolveOriginalLoaiBang(parentIdGCN, transaction);
-        await GCN_NH.update(
-            {
-                bangGoc: 0,
-                loaiBang: originalLoaiBang,
-            },
-            { where: { id: parentIdGCN }, transaction }
-        );
+        const [otherApprovedSD, otherApprovedCQFull] = await Promise.all([
+            DonSuaDoiGCN_NH_VN.count({
+                where: {
+                    idGCN_NH_Goc: parentIdGCN,
+                    trangThaiDuyet: 1,
+                    idGCN_NH: { [Op.ne]: null },
+                },
+                transaction,
+            }),
+            DonCQSH_GCN_VN.count({
+                where: {
+                    idGCN_NH_Goc: parentIdGCN,
+                    trangThaiDuyet: 1,
+                    idGCN_NH: { [Op.ne]: null },
+                    [Op.or]: [
+                        { phamViChuyenNhuong: { [Op.is]: null } },
+                        { phamViChuyenNhuong: { [Op.ne]: "MOT_PHAN" } },
+                    ],
+                },
+                transaction,
+            }),
+        ]);
+
+        if (otherApprovedSD === 0 && otherApprovedCQFull === 0) {
+            const originalLoaiBang = await resolveOriginalLoaiBang(parentIdGCN, transaction);
+            await GCN_NH.update(
+                {
+                    bangGoc: 0,
+                    loaiBang: originalLoaiBang,
+                },
+                { where: { id: parentIdGCN }, transaction }
+            );
+        }
     }
 };
 

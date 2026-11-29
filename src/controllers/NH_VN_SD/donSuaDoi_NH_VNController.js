@@ -23,12 +23,17 @@ import { NhanSu } from "../../models/nhanSuModel.js";
 // Ngày hiện tại theo múi giờ VN (UTC+7) dạng YYYY-MM-DD
 export const todayVN = () => new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
+const parseBoolFlag = (val) => val === true || val === "true" || val === 1 || val === "1";
+
 const normalizeOptionalSoDon = (val) => {
     if (val === undefined) return undefined;
     if (val === null) return null;
     const trimmed = String(val).trim();
     return trimmed === "" ? null : trimmed;
 };
+
+const normalizeOptionalText = normalizeOptionalSoDon;
+const normalizeOptionalDate = normalizeOptionalSoDon;
 
 const parseJsonObject = (raw) => {
     if (!raw) return {};
@@ -199,6 +204,43 @@ export const approveDonSuaDoi_NH_VN = async (record, payload = {}, transaction =
         record.ngayGhiNhanSuaDoi ||
         new Date().toISOString().split("T")[0];
 
+    const isKhongCoDonGocIPAC =
+        payload.khongCoDonGocIPAC !== undefined
+            ? parseBoolFlag(payload.khongCoDonGocIPAC)
+            : Boolean(record.khongCoDonGocIPAC);
+    const isKhongTheoDuoiDonGoc =
+        payload.khongTheoDuoiDonGoc !== undefined
+            ? parseBoolFlag(payload.khongTheoDuoiDonGoc)
+            : Boolean(record.khongTheoDuoiDonGoc);
+
+    const incomingSoQD = normalizeOptionalText(payload.soQuyetDinh);
+    const resolvedSoQuyetDinh = incomingSoQD !== undefined ? incomingSoQD : (record.soQuyetDinh ?? null);
+    const incomingNgayQD = normalizeOptionalDate(payload.ngayQuyetDinh);
+    const resolvedNgayQuyetDinh = incomingNgayQD !== undefined ? incomingNgayQD : (record.ngayQuyetDinh ?? null);
+
+    // Kịch bản B: Không có đơn đăng ký gốc do IPAC quản lý -> KHÔNG sinh DonDangKy mới, KHÔNG đóng băng donCu
+    if (isKhongCoDonGocIPAC) {
+        await record.update(
+            {
+                maDonDangKy: null,
+                khongCoDonGocIPAC: true,
+                khongTheoDuoiDonGoc: isKhongTheoDuoiDonGoc,
+                trangThaiDuyet: 1,
+                ngayChapThuan,
+                ngayGhiNhanSuaDoi: payload.ngayGhiNhanSuaDoi || ngayChapThuan,
+                soQuyetDinh: resolvedSoQuyetDinh,
+                ngayQuyetDinh: resolvedNgayQuyetDinh,
+                duocGhiNhanSuaDoi: true,
+                ngayTuChoi: null,
+                lyDoTuChoi: null,
+                hanTraLoi: null,
+                tuDongTuChoi: false,
+            },
+            { transaction }
+        );
+        return { donMoi: null, record };
+    }
+
     // Nếu tờ khai đã sinh đơn mới trước đó thì chỉ cập nhật trạng thái/ngày duyệt
     if (record.maDonDangKy) {
         await record.update(
@@ -206,6 +248,8 @@ export const approveDonSuaDoi_NH_VN = async (record, payload = {}, transaction =
                 trangThaiDuyet: 1,
                 ngayChapThuan,
                 ngayGhiNhanSuaDoi: payload.ngayGhiNhanSuaDoi || ngayChapThuan,
+                soQuyetDinh: resolvedSoQuyetDinh,
+                ngayQuyetDinh: resolvedNgayQuyetDinh,
                 duocGhiNhanSuaDoi: true,
                 ngayTuChoi: null,
                 lyDoTuChoi: null,
@@ -310,11 +354,14 @@ export const approveDonSuaDoi_NH_VN = async (record, payload = {}, transaction =
     const maHoSo = payload.maHoSo || duLieu.maHoSo || donCuPlain.maHoSo || donCuPlain.maHoSoVuViec;
     const maDonDangKyMoi = generateMaDonDangKy(maHoSo);
 
+    const isScenarioA = !isKhongCoDonGocIPAC && (isKhongTheoDuoiDonGoc || String(donCu.trangThaiVuViec) === "6");
+
     const donMoiPayload = {
         ...donCuPlain,
         maDonDangKy: maDonDangKyMoi,
         loaiDon: 2, // 2 = Đã sửa đổi / Sau sửa đổi
         donGoc: 0,
+        ...(isScenarioA ? { trangThaiVuViec: "6" } : {}),
         idKhachHang: idKhachHangMoi,
         maNhanHieu: maNhanHieuMoi,
         idDoiTac: payload.idDoiTac ?? duLieu.idDoiTac ?? donCuPlain.idDoiTac,
@@ -421,6 +468,8 @@ export const approveDonSuaDoi_NH_VN = async (record, payload = {}, transaction =
             trangThaiDuyet: 1,
             ngayChapThuan,
             ngayGhiNhanSuaDoi: payload.ngayGhiNhanSuaDoi || ngayChapThuan,
+            soQuyetDinh: resolvedSoQuyetDinh,
+            ngayQuyetDinh: resolvedNgayQuyetDinh,
             duocGhiNhanSuaDoi: true,
             ngayTuChoi: null,
             lyDoTuChoi: null,
@@ -479,6 +528,8 @@ export const addApplicationSDNHVN = async (req, res) => {
             ngayChapThuan,
             ngayTuChoi,
             lyDoTuChoi,
+            soQuyetDinh,
+            ngayQuyetDinh,
             duLieuThayDoi,
             idKhachHangMoi,
             idKhachHang,
@@ -488,7 +539,12 @@ export const addApplicationSDNHVN = async (req, res) => {
             nhanHieu,
             maSPDVList,
             maNhanSuCapNhap,
+            khongTheoDuoiDonGoc = false,
+            khongCoDonGocIPAC = false,
         } = req.body;
+
+        const flagKhongTheoDuoiDonGoc = parseBoolFlag(khongTheoDuoiDonGoc);
+        const flagKhongCoDonGocIPAC = parseBoolFlag(khongCoDonGocIPAC);
 
         const targetMaDonGoc = maDonDangKyCu || reqMaDonGoc || req.body.maDonDangKy;
         const rawIncomingSoDon = soDonSD !== undefined ? soDonSD : soDon;
@@ -522,10 +578,17 @@ export const addApplicationSDNHVN = async (req, res) => {
                 message: "Đơn đăng ký gốc này đã bị đóng băng (đã sửa đổi / chuyển nhượng), vui lòng lập tờ khai trên đơn kế thừa hiện hành.",
             });
         }
-        if (donCu.trangThaiVuViec && donCu.trangThaiVuViec !== "1") {
+        const statusStr = donCu.trangThaiVuViec ? String(donCu.trangThaiVuViec).trim() : "";
+        const isAllowedTrangThai =
+            !statusStr ||
+            statusStr === "1" ||
+            statusStr === "6" ||
+            flagKhongTheoDuoiDonGoc ||
+            flagKhongCoDonGocIPAC;
+        if (!isAllowedTrangThai) {
             await transaction.rollback();
             return res.status(400).json({
-                message: "Trạng thái đơn phải là đang giải quyết mới được lập đơn sửa đổi.",
+                message: "Trạng thái đơn phải là Đang giải quyết hoặc Không theo đuổi mới được lập đơn sửa đổi.",
             });
         }
         if (donCu.ngayThongBaoCapBang) {
@@ -581,6 +644,8 @@ export const addApplicationSDNHVN = async (req, res) => {
         };
 
         const todayStr = new Date().toISOString().split("T")[0];
+        const normSoQuyetDinh = normalizeOptionalText(soQuyetDinh) ?? null;
+        const normNgayQuyetDinh = normalizeOptionalDate(ngayQuyetDinh) ?? null;
 
         const newSD = await DonSuaDoi_NH_VN.create(
             {
@@ -610,10 +675,14 @@ export const addApplicationSDNHVN = async (req, res) => {
                 idGUQ: idGUQ || null,
                 hanTraLoi: null,
                 tuDongTuChoi: false,
+                khongTheoDuoiDonGoc: flagKhongTheoDuoiDonGoc,
+                khongCoDonGocIPAC: flagKhongCoDonGocIPAC,
                 trangThaiDuyet: parsedTrangThaiDuyet === 2 ? 2 : 0,
                 ngayChapThuan: null,
-                ngayTuChoi: parsedTrangThaiDuyet === 2 ? ngayTuChoi || todayStr : null,
+                ngayTuChoi: parsedTrangThaiDuyet === 2 ? (normalizeOptionalDate(ngayTuChoi) || normNgayQuyetDinh || todayStr) : null,
                 lyDoTuChoi: parsedTrangThaiDuyet === 2 ? lyDoTuChoi || null : null,
+                soQuyetDinh: parsedTrangThaiDuyet === 2 ? normSoQuyetDinh : null,
+                ngayQuyetDinh: parsedTrangThaiDuyet === 2 ? normNgayQuyetDinh : null,
                 duLieuThayDoi: mergedDuLieuThayDoi,
                 maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || null,
             },
@@ -688,8 +757,12 @@ export const updateApplicationSD_VN = async (req, res) => {
             ngayChapThuan,
             ngayTuChoi,
             lyDoTuChoi,
+            soQuyetDinh,
+            ngayQuyetDinh,
             duLieuThayDoi,
             maNhanSuCapNhap,
+            khongTheoDuoiDonGoc,
+            khongCoDonGocIPAC,
         } = req.body;
 
         const targetId = id || idDonSuaDoi;
@@ -767,6 +840,8 @@ export const updateApplicationSD_VN = async (req, res) => {
                 ["giayUyQuyenGoc", giayUyQuyenGoc, (v) => (v === null || v === undefined ? "" : String(Boolean(v)))],
                 ["maUyQuyen", maUyQuyen, normText],
                 ["idGUQ", idGUQ, (v) => (v === null || v === undefined || v === "" ? "" : String(v))],
+                ["khongTheoDuoiDonGoc", khongTheoDuoiDonGoc, parseBoolFlag],
+                ["khongCoDonGocIPAC", khongCoDonGocIPAC, parseBoolFlag],
             ];
             const changed = coreChecks.filter(([key, incoming, norm]) => incoming !== undefined && norm(incoming) !== norm(record[key]));
             if (changed.length > 0) {
@@ -827,15 +902,30 @@ export const updateApplicationSD_VN = async (req, res) => {
                   giayUyQuyenGoc: giayUyQuyenGoc ?? record.giayUyQuyenGoc,
                   maUyQuyen: maUyQuyen ?? record.maUyQuyen,
                   idGUQ: idGUQ === undefined ? record.idGUQ : idGUQ || null,
+                  khongTheoDuoiDonGoc:
+                      khongTheoDuoiDonGoc !== undefined
+                          ? parseBoolFlag(khongTheoDuoiDonGoc)
+                          : Boolean(record.khongTheoDuoiDonGoc),
+                  khongCoDonGocIPAC:
+                      khongCoDonGocIPAC !== undefined
+                          ? parseBoolFlag(khongCoDonGocIPAC)
+                          : Boolean(record.khongCoDonGocIPAC),
                   // Đơn chờ / từ chối không lưu ngày ghi nhận sửa đổi (nextStatus === 1 sẽ set lại khi duyệt)
                   ngayGhiNhanSuaDoi: nextStatus === 1 ? ngayGhiNhanSuaDoi ?? record.ngayGhiNhanSuaDoi : null,
                   duocGhiNhanSuaDoi: nextStatus === 1 ? duocGhiNhanSuaDoi ?? record.duocGhiNhanSuaDoi : false,
               };
         if (staysApproved) {
             adminFields.ngayGhiNhanSuaDoi = ngayGhiNhanSuaDoi ?? record.ngayGhiNhanSuaDoi;
+            const incSoQD = normalizeOptionalText(soQuyetDinh);
+            const incNgayQD = normalizeOptionalDate(ngayQuyetDinh);
+            if (incSoQD !== undefined) adminFields.soQuyetDinh = incSoQD;
+            if (incNgayQD !== undefined) adminFields.ngayQuyetDinh = incNgayQD;
         }
 
         await record.update({ ...adminFields, ...coreFields }, { transaction });
+
+        const incomingSoQD = normalizeOptionalText(soQuyetDinh);
+        const incomingNgayQD = normalizeOptionalDate(ngayQuyetDinh);
 
         let donMoi = null;
         if (nextStatus === 1) {
@@ -843,7 +933,11 @@ export const updateApplicationSD_VN = async (req, res) => {
             donMoi = approved.donMoi;
             await record.update({ hanTraLoi: null, tuDongTuChoi: false }, { transaction });
         } else if (nextStatus === 2) {
-            await rollbackSpawnedChildDon(record, transaction);
+            if (record.maDonDangKy) {
+                await rollbackSpawnedChildDon(record, transaction);
+            }
+            const resolvedSoQD = incomingSoQD !== undefined ? incomingSoQD : (record.soQuyetDinh ?? null);
+            const resolvedNgayQD = incomingNgayQD !== undefined ? incomingNgayQD : (record.ngayQuyetDinh ?? null);
             await record.update(
                 {
                     trangThaiDuyet: 2,
@@ -851,8 +945,10 @@ export const updateApplicationSD_VN = async (req, res) => {
                     soDon: null,
                     ngayChapThuan: null,
                     ngayGhiNhanSuaDoi: null,
-                    ngayTuChoi: ngayTuChoi || record.ngayTuChoi || new Date().toISOString().split("T")[0],
+                    ngayTuChoi: normalizeOptionalDate(ngayTuChoi) || resolvedNgayQD || record.ngayTuChoi || new Date().toISOString().split("T")[0],
                     lyDoTuChoi: lyDoTuChoi !== undefined ? lyDoTuChoi : record.lyDoTuChoi,
+                    soQuyetDinh: resolvedSoQD,
+                    ngayQuyetDinh: resolvedNgayQD,
                     duocGhiNhanSuaDoi: false,
                     hanTraLoi: null,
                     // Giữ cờ tự động từ chối nếu chỉ sửa thông tin khi đơn đã ở trạng thái 2
@@ -862,7 +958,9 @@ export const updateApplicationSD_VN = async (req, res) => {
             );
         } else {
             // nextStatus === 0 (giữ nguyên chờ duyệt hoặc mở lại)
-            await rollbackSpawnedChildDon(record, transaction);
+            if (record.maDonDangKy) {
+                await rollbackSpawnedChildDon(record, transaction);
+            }
             await record.update(
                 {
                     trangThaiDuyet: 0,
@@ -871,6 +969,8 @@ export const updateApplicationSD_VN = async (req, res) => {
                     ngayGhiNhanSuaDoi: null,
                     ngayTuChoi: null,
                     lyDoTuChoi: null,
+                    soQuyetDinh: null,
+                    ngayQuyetDinh: null,
                     duocGhiNhanSuaDoi: false,
                     tuDongTuChoi: false,
                 },
@@ -921,15 +1021,17 @@ export const getApplicationSD_VNDetail = async (req, res) => {
         await autoRejectExpiredDonSuaDoi();
 
         const donInclude = () => [
-            { model: NhanHieu, as: "nhanHieu", attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh", "moTa"] },
+            { model: NhanHieu, as: "nhanHieu", required: false, attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh", "moTa"] },
             {
                 model: KhachHangCuoi,
                 as: "khachHang",
-                include: [{ model: QuocGia, as: "quocGia", attributes: ["maQuocGia", "tenQuocGia"] }],
+                required: false,
+                include: [{ model: QuocGia, as: "quocGia", required: false, attributes: ["maQuocGia", "tenQuocGia"] }],
             },
             {
                 model: DoiTac,
                 as: "doitac",
+                required: false,
                 attributes: ["id", "maDoiTac", "tenDoiTac", "maQuocGia", "diaChi", "sdt", "email"],
             },
             {
@@ -997,7 +1099,8 @@ export const getApplicationSD_VNDetail = async (req, res) => {
                 attributes: [
                     "id", "soDon", "lanSuaDoi", "ngayYeuCau", "ngayGhiNhanSuaDoi", "trangThaiDuyet",
                     "maDonDangKy", "maDonDangKyGoc", "ngayChapThuan", "ngayTuChoi", "hanTraLoi",
-                    "tuDongTuChoi", "createdAt",
+                    "soQuyetDinh", "ngayQuyetDinh",
+                    "tuDongTuChoi", "khongTheoDuoiDonGoc", "khongCoDonGocIPAC", "createdAt",
                 ],
                 order: [["lanSuaDoi", "ASC"], ["createdAt", "ASC"], ["id", "ASC"]],
                 raw: true,
@@ -1033,6 +1136,10 @@ export const getApplicationSD_VNDetail = async (req, res) => {
         };
         plain.nhanSuCapNhap = nhanSuCapNhap;
         plain.tenNhanSuCapNhap = nhanSuCapNhap?.hoTen || null;
+        plain.soQuyetDinh = Number(plain.trangThaiDuyet) === 0 ? null : (plain.soQuyetDinh || null);
+        plain.ngayQuyetDinh = Number(plain.trangThaiDuyet) === 0 ? null : (plain.ngayQuyetDinh || null);
+        plain.khongTheoDuoiDonGoc = Boolean(plain.khongTheoDuoiDonGoc);
+        plain.khongCoDonGocIPAC = Boolean(plain.khongCoDonGocIPAC);
 
         return res.status(200).json(plain);
     } catch (error) {
@@ -1285,11 +1392,11 @@ export const getAllApplicationSD_VN = async (req, res) => {
                     as: "donMoi",
                     required: false,
                     include: [
-                        { model: DonDK_SPDV, attributes: ["maSPDV"] },
+                        { model: DonDK_SPDV, required: false, attributes: ["maSPDV"] },
                         { model: TaiLieu, where: { trangThai: "Chưa nộp" }, required: false, as: "taiLieuChuaNop", attributes: ["tenTaiLieu"] },
-                        { model: NhanHieu, as: "nhanHieu", attributes: ["tenNhanHieu", "linkAnh"] },
-                        { model: KhachHangCuoi, as: "khachHang", attributes: ["tenKhachHang", "maKhachHang"] },
-                        { model: DoiTac, as: "doitac", attributes: ["tenDoiTac", "maDoiTac"] },
+                        { model: NhanHieu, as: "nhanHieu", required: false, attributes: ["tenNhanHieu", "linkAnh"] },
+                        { model: KhachHangCuoi, as: "khachHang", required: false, attributes: ["tenKhachHang", "maKhachHang"] },
+                        { model: DoiTac, as: "doitac", required: false, attributes: ["tenDoiTac", "maDoiTac"] },
                     ],
                 },
                 {
@@ -1297,11 +1404,11 @@ export const getAllApplicationSD_VN = async (req, res) => {
                     as: "donGoc",
                     required: false,
                     include: [
-                        { model: DonDK_SPDV, attributes: ["maSPDV"] },
+                        { model: DonDK_SPDV, required: false, attributes: ["maSPDV"] },
                         { model: TaiLieu, where: { trangThai: "Chưa nộp" }, required: false, as: "taiLieuChuaNop", attributes: ["tenTaiLieu"] },
-                        { model: NhanHieu, as: "nhanHieu", attributes: ["tenNhanHieu", "linkAnh"] },
-                        { model: KhachHangCuoi, as: "khachHang", attributes: ["tenKhachHang", "maKhachHang"] },
-                        { model: DoiTac, as: "doitac", attributes: ["tenDoiTac", "maDoiTac"] },
+                        { model: NhanHieu, as: "nhanHieu", required: false, attributes: ["tenNhanHieu", "linkAnh"] },
+                        { model: KhachHangCuoi, as: "khachHang", required: false, attributes: ["tenKhachHang", "maKhachHang"] },
+                        { model: DoiTac, as: "doitac", required: false, attributes: ["tenDoiTac", "maDoiTac"] },
                     ],
                 },
             ],
@@ -1457,6 +1564,10 @@ export const getAllApplicationSD_VN = async (req, res) => {
                 ndSuaNhomSPDV: () => rec.ndSuaNhomSPDV || null,
                 suaDoiNoiDungKhac: () => rec.suaDoiNoiDungKhac ?? null,
                 ndSuaDoiNoiDungKhac: () => rec.ndSuaDoiNoiDungKhac || null,
+                soQuyetDinh: () => (Number(rec.trangThaiDuyet) === 0 ? null : rec.soQuyetDinh || null),
+                ngayQuyetDinh: () => (Number(rec.trangThaiDuyet) === 0 ? null : rec.ngayQuyetDinh || null),
+                khongTheoDuoiDonGoc: () => Boolean(rec.khongTheoDuoiDonGoc),
+                khongCoDonGocIPAC: () => Boolean(rec.khongCoDonGocIPAC),
             };
 
             const row = {
@@ -1476,8 +1587,12 @@ export const getAllApplicationSD_VN = async (req, res) => {
                 ngayChapThuan: rec.ngayChapThuan,
                 ngayTuChoi: rec.ngayTuChoi,
                 lyDoTuChoi: rec.lyDoTuChoi,
+                soQuyetDinh: Number(rec.trangThaiDuyet) === 0 ? null : (rec.soQuyetDinh || null),
+                ngayQuyetDinh: Number(rec.trangThaiDuyet) === 0 ? null : (rec.ngayQuyetDinh || null),
                 hanTraLoi: rec.hanTraLoi || null,
                 tuDongTuChoi: Boolean(rec.tuDongTuChoi),
+                khongTheoDuoiDonGoc: Boolean(rec.khongTheoDuoiDonGoc),
+                khongCoDonGocIPAC: Boolean(rec.khongCoDonGocIPAC),
                 soLanThongBaoCuc: Number(phanHoiStat?.soLan) || 0,
                 dangChoTraLoiCuc: (Number(phanHoiStat?.chuaTraLoi) || 0) > 0,
                 loaiDonGoc: loaiDonGocMap.get(rec.id) ?? null,
@@ -1541,7 +1656,9 @@ export const deleteApplicationSD_VN = async (req, res) => {
             return res.status(404).json({ message: "Không tìm thấy tờ khai sửa đổi!" });
         }
 
-        await rollbackSpawnedChildDon(record, transaction);
+        if (record.maDonDangKy) {
+            await rollbackSpawnedChildDon(record, transaction);
+        }
         await record.destroy({ transaction });
         await transaction.commit();
 

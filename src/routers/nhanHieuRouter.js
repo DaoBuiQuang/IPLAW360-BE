@@ -223,6 +223,6 @@ router.put("/brand/edit", updateNhanHieu);
  *       404:
  *         description: Không tìm thấy nhãn hiệu
  */
-router.post("/brand/delete", deleteNhanHieu);
+router.post("/brand/delete", authenticateUser, authorizeRoles("admin", "staff"), deleteNhanHieu);
 
 export default router;

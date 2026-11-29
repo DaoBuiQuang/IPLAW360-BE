@@ -6,6 +6,7 @@ import {
   updateContact,
   deleteContact,
 } from "../controllers/nguoiLienHeController.js";
+import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 
 const router = express.Router();
 
@@ -150,6 +151,6 @@ router.post("/contacts/update", updateContact);
  *       404:
  *         description: Không tìm thấy người liên hệ
  */
-router.post("/contacts/delete", deleteContact);
+router.post("/contacts/delete", authenticateUser, authorizeRoles("admin", "staff"), deleteContact);
 
 export default router;

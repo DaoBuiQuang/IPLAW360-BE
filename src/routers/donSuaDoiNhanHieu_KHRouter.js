@@ -39,7 +39,7 @@ router.post("/application_sd_nh_kh/add", authenticateUser, authorizeRoles("admin
  *       200:
  *         description: Lấy danh sách thành công
  */
-router.post("/application_sd_nh_kh/list", authenticateUser, authorizeRoles("admin", "staff"), getAllApplicationSD_KH);
+router.post("/application_sd_nh_kh/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getAllApplicationSD_KH);
 
 /**
  * @swagger
@@ -53,8 +53,8 @@ router.post("/application_sd_nh_kh/list", authenticateUser, authorizeRoles("admi
  *       200:
  *         description: Lấy chi tiết thành công
  */
-router.post("/application_sd_nh_kh/detail", authenticateUser, authorizeRoles("admin", "staff"), getApplicationSD_KHDetail);
-router.get("/application_sd_nh_kh/detail/:id", authenticateUser, authorizeRoles("admin", "staff"), getApplicationSD_KHDetail);
+router.post("/application_sd_nh_kh/detail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplicationSD_KHDetail);
+router.get("/application_sd_nh_kh/detail/:id", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplicationSD_KHDetail);
 
 /**
  * @swagger
@@ -121,6 +121,6 @@ router.delete("/application_sd_nh_kh/phan-hoi/:phanHoiId", authenticateUser, aut
 
 // ==================== ĐƠN SỬA ĐỔI GCN NHÃN HIỆU CAMPUCHIA ====================
 router.post("/application_sd_gcn_nh_kh/add", authenticateUser, authorizeRoles("admin", "staff"), addApplicationSD_GCN_NHKH);
-router.post("/application_sd_gcn_nh_kh/list", authenticateUser, authorizeRoles("admin", "staff"), getAllApplication_SD_KH);
+router.post("/application_sd_gcn_nh_kh/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getAllApplication_SD_KH);
 
 export default router;

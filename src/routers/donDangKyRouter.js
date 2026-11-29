@@ -1,6 +1,7 @@
 import express from "express";
 import { createApplication, deleteApplication, getAllApplication, getApplicationById, getApplicationsByGUQ, getApplicationsByMaKhachHang, getFullApplicationDetail, getMaKhachHangByMaHoSoVuViec, exportApplicationsToExcel, updateApplication, getApplicationOptions } from "../controllers/donDangKyController.js";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
+import { authorizeExportOrTraineeRequest } from "../controllers/traineeRequestController.js";
 const router = express.Router();
 
 /**
@@ -296,7 +297,7 @@ router.post("/application/getApplicationByGiayUyQuyenGoc", getApplicationsByMaKh
  *       500:
  *         description: Lỗi server
  */
-router.post("/application/export-excel", authenticateUser, exportApplicationsToExcel);
+router.post("/application/export-excel", authenticateUser, authorizeExportOrTraineeRequest("admin", "staff", "manager"), exportApplicationsToExcel);
 
 /**
  * @swagger

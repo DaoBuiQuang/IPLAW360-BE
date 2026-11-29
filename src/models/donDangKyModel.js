@@ -103,7 +103,7 @@ export const DonDangKy = sequelize.define("DonDangKy", {
 
     maNhanHieu: {
         type: DataTypes.INTEGER,
-        allowNull: false,
+        allowNull: true,
         references: {
             model: NhanHieu,
             key: "maNhanHieu",
@@ -290,7 +290,13 @@ export const DonDangKy = sequelize.define("DonDangKy", {
         type: DataTypes.BOOLEAN,
         allowNull: false,
         defaultValue: false,
-        comment: '1: Đơn tiếp nhận từ đại diện khác'
+        comment: '1: Đơn chuyển đại diện cho IPAC'
+    },
+    laDonChiDinhNghiepVu: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+        comment: '1: Đơn được chỉ định nghiệp vụ cho IPAC (không theo đuổi)'
     }
 }, {
     timestamps: true,

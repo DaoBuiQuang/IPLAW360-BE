@@ -1,178 +1,59 @@
-import { NhanHieu } from "../../models/nhanHieuModel.js";
-// import { TaiLieu } from "../../models/taiLieuModel.js";
-import { Op, literal } from "sequelize";
-import dayjs from "dayjs";
+import { Op, literal, fn, col } from "sequelize";
+import { sequelize } from "../../config/db.js";
 import { sendGenericNotification } from "../../utils/notificationHelper.js";
-import { SanPham_DichVu } from "../../models/sanPham_DichVuModel.js";
-import cron from 'node-cron';
-import { Sequelize } from "sequelize";
+import { NhanHieu } from "../../models/nhanHieuModel.js";
 import { KhachHangCuoi } from "../../models/khanhHangCuoiModel.js";
-import { TaiLieu_KH } from "../../models/KH/taiLieuKH_Model.js";
-import { LichSuGiaHan_KH } from "../../models/KH/lichSuGiaHan_KH.js";
+import { DoiTac } from "../../models/doiTacModel.js";
+import { QuocGia } from "../../models/quocGiaModel.js";
+import { GiayUyQuyen } from "../../models/GiayUyQuyenModel.js";
+import { NhanSu } from "../../models/nhanSuModel.js";
+import { GCN_NH } from "../../models/GCN_NHModel.js";
 import { DonGiaHan_NH_VN } from "../../models/VN_GiaHan_NH/donGiaHanNH_VNModel.js";
 import { TaiLieuGH_NH_VN } from "../../models/VN_GiaHan_NH/taiLieuGH_NH_VN_Model.js";
-import { VuViec } from "../../models/vuViecModel.js";
-import crypto from "crypto";
-import { GCN_NH } from "../../models/GCN_NHModel.js";
-import { DoiTac } from "../../models/doiTacModel.js";
+import { LichSuPhanHoiGiaHan_NH_VN } from "../../models/VN_GiaHan_NH/lichSuPhanHoiGiaHanNH_VNModel.js";
+import { computeRenewalDates } from "../../utils/gcnDateHelper.js";
+import { todayVN } from "../NH_VN_SD/donSuaDoi_NH_VNController.js";
 
-// export const getAllApplication_GH_VN = async (req, res) => {
-//     try {
-//         const {
-//             tenNhanHieu,
-//             trangThaiDon,
-//             searchText,
-//             fields = [],
-//             filterCondition = {},
-//             pageIndex = 1,
-//             pageSize = 20
-//         } = req.body;
+const parseBoolFlag = (val) => val === true || val === "true" || val === 1 || val === "1";
 
-//         if (!fields.includes("maDonDangKy")) {
-//             fields.push("maDonDangKy");
-//         }
+const normalizeOptionalText = (val) => {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    const trimmed = String(val).trim();
+    return trimmed === "" ? null : trimmed;
+};
 
-//         const offset = (pageIndex - 1) * pageSize;
-//         const {
-//             selectedField,
-//             fromDate,
-//             toDate,
-//             sortByHanXuLy,
-//             sortByHanTraLoi
-//         } = filterCondition;
+const normalizeOptionalDate = normalizeOptionalText;
 
-//         const whereCondition = {};
+const parseJsonObject = (raw) => {
+    if (!raw) return {};
+    if (typeof raw === "string") {
+        try {
+            const p = JSON.parse(raw);
+            return p && typeof p === "object" ? p : {};
+        } catch {
+            return {};
+        }
+    }
+    return typeof raw === "object" ? raw : {};
+};
 
-//         //if (maNhanHieu) whereCondition.maNhanHieu = maNhanHieu;
-//         if (trangThaiDon) whereCondition.trangThaiDon = trangThaiDon;
+const addDays = (dateStr, days) => {
+    const d = new Date(`${dateStr}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
+};
 
-//         if (searchText) {
-//             const cleanText = searchText.replace(/-/g, '');
-//             whereCondition[Op.or] = [
-//                 { soDon: { [Op.like]: `%${searchText}%` } },
-//                 literal(`REPLACE(soDon, '-', '') LIKE '%${cleanText}%'`),
-//                 { maHoSoVuViec: { [Op.like]: `%${searchText}%` } },
-//                 literal(`REPLACE(maHoSoVuViec, '-', '') LIKE '%${cleanText}%'`)
-//             ];
-//         }
-
-//         if (selectedField && fromDate && toDate) {
-//             whereCondition[selectedField] = { [Op.between]: [fromDate, toDate] };
-//         }
-
-//         if (fields.includes("trangThaiHoanThienHoSoTaiLieu")) {
-//             fields.push("taiLieuChuaNop", "ngayHoanThanhHoSoTaiLieu_DuKien");
-//         }
-//         if (!fields.includes("hanXuLy")) {
-//             fields.push("hanXuLy");
-//         }
-
-//         // ORDER theo sortBy...
-//         // const order = [];
-//         // if (sortByHanTraLoi) {
-//         //     order.push([Sequelize.literal('"hanTraLoi" IS NULL'), 'ASC']); // NULL xuống cuối
-//         //     order.push(['hanTraLoi', 'ASC']);
-//         // }
-//         // if (sortByHanXuLy) {
-//         //     order.push([Sequelize.literal('"hanXuLy" IS NULL'), 'ASC']);
-//         //     order.push(['hanXuLy', 'ASC']);
-//         // }
-
-//         const order = [];
-
-//         if (sortByHanTraLoi) {
-//             order.push([Sequelize.literal('hanTraLoi IS NULL'), 'ASC']); // NULL = TRUE (1), ASC đẩy xuống cuối
-//             order.push(['hanTraLoi', 'ASC']); // sắp xếp ngày tăng dần
-//         }
-
-//         if (sortByHanXuLy) {
-//             order.push([Sequelize.literal('hanXuLy IS NULL'), 'ASC']);
-//             order.push(['hanXuLy', 'ASC']);
-//         }
-
-
-//         const { count: totalItems, rows: applications } = await DonGiaHan_NH_VN.findAndCountAll({
-//             where: whereCondition,
-//             distinct: true,
-//             col: 'maDonGiaHan',
-//             include: [
-
-//                 {
-//                     model: NhanHieu,
-//                     as: 'NhanHieu',
-//                     attributes: ['tenNhanHieu'],
-//                     required: !!tenNhanHieu,
-//                     where: tenNhanHieu ? { tenNhanHieu: { [Op.like]: `%${tenNhanHieu}%` } } : undefined
-//                 }
-//             ],
-//             limit: pageSize,
-//             offset: offset,
-//             order
-//         });
-
-//         if (!applications || applications.length === 0) {
-//             return res.status(404).json({ message: "Không có đơn đăng ký nào" });
-//         }
-
-//         const fieldMap = {
-//             maHoSoVuViec: app => app.maHoSoVuViec,
-//             soDon: app => app.soDon,
-//             tenNhanHieu: app => app.NhanHieu?.tenNhanHieu || null,
-//             trangThaiDon: app => app.trangThaiDon,
-//             ngayNopDon: app => app.ngayNopDon,
-
-//             ngayNhanBang: app => app.ngayNhanBang,
-//             soBang: app => app.soBang,
-//             ngayCapBang: app => app.ngayCapBang,
-//             ngayHetHanBang: app => app.ngayHetHanBang,
-//             ngayGuiBangChoKhachHang: app => app.ngayGuiBangChoKhachHang,
-//             trangThaiHoanThienHoSoTaiLieu: app => {
-//                 if (app.ngayHoanThanhHoSoTaiLieu) return "Hoàn thành";
-//                 return app.trangThaiHoanThienHoSoTaiLieu || "Chưa hoàn thành";
-//             },
-
-//             // dsSPDV: app => app.DonGH_NH_VN_SPDV?.map(sp => ({ maSPDV: sp.maSPDV })) || [],
-//             hanXuLy: app => app.hanXuLy,
-//             hanTraLoi: app => app.hanTraLoi,
-//         };
-
-//         const result = applications.map(app => {
-//             const row = {};
-//             fields.forEach(field => {
-//                 if (fieldMap[field]) {
-//                     row[field] = fieldMap[field](app);
-//                 }
-//             });
-//             return row;
-//         });
-
-//         res.status(200).json({
-//             data: result,
-//             pagination: {
-//                 totalItems,
-//                 totalPages: Math.ceil(totalItems / pageSize),
-//                 pageIndex: Number(pageIndex),
-//                 pageSize: Number(pageSize)
-//             }
-//         });
-//     } catch (error) {
-//         console.error("Lỗi getAllApplication:", error);
-//         res.status(500).json({ message: error.message });
-//     }
-// };
-
-// Helper for token-based substring search (case-insensitive)
 const buildTokensSearch = (val, field) => {
     if (!val) return undefined;
     const tokens = String(val).trim().split(/\s+/).filter(Boolean);
     if (!tokens.length) return undefined;
     if (tokens.length === 1) return { [field]: { [Op.like]: `%${tokens[0]}%` } };
     return {
-        [Op.and]: tokens.map(tok => ({ [field]: { [Op.like]: `%${tok}%` } }))
+        [Op.and]: tokens.map((tok) => ({ [field]: { [Op.like]: `%${tok}%` } })),
     };
 };
 
-// Helper for customer multi-field token search (tenKhachHang + maKhachHang)
 const buildCustomerSearch = (val) => {
     if (!val) return undefined;
     const tokens = String(val).trim().split(/\s+/).filter(Boolean);
@@ -182,20 +63,19 @@ const buildCustomerSearch = (val) => {
             [Op.or]: [
                 { tenKhachHang: { [Op.like]: `%${tokens[0]}%` } },
                 { maKhachHang: { [Op.like]: `%${tokens[0]}%` } },
-            ]
+            ],
         };
     }
     return {
-        [Op.and]: tokens.map(tok => ({
+        [Op.and]: tokens.map((tok) => ({
             [Op.or]: [
                 { tenKhachHang: { [Op.like]: `%${tok}%` } },
                 { maKhachHang: { [Op.like]: `%${tok}%` } },
-            ]
-        }))
+            ],
+        })),
     };
 };
 
-// Helper for partner multi-field token search (tenDoiTac + maDoiTac)
 const buildPartnerSearch = (val) => {
     if (!val) return undefined;
     const tokens = String(val).trim().split(/\s+/).filter(Boolean);
@@ -205,53 +85,276 @@ const buildPartnerSearch = (val) => {
             [Op.or]: [
                 { tenDoiTac: { [Op.like]: `%${tokens[0]}%` } },
                 { maDoiTac: { [Op.like]: `%${tokens[0]}%` } },
-            ]
+            ],
         };
     }
     return {
-        [Op.and]: tokens.map(tok => ({
+        [Op.and]: tokens.map((tok) => ({
             [Op.or]: [
                 { tenDoiTac: { [Op.like]: `%${tok}%` } },
                 { maDoiTac: { [Op.like]: `%${tok}%` } },
-            ]
-        }))
+            ],
+        })),
     };
 };
 
+/**
+ * Đồng bộ DonGiaHan_NH_VN.hanTraLoi theo vòng phản hồi mới nhất chưa trả lời.
+ */
+export const syncActiveHanTraLoiGiaHan_VN = async (idDonGiaHan, transaction = null) => {
+    const don = await DonGiaHan_NH_VN.findByPk(idDonGiaHan, {
+        attributes: ["id", "trangThaiDuyet"],
+        transaction,
+    });
+    if (!don) return null;
+
+    let nextHan = null;
+    if (Number(don.trangThaiDuyet) === 0) {
+        const latestUnanswered = await LichSuPhanHoiGiaHan_NH_VN.findOne({
+            where: { idDonGiaHan, ngayTraLoi: { [Op.is]: null } },
+            attributes: ["id", "lanThongBao", "hanTraLoi"],
+            order: [["lanThongBao", "DESC"], ["id", "DESC"]],
+            transaction,
+        });
+        nextHan = latestUnanswered?.hanTraLoi || null;
+    }
+    await DonGiaHan_NH_VN.update({ hanTraLoi: nextHan }, { where: { id: idDonGiaHan }, transaction });
+    return nextHan;
+};
+
+let lastAutoRejectGHVNAt = 0;
+const AUTO_REJECT_GH_VN_THROTTLE_MS = 60 * 1000;
+
+/**
+ * Tự động chuyển Từ chối các đơn gia hạn GCN VN đang chờ (0) đã quá hạn trả lời Cục SHTT.
+ */
+export const autoRejectExpiredDonGiaHan_VN = async ({ force = false, id = null } = {}) => {
+    const now = Date.now();
+    if (!id && !force && now - lastAutoRejectGHVNAt < AUTO_REJECT_GH_VN_THROTTLE_MS) return 0;
+    if (!id) lastAutoRejectGHVNAt = now;
+
+    try {
+        const tbl = DonGiaHan_NH_VN.getTableName();
+        const tblName = typeof tbl === "string" ? tbl : tbl.tableName;
+        const [, meta] = await sequelize.query(
+            `UPDATE \`${tblName}\`
+             SET trangThaiDuyet = 2,
+                 tuDongTuChoi = 1,
+                 ngayChapThuan = NULL,
+                 ngayTuChoi = hanTraLoi,
+                 lyDoTuChoi = COALESCE(NULLIF(TRIM(lyDoTuChoi), ''),
+                     CONCAT('Tự động từ chối do quá hạn trả lời thông báo của Cục SHTT (Hạn: ', DATE_FORMAT(hanTraLoi, '%d/%m/%Y'), ')')),
+                 hanTraLoi = NULL,
+                 updatedAt = NOW()
+             WHERE trangThaiDuyet = 0
+               AND hanTraLoi IS NOT NULL
+               AND hanTraLoi < :today
+               ${id ? "AND id = :id" : ""}`,
+            { replacements: { today: todayVN(), id } }
+        );
+        return Number(meta?.affectedRows ?? meta?.rowCount ?? meta ?? 0) || 0;
+    } catch (err) {
+        console.error("❌ autoRejectExpiredDonGiaHan_VN:", err.message);
+        return 0;
+    }
+};
+
+/**
+ * Kiểm tra xem có đơn gia hạn lần sau đã duyệt (trangThaiDuyet = 1) trên cùng GCN hay không
+ */
+const hasLaterApprovedRenewal = async (record, transaction) => {
+    if (!record?.idGCN_NH) return false;
+    const countLater = await DonGiaHan_NH_VN.count({
+        where: {
+            idGCN_NH: record.idGCN_NH,
+            trangThaiDuyet: 1,
+            id: { [Op.ne]: record.id },
+            [Op.or]: [
+                { lanGiaHan: { [Op.gt]: Number(record.lanGiaHan) || 1 } },
+                {
+                    lanGiaHan: Number(record.lanGiaHan) || 1,
+                    id: { [Op.gt]: record.id },
+                },
+            ],
+        },
+        transaction,
+    });
+    return countLater > 0;
+};
+
+/**
+ * Hoàn nguyên ngày hết hạn / hạn gia hạn của GCN về snapshot cũ nếu chưa có lần gia hạn sau duyệt
+ */
+const rollbackGCNDatesIfAllowed = async (record, gcn, transaction) => {
+    if (!record || !gcn) return;
+    if (Number(record.trangThaiDuyet) !== 1) return;
+    if (record.ngayHetHanCu === undefined && record.hanGiaHanCu === undefined) return;
+    if (record.ngayHetHanCu === null && record.hanGiaHanCu === null) return;
+
+    const hasLater = await hasLaterApprovedRenewal(record, transaction);
+    if (hasLater) return;
+
+    await gcn.update(
+        {
+            ngayHetHanBang: record.ngayHetHanCu ?? gcn.ngayHetHanBang,
+            hanGiaHan: record.hanGiaHanCu ?? gcn.hanGiaHan,
+        },
+        { transaction }
+    );
+};
+
+/**
+ * Helper duyệt Chấp thuận (trangThaiDuyet = 1) cho Đơn gia hạn GCN VN
+ */
+const approveDonGiaHan_VN = async (record, gcn, payload = {}, transaction) => {
+    const ngayChapThuan =
+        normalizeOptionalDate(payload.ngayChapThuan) ||
+        normalizeOptionalDate(payload.ngayQuyetDinhGiaHan) ||
+        normalizeOptionalDate(payload.ngayQuyetDinh) ||
+        record.ngayChapThuan ||
+        record.ngayQuyetDinhGiaHan ||
+        todayVN();
+
+    const incomingSoQD = normalizeOptionalText(payload.soQuyetDinh);
+    const resolvedSoQuyetDinh = incomingSoQD !== undefined ? incomingSoQD : (record.soQuyetDinh ?? null);
+    const incomingNgayQD = normalizeOptionalDate(payload.ngayQuyetDinh);
+    const resolvedNgayQuyetDinh = incomingNgayQD !== undefined ? incomingNgayQD : (record.ngayQuyetDinh ?? ngayChapThuan);
+
+    const shouldSnapshotOld = record.ngayHetHanCu === null || record.ngayHetHanCu === undefined;
+    const ngayHetHanCu = shouldSnapshotOld ? (gcn.ngayHetHanBang || null) : record.ngayHetHanCu;
+    const hanGiaHanCu = shouldSnapshotOld ? (gcn.hanGiaHan || null) : record.hanGiaHanCu;
+
+    const { ngayHetHanMoi, hanGiaHanMoi } = computeRenewalDates({
+        currentNgayHetHanBang: ngayHetHanCu ?? gcn.ngayHetHanBang,
+        ngayNopDon: gcn.ngayNopDon,
+        customNgayHetHanMoi: normalizeOptionalDate(payload.ngayHetHanMoi),
+        customHanGiaHanMoi: normalizeOptionalDate(payload.hanGiaHanMoi),
+    });
+
+    if (ngayHetHanMoi) {
+        await gcn.update(
+            {
+                ngayHetHanBang: ngayHetHanMoi,
+                hanGiaHan: hanGiaHanMoi,
+                tinhTrangPhapLy: "CON_HIEU_LUC",
+            },
+            { transaction }
+        );
+    }
+
+    await record.update(
+        {
+            trangThaiDuyet: 1,
+            ngayChapThuan,
+            ngayQuyetDinhGiaHan: payload.ngayQuyetDinhGiaHan ?? record.ngayQuyetDinhGiaHan ?? ngayChapThuan,
+            soQuyetDinh: resolvedSoQuyetDinh,
+            ngayQuyetDinh: resolvedNgayQuyetDinh,
+            ngayHetHanCu,
+            hanGiaHanCu,
+            ngayHetHanMoi: normalizeOptionalDate(payload.ngayHetHanMoi) ?? ngayHetHanMoi ?? record.ngayHetHanMoi,
+            hanGiaHanMoi: normalizeOptionalDate(payload.hanGiaHanMoi) ?? hanGiaHanMoi ?? record.hanGiaHanMoi,
+            ngayTuChoi: null,
+            lyDoTuChoi: null,
+            hanTraLoi: null,
+            tuDongTuChoi: false,
+        },
+        { transaction }
+    );
+};
+
+/**
+ * 1. DANH SÁCH ĐƠN GIA HẠN GCN NHÃN HIỆU VN (SQL WHERE + Pagination)
+ * POST /api/application_gh_nh_vn/list
+ */
 export const getAllApplication_GH_VN = async (req, res) => {
     try {
+        await autoRejectExpiredDonGiaHan_VN();
+
+        const body = req.body || {};
         const {
             soBang,
             searchText,
             customerName,
             partnerName,
             brandName,
+            trangThaiDuyet,
+            phamViGiaHan,
+            idGCN_NH,
+            filterCondition = {},
             pageIndex = 1,
             pageSize = 20,
-        } = req.body;
-        const offset = (pageIndex - 1) * pageSize;
+        } = body;
+
+        const safePageIndex = Math.max(Number(pageIndex) || 1, 1);
+        const safePageSize = Math.min(Math.max(Number(pageSize) || 20, 1), 5000);
+        const offset = (safePageIndex - 1) * safePageSize;
 
         const searchTerm = String(searchText || soBang || "").trim();
-        const effectiveCustomerName = customerName || req.body?.tenKhachHang || req.body?.maKhachHang;
-        const effectivePartnerName = partnerName || req.body?.tenDoiTac || req.body?.maDoiTac;
-        const effectiveBrandName = brandName || req.body?.tenNhanHieu || req.body?.maNhanHieu;
+        const effectiveCustomerName = customerName || body.tenKhachHang || body.maKhachHang;
+        const effectivePartnerName = partnerName || body.tenDoiTac || body.maDoiTac;
+        const effectiveBrandName = brandName || body.tenNhanHieu || body.maNhanHieu;
+
+        const hanTraLoiFilter = body.hanTraLoiFilter ?? filterCondition.hanTraLoiFilter;
+        const sortByHanTraLoi = body.sortByHanTraLoi ?? filterCondition.sortByHanTraLoi;
+        const selectedField = body.selectedField ?? filterCondition.selectedField;
+        const fromDate = body.fromDate ?? filterCondition.fromDate;
+        const toDate = body.toDate ?? filterCondition.toDate;
 
         const whereCondition = {};
 
-        // ✅ Nếu người dùng nhập "searchText" hoặc "soBang", sẽ tìm trong số đơn gia hạn soDon, số bằng GCN.soBang, số đơn gốc GCN.soDon, mã hồ sơ GCN.maHoSo
+        if (idGCN_NH) {
+            whereCondition.idGCN_NH = Number(idGCN_NH);
+        }
+        if (trangThaiDuyet !== undefined && trangThaiDuyet !== null && trangThaiDuyet !== "") {
+            whereCondition.trangThaiDuyet = Number(trangThaiDuyet);
+        }
+        if (phamViGiaHan) {
+            whereCondition.phamViGiaHan = String(phamViGiaHan).trim().toUpperCase();
+        }
         if (searchTerm) {
             whereCondition[Op.or] = [
-                { "$DonGiaHan_NH_VN.soDon$": { [Op.like]: `%${searchTerm}%` } },
+                { soDon: { [Op.like]: `%${searchTerm}%` } },
+                { maHoSoTTHC: { [Op.like]: `%${searchTerm}%` } },
+                { soQuyetDinh: { [Op.like]: `%${searchTerm}%` } },
                 { "$gcn.soBang$": { [Op.like]: `%${searchTerm}%` } },
                 { "$gcn.soDon$": { [Op.like]: `%${searchTerm}%` } },
                 { "$gcn.maHoSo$": { [Op.like]: `%${searchTerm}%` } },
             ];
         }
 
+        if (hanTraLoiFilter) {
+            const today = todayVN();
+            if (["<3", "<7", "<15", "<30"].includes(hanTraLoiFilter)) {
+                whereCondition.hanTraLoi = { [Op.between]: [today, addDays(today, Number(hanTraLoiFilter.slice(1)))] };
+            } else if (hanTraLoiFilter === "overdue") {
+                whereCondition.hanTraLoi = { [Op.lt]: today };
+            }
+        }
+
+        const ALLOWED_DATE_FIELDS = new Set(["ngayNopYCGiaHan", "ngayChapThuan", "ngayDangBa", "hanTraLoi"]);
+        if (selectedField && ALLOWED_DATE_FIELDS.has(selectedField) && (fromDate || toDate)) {
+            if (fromDate && toDate) {
+                whereCondition[selectedField] = { [Op.between]: [fromDate, toDate] };
+            } else if (fromDate) {
+                whereCondition[selectedField] = { [Op.gte]: fromDate };
+            } else if (toDate) {
+                whereCondition[selectedField] = { [Op.lte]: toDate };
+            }
+        }
+
+        const order = [];
+        if (sortByHanTraLoi) {
+            order.push([literal("`DonGiaHan_NH_VN`.`hanTraLoi` IS NULL"), "ASC"]);
+            order.push(["hanTraLoi", String(sortByHanTraLoi).toLowerCase() === "desc" ? "DESC" : "ASC"]);
+        }
+        order.push(["updatedAt", "DESC"], ["createdAt", "DESC"]);
+
         const { count: totalItems, rows } = await DonGiaHan_NH_VN.findAndCountAll({
             where: whereCondition,
+            attributes: { exclude: ["duLieuToKhai"] },
             distinct: true,
             col: "id",
+            subQuery: false,
             include: [
                 {
                     model: GCN_NH,
@@ -268,12 +371,13 @@ export const getAllApplication_GH_VN = async (req, res) => {
                         "hanGiaHan",
                         "dsNhomSPDV",
                         "ngayNopDon",
+                        "tinhTrangPhapLy",
                     ],
                     include: [
                         {
                             model: NhanHieu,
                             as: "NhanHieu",
-                            attributes: ["tenNhanHieu"],
+                            attributes: ["tenNhanHieu", "linkAnh"],
                             required: !!effectiveBrandName,
                             where: buildTokensSearch(effectiveBrandName, "tenNhanHieu"),
                         },
@@ -294,19 +398,43 @@ export const getAllApplication_GH_VN = async (req, res) => {
                     ],
                 },
             ],
-            order: [["updatedAt", "DESC"], ["createdAt", "DESC"]],
-            limit: pageSize,
+            order,
+            limit: safePageSize,
             offset,
         });
 
-        // ✅ Trả về dữ liệu + pagination
+        const pagedIds = rows.map((r) => r.id);
+        const phanHoiStats = pagedIds.length
+            ? await LichSuPhanHoiGiaHan_NH_VN.findAll({
+                  attributes: [
+                      "idDonGiaHan",
+                      [fn("COUNT", col("id")), "soLan"],
+                      [fn("SUM", literal("CASE WHEN ngayTraLoi IS NULL THEN 1 ELSE 0 END")), "chuaTraLoi"],
+                  ],
+                  where: { idDonGiaHan: { [Op.in]: pagedIds } },
+                  group: ["idDonGiaHan"],
+                  raw: true,
+              })
+            : [];
+        const phanHoiMap = new Map(phanHoiStats.map((s) => [s.idDonGiaHan, s]));
+
+        const data = rows.map((r) => {
+            const plain = r.toJSON();
+            const stat = phanHoiMap.get(plain.id);
+            plain.soLanThongBaoCuc = Number(stat?.soLan) || 0;
+            plain.dangChoTraLoiCuc = (Number(stat?.chuaTraLoi) || 0) > 0;
+            plain.soQuyetDinh = Number(plain.trangThaiDuyet) === 0 ? null : (plain.soQuyetDinh || null);
+            plain.ngayQuyetDinh = Number(plain.trangThaiDuyet) === 0 ? null : (plain.ngayQuyetDinh || null);
+            return plain;
+        });
+
         return res.status(200).json({
-            data: rows,
+            data,
             pagination: {
                 totalItems,
-                totalPages: Math.ceil(totalItems / pageSize),
-                pageIndex: Number(pageIndex),
-                pageSize: Number(pageSize),
+                totalPages: Math.ceil(totalItems / safePageSize),
+                pageIndex: safePageIndex,
+                pageSize: safePageSize,
             },
         });
     } catch (error) {
@@ -318,67 +446,13 @@ export const getAllApplication_GH_VN = async (req, res) => {
     }
 };
 
-
-
-// export const getApplicationById_GH_VN = async (req, res) => {
-//     try {
-//         const { maDonGiaHan } = req.body;
-//         if (!maDonGiaHan) return res.status(400).json({ message: "Thiếu mã đơn đăng ký" });
-
-//         const don = await DonGiaHan_NH_VN.findOne({
-//             where: { maDonGiaHan },
-//             include: [
-//                 {
-//                     model: TaiLieuGH_NH_VN,
-//                     as: "TaiLieuGH_NH_VN",
-//                     attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai"]
-//                 },
-//                 {
-//                     model: NhanHieu,
-//                     as: "NhanHieu",
-//                     attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh"]
-//                 }
-//             ]
-//         });
-
-
-//         if (!don) return res.status(404).json({ message: "Không tìm thấy đơn đăng ký" });
-
-//         const plainDon = don.toJSON();
-//         const vuViecs = await VuViec.findAll({
-//             where: { maHoSo: plainDon.maHoSo },
-//             attributes: ["id", "maHoSo", "tenVuViec", "soDon", "idKhachHang", "ngayTaoVV", "deadline", "softDeadline", "soTien", "loaiTienTe", "xuatBill", "isMainCase", "maNguoiXuLy"],
-//             order: [["createdAt", "DESC"]]
-//         });
-
-//         // gắn vào kết quả trả về (dạng mảng)
-//         plainDon.vuViec = vuViecs.map(v => v.toJSON());
-//         console.log("Plain Don:", plainDon);
-//         // plainDon.lichSuThamDinh = [];
-
-//         // if (Array.isArray(plainDon.lichSuThamDinh)) {
-//         //     for (const item of plainDon.lichSuThamDinh) {
-//         //         plainDon.lichSuThamDinh.push(item);
-//         //         // if (item.loaiThamDinh === "HinhThuc") {
-//         //         //     plainDon.lichSuThamDinhHT.push(item);
-//         //         // }
-//         //         // else if (item.loaiThamDinh === "NoiDung") {
-//         //         //     plainDon.lichSuThamDinhND.push(item);
-//         //         // }
-//         //     }
-//         // }
-//         // delete plainDon.lichSuThamDinh;
-
-
-//         res.json(plainDon);
-//     } catch (error) {
-//         res.status(500).json({ message: error.message });
-//     }
-// };
-
+/**
+ * 2. CHI TIẾT ĐƠN GIA HẠN GCN NHÃN HIỆU VN
+ * POST /api/application_gh_nh_vn/detail | GET /api/application_gh_nh_vn/detail/:id | POST /api/application_gh_nh_vn/fulldetail
+ */
 export const getApplicationById_GH_VN = async (req, res) => {
     try {
-        const { id } = req.body; // hoặc req.params nếu bạn dùng theo URL param
+        const id = req.params?.id || req.body?.id || req.body?.maDonGiaHan || req.query?.id;
 
         if (!id) {
             return res.status(400).json({
@@ -386,12 +460,25 @@ export const getApplicationById_GH_VN = async (req, res) => {
             });
         }
 
+        await autoRejectExpiredDonGiaHan_VN({ id: Number(id) });
+        await autoRejectExpiredDonGiaHan_VN();
+
         const donGiaHan_NH_VN = await DonGiaHan_NH_VN.findByPk(id, {
             include: [
                 {
                     model: TaiLieuGH_NH_VN,
                     as: "TaiLieuGH_NH_VN",
                     attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai"],
+                },
+                {
+                    model: GiayUyQuyen,
+                    as: "giayUyQuyen",
+                    required: false,
+                },
+                {
+                    model: LichSuPhanHoiGiaHan_NH_VN,
+                    as: "lichSuPhanHoi",
+                    required: false,
                 },
                 {
                     model: GCN_NH,
@@ -407,16 +494,29 @@ export const getApplicationById_GH_VN = async (req, res) => {
                         "hanGiaHan",
                         "idKhachHang",
                         "idDoiTac",
+                        "idGUQ",
                         "ngayNopDon",
                         "ghiChu",
                         "dsNhomSPDV",
+                        "tinhTrangPhapLy",
+                        "bangGoc",
                     ],
                     include: [
-                        { model: NhanHieu, as: "NhanHieu", attributes: ["tenNhanHieu", "linkAnh"] },
-                        { model: KhachHangCuoi, as: "KhachHangCuoi", attributes: ["tenKhachHang"] },
-                        { model: DoiTac, as: "DoiTac", attributes: ["tenDoiTac"] },
+                        { model: NhanHieu, as: "NhanHieu", required: false, attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh"] },
+                        {
+                            model: KhachHangCuoi,
+                            as: "KhachHangCuoi",
+                            required: false,
+                            include: [{ model: QuocGia, as: "quocGia", required: false, attributes: ["maQuocGia", "tenQuocGia"] }],
+                        },
+                        { model: DoiTac, as: "DoiTac", required: false, attributes: ["id", "maDoiTac", "tenDoiTac", "diaChi", "sdt", "email"] },
+                        { model: GiayUyQuyen, as: "GiayUyQuyen", required: false },
                     ],
                 },
+            ],
+            order: [
+                [{ model: LichSuPhanHoiGiaHan_NH_VN, as: "lichSuPhanHoi" }, "lanThongBao", "ASC"],
+                [{ model: LichSuPhanHoiGiaHan_NH_VN, as: "lichSuPhanHoi" }, "id", "ASC"],
             ],
         });
 
@@ -426,20 +526,40 @@ export const getApplicationById_GH_VN = async (req, res) => {
             });
         }
 
-        // 👉 Chuyển sang object thường để dễ xử lý
         const data = donGiaHan_NH_VN.toJSON();
+
+        const [lichSuGiaHanRows, nhanSuCapNhap] = await Promise.all([
+            DonGiaHan_NH_VN.findAll({
+                where: { idGCN_NH: data.idGCN_NH },
+                attributes: { exclude: ["duLieuToKhai"] },
+                order: [["lanGiaHan", "ASC"], ["id", "ASC"]],
+                raw: true,
+            }),
+            data.maNhanSuCapNhap
+                ? NhanSu.findOne({
+                      where: { maNhanSu: data.maNhanSuCapNhap },
+                      attributes: ["maNhanSu", "hoTen"],
+                      raw: true,
+                  }).catch(() => null)
+                : null,
+        ]);
 
         if (data.gcn) {
             data.gcn.tenNhanHieu = data.gcn.NhanHieu?.tenNhanHieu || null;
             data.gcn.linkAnh = data.gcn.NhanHieu?.linkAnh || null;
             data.gcn.tenKhachHang = data.gcn.KhachHangCuoi?.tenKhachHang || null;
             data.gcn.tenDoiTac = data.gcn.DoiTac?.tenDoiTac || null;
-
-            // Xoá các object lồng bên trong
-            delete data.gcn.NhanHieu;
-            delete data.gcn.KhachHangCuoi;
-            delete data.gcn.DoiTac;
         }
+
+        data.lichSuGiaHan = lichSuGiaHanRows.map((item) => ({
+            ...item,
+            isCurrent: item.id === data.id,
+        }));
+        data.nhanSuCapNhap = nhanSuCapNhap;
+        data.tenNhanSuCapNhap = nhanSuCapNhap?.hoTen || null;
+        data.dangChoTraLoiCuc = (data.lichSuPhanHoi || []).some((p) => !p.ngayTraLoi);
+        data.soQuyetDinh = Number(data.trangThaiDuyet) === 0 ? null : (data.soQuyetDinh || null);
+        data.ngayQuyetDinh = Number(data.trangThaiDuyet) === 0 ? null : (data.ngayQuyetDinh || null);
 
         return res.status(200).json({
             message: "Lấy chi tiết đơn gia hạn thành công!",
@@ -454,224 +574,30 @@ export const getApplicationById_GH_VN = async (req, res) => {
     }
 };
 
+export const getFullApplicationDetail_GH_VN = getApplicationById_GH_VN;
+
+/**
+ * 3. TẠO MỚI ĐƠN GIA HẠN GCN NHÃN HIỆU VN (Mẫu số 01)
+ * POST /api/application_gh_nh_vn/add
+ */
 export const createApplication_GH_VN = async (req, res) => {
-    const transaction = await DonGiaHan_NH_VN.sequelize.transaction();
+    const transaction = await sequelize.transaction();
     try {
-        const { maHoSo, taiLieus, ...donData } = req.body;
-
-        const newDon = await DonGiaHan_NH_VN.create({
-            ...donData,
-        }, { transaction });
-
-        if (Array.isArray(taiLieus)) {
-            for (const tl of taiLieus) {
-                await TaiLieuGH_NH_VN.create({
-                    idDonGiaHan: newDon.id,
-                    tenTaiLieu: tl.tenTaiLieu,
-                    trangThai: tl.trangThai,
-                    linkTaiLieu: tl.linkTaiLieu || null,
-                }, { transaction });
-            }
-        }
-
-        await transaction.commit();
-        res.status(201).json({
-            message: "Tạo đơn gia hạn và tài liệu thành công",
-            don: newDon
-        });
-    } catch (error) {
-        await transaction.rollback();
-        console.error("Sequelize error:", JSON.stringify(error, null, 2));
-        res.status(400).json({ message: error.message, errors: error.errors });
-    }
-};
-
-
-// export const updateApplication_GH_VN = async (req, res) => {
-//     const t = await DonGiaHan_NH_VN.sequelize.transaction();
-//     try {
-//         const { maDonGiaHan, maHoSo, taiLieus, vuViecs, maSPDVList, maNhanHieu, maNhanSuCapNhap, nhanHieu, ...updateData } = req.body;
-
-//         if (!maDonGiaHan) {
-//             return res.status(400).json({ message: "Thiếu mã đơn đăng ký" });
-//         }
-
-//         const don = await DonGiaHan_NH_VN.findOne({
-//             where: { maDonGiaHan }
-//         });
-
-//         if (!don) {
-//             return res.status(404).json({ message: "Không tìm thấy đơn đăng ký ....." });
-//         }
-//         const changedFields = [];
-//         if (maNhanSuCapNhap) {
-//             updateData.maNhanSuCapNhap = maNhanSuCapNhap;
-//         }
-//         for (const key in updateData) {
-//             if (
-//                 updateData[key] !== undefined &&
-//                 updateData[key] !== don[key]
-//             ) {
-//                 changedFields.push({
-//                     field: key,
-//                     oldValue: don[key],
-//                     newValue: updateData[key],
-//                 });
-//                 don[key] = updateData[key];
-//             }
-//         }
-//         if (nhanHieu && maNhanHieu) {
-//             const nhanHieuInstance = await NhanHieu.findByPk(maNhanHieu, { transaction: t });
-//             if (nhanHieuInstance) {
-//                 if (nhanHieu.tenNhanHieu !== undefined) nhanHieuInstance.tenNhanHieu = nhanHieu.tenNhanHieu;
-//                 if (nhanHieu.linkAnh !== undefined) nhanHieuInstance.linkAnh = nhanHieu.linkAnh;
-//                 await nhanHieuInstance.save({ transaction: t });
-//             }
-//         }
-
-//         await don.update({
-//             ...updateData, maNhanHieu, maHoSoVuViec: maHoSo,
-//             maHoSo: maHoSo,
-//         }, { transaction: t });
-
-//         if (Array.isArray(taiLieus)) {
-//             for (const taiLieu of taiLieus) {
-//                 if (taiLieu.maTaiLieu) {
-//                     await TaiLieuGH_NH_VN.update({
-//                         tenTaiLieu: taiLieu.tenTaiLieu,
-//                         linkTaiLieu: taiLieu.linkTaiLieu,
-//                         trangThai: taiLieu.trangThai,
-//                     }, {
-//                         where: { maTaiLieu: taiLieu.maTaiLieu },
-//                         transaction: t
-//                     });
-//                 } else {
-//                     await TaiLieuGH_NH_VN.create({
-//                         tenTaiLieu: taiLieu.tenTaiLieu,
-//                         linkTaiLieu: taiLieu.linkTaiLieu,
-//                         trangThai: taiLieu.trangThai,
-//                         maDonGiaHan: maDonGiaHan
-//                     }, { transaction: t });
-//                 }
-//             }
-//         }
-
-//         if (Array.isArray(vuViecs)) {
-//             const vuViecsHienTai = await VuViec.findAll({
-//                 where: { maHoSo },
-//                 transaction: t
-//             });
-
-//             const idVuViecsTruyenLen = vuViecs
-//                 .filter(vv => vv.id) // hoặc vv.maVuViec tuỳ bạn chuẩn hoá
-//                 .map(vv => vv.id);
-
-//             // Xoá vụ việc không còn trong request
-//             for (const vuViecCu of vuViecsHienTai) {
-//                 if (!idVuViecsTruyenLen.includes(vuViecCu.id)) {
-//                     await vuViecCu.destroy({ transaction: t });
-//                 }
-//             }
-
-//             // Thêm mới hoặc cập nhật vụ việc
-//             for (const vuViec of vuViecs) {
-//                 let ngayXuatBill = null;
-//                 let maNguoiXuatBill = null;
-//                 if (vuViec.xuatBill === true) {
-//                     ngayXuatBill = new Date();
-//                     maNguoiXuatBill = maNhanSuCapNhap
-//                 }
-//                 if (vuViec.id) {
-//                     // ✅ chỉ update các field có thể thay đổi
-//                     await VuViec.update(
-//                         {
-//                             tenVuViec: vuViec.tenVuViec,
-//                             moTa: vuViec.moTa,
-//                             trangThai: vuViec.trangThai,
-//                             maHoSo: maHoSo,
-//                             soDon: don.soDon,
-//                             idKhachHang: don.idKhachHang,
-//                             idDoiTac: don.idDoiTac,
-//                             maQuocGiaVuViec: "VN",
-//                             ngayTaoVV: new Date(),
-//                             maNguoiXuLy: vuViec.maNguoiXuLy,
-//                             clientsRef: don.clientsRef,
-//                             tenBang: "DonGiaHan_NH_VN",
-//                             deadline: vuViec.deadline,
-//                             softDeadline: vuViec.softDeadline,
-//                             xuatBill: vuViec.xuatBill,
-//                             ngayXuatBill: ngayXuatBill,
-//                             maNguoiXuatBill: maNguoiXuatBill,
-//                             soTien: vuViec.soTien,
-//                             loaiTienTe: vuViec.loaiTienTe,
-//                             isMainCase: vuViec.isMainCase,
-//                         },
-//                         {
-//                             where: { id: vuViec.id },
-//                             transaction: t
-//                         }
-//                     );
-//                 } else {
-//                     // ✅ create thì set đầy đủ
-//                     await VuViec.create(
-//                         {
-//                             tenVuViec: vuViec.tenVuViec,
-//                             moTa: vuViec.moTa,
-//                             trangThai: vuViec.trangThai,
-//                             maHoSo: maHoSo,
-//                             soDon: don.soDon,
-//                             idKhachHang: don.idKhachHang,
-//                             maQuocGiaVuViec: "VN",
-//                             ngayTaoVV: new Date(),
-//                             maNguoiXuLy: vuViec.maNguoiXuLy,
-//                             clientsRef: don.clientsRef,
-//                             tenBang: "DonGiaHan_NH_VN",
-//                             deadline: vuViec.deadline,
-//                             softDeadline: vuViec.softDeadline,
-//                             xuatBill: vuViec.xuatBill,
-//                             ngayXuatBill: ngayXuatBill,
-//                             maNguoiXuatBill: maNguoiXuatBill,
-//                             soTien: vuViec.soTien,
-//                             loaiTienTe: vuViec.loaiTienTe,
-//                             isMainCase: vuViec.isMainCase,
-//                         },
-//                         { transaction: t }
-//                     );
-//                 }
-//             }
-//         }
-//         if (changedFields.length > 0) {
-//             await sendGenericNotification({
-//                 maNhanSuCapNhap,
-//                 title: "Cập nhập đơn đăng ký",
-//                 bodyTemplate: (tenNhanSu) =>
-//                     `${tenNhanSu} đã cập nhập đơn gia hạn nhãn hiệu Việt Nam'${don.soDon || don.maDonGiaHan}'`,
-//                 data: {
-//                     maDonGiaHan,
-//                     changes: changedFields,
-//                 },
-//             });
-
-//         }
-//         await t.commit();
-//         res.json({ message: "Cập nhật đơn thành công", data: don });
-//     } catch (error) {
-//         await t.rollback();
-//         res.status(400).json({ message: error.message });
-//     }
-// };
-
-export const updateApplication_GH_VN = async (req, res) => {
-    const transaction = await DonGiaHan_NH_VN.sequelize.transaction();
-    try {
+        const body = req.body || {};
         const {
-            id,
             idGCN_NH,
             soDon,
+            maHoSoTTHC,
+            lanGiaHan,
+            phamViGiaHan,
+            noiDungGiaHanMotPhan,
+            trangThaiDuyet = 0,
             ngayNopYCGiaHan,
+            hanXuLy,
             donGoc,
             ngayKQThamDinh_DuKien,
             trangThaiThamDinh,
+            ngayKQThamDinh,
             ngayThongBaoTuChoiGiaHan,
             hanTraLoiTuChoiGiaHan,
             ngayTraLoiThongBaoTuChoiGiaHan,
@@ -680,38 +606,148 @@ export const updateApplication_GH_VN = async (req, res) => {
             ngayQuyetDinhGiaHan_DuKien,
             ngayQuyetDinhGiaHan,
             ngayDangBa,
-            taiLieus
-        } = req.body;
+            ngayChapThuan,
+            ngayTuChoi,
+            lyDoTuChoi,
+            soQuyetDinh,
+            ngayQuyetDinh,
+            giayUyQuyenGoc,
+            maUyQuyen,
+            idGUQ,
+            ghiChu,
+            maNhanSuCapNhap,
+            duLieuToKhai,
+            taiLieus,
+        } = body;
 
-        if (!id) {
-            return res.status(400).json({ message: "Thiếu ID đơn gia hạn cần cập nhật!" });
-        }
-
-        // 🔹 1. Lấy đơn gia hạn
-        const donGiaHan = await DonGiaHan_NH_VN.findByPk(id, { transaction });
-        if (!donGiaHan) {
+        if (!idGCN_NH) {
             await transaction.rollback();
-            return res.status(404).json({ message: "Không tìm thấy đơn gia hạn tương ứng!" });
+            return res.status(400).json({ message: "Thiếu thông tin bắt buộc: idGCN_NH!" });
         }
 
-        // 🔹 2. Lấy văn bằng GCN_NH (nếu có)
-        const gcn = idGCN_NH
-            ? await GCN_NH.findByPk(idGCN_NH, { transaction })
-            : await GCN_NH.findByPk(donGiaHan.idGCN_NH, { transaction });
-
+        const gcn = await GCN_NH.findByPk(idGCN_NH, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
         if (!gcn) {
             await transaction.rollback();
             return res.status(404).json({ message: "Không tìm thấy GCN Nhãn hiệu tương ứng!" });
         }
 
-        // 🔹 3. Cập nhật thông tin đơn gia hạn
-        await donGiaHan.update({
+        const maxLan = (await DonGiaHan_NH_VN.max("lanGiaHan", { where: { idGCN_NH }, transaction })) || 0;
+        const resolvedLanGiaHan =
+            lanGiaHan !== undefined && lanGiaHan !== null && String(lanGiaHan).trim() !== ""
+                ? Number(lanGiaHan)
+                : Number(maxLan) + 1;
+
+        const parsedStatus = Number(trangThaiDuyet) || 0;
+        const normalizedPhamVi = String(phamViGiaHan || "TOAN_BO").trim().toUpperCase() === "MOT_PHAN" ? "MOT_PHAN" : "TOAN_BO";
+        const normSoQD = normalizeOptionalText(soQuyetDinh) ?? null;
+        const normNgayQD = normalizeOptionalDate(ngayQuyetDinh) ?? null;
+
+        const newDon = await DonGiaHan_NH_VN.create(
+            {
+                idGCN_NH: gcn.id,
+                idKhachHang: gcn.idKhachHang || null,
+                maNhanHieu: gcn.maNhanHieu || null,
+                soDon: normalizeOptionalText(soDon) ?? null,
+                maHoSoTTHC: normalizeOptionalText(maHoSoTTHC) ?? null,
+                lanGiaHan: resolvedLanGiaHan,
+                phamViGiaHan: normalizedPhamVi,
+                noiDungGiaHanMotPhan: normalizeOptionalText(noiDungGiaHanMotPhan) ?? null,
+                ngayNopYCGiaHan: normalizeOptionalDate(ngayNopYCGiaHan) ?? null,
+                hanXuLy: normalizeOptionalDate(hanXuLy) ?? null,
+                donGoc: donGoc !== undefined ? Boolean(donGoc) : true,
+                ngayKQThamDinh_DuKien: normalizeOptionalDate(ngayKQThamDinh_DuKien) ?? null,
+                trangThaiThamDinh: trangThaiThamDinh ?? null,
+                ngayKQThamDinh: normalizeOptionalDate(ngayKQThamDinh) ?? null,
+                ngayThongBaoTuChoiGiaHan: normalizeOptionalDate(ngayThongBaoTuChoiGiaHan) ?? null,
+                hanTraLoiTuChoiGiaHan: normalizeOptionalDate(hanTraLoiTuChoiGiaHan) ?? null,
+                ngayTraLoiThongBaoTuChoiGiaHan: normalizeOptionalDate(ngayTraLoiThongBaoTuChoiGiaHan) ?? null,
+                trangThaiTuChoiGiaHan: trangThaiTuChoiGiaHan ?? false,
+                ngayQuyetDinhTuChoiGiaHan: normalizeOptionalDate(ngayQuyetDinhTuChoiGiaHan) ?? null,
+                ngayQuyetDinhGiaHan_DuKien: normalizeOptionalDate(ngayQuyetDinhGiaHan_DuKien) ?? null,
+                ngayQuyetDinhGiaHan: parsedStatus === 1 ? (normalizeOptionalDate(ngayQuyetDinhGiaHan) ?? null) : null,
+                ngayDangBa: normalizeOptionalDate(ngayDangBa) ?? null,
+                trangThaiDuyet: parsedStatus === 2 ? 2 : 0,
+                ngayChapThuan: null,
+                ngayTuChoi: parsedStatus === 2 ? (normalizeOptionalDate(ngayTuChoi) || normNgayQD || todayVN()) : null,
+                lyDoTuChoi: parsedStatus === 2 ? (lyDoTuChoi || null) : null,
+                soQuyetDinh: parsedStatus === 2 ? normSoQD : null,
+                ngayQuyetDinh: parsedStatus === 2 ? normNgayQD : null,
+                giayUyQuyenGoc: giayUyQuyenGoc === undefined || giayUyQuyenGoc === null ? null : Boolean(giayUyQuyenGoc),
+                maUyQuyen: normalizeOptionalText(maUyQuyen) ?? null,
+                idGUQ: idGUQ ? Number(idGUQ) : null,
+                hanTraLoi: null,
+                tuDongTuChoi: false,
+                ghiChu: normalizeOptionalText(ghiChu) ?? null,
+                maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || null,
+                duLieuToKhai: duLieuToKhai !== undefined ? parseJsonObject(duLieuToKhai) : null,
+            },
+            { transaction }
+        );
+
+        if (Array.isArray(taiLieus)) {
+            for (const tl of taiLieus) {
+                await TaiLieuGH_NH_VN.create(
+                    {
+                        idDonGiaHan: newDon.id,
+                        tenTaiLieu: tl.tenTaiLieu,
+                        trangThai: tl.trangThai,
+                        linkTaiLieu: tl.linkTaiLieu || null,
+                    },
+                    { transaction }
+                );
+            }
+        }
+
+        if (parsedStatus === 1) {
+            await approveDonGiaHan_VN(newDon, gcn, body, transaction);
+            await newDon.reload({ transaction });
+        }
+
+        await transaction.commit();
+        return res.status(201).json({
+            message:
+                parsedStatus === 1
+                    ? "Tạo và chấp thuận đơn gia hạn GCN thành công!"
+                    : "Tạo đơn gia hạn và tài liệu thành công",
+            don: newDon,
+            data: newDon,
+        });
+    } catch (error) {
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
+        console.error("❌ Lỗi createApplication_GH_VN:", error);
+        return res.status(400).json({ message: error.message, errors: error.errors });
+    }
+};
+
+/**
+ * 4. CẬP NHẬT / DUYỆT (0/1/2) ĐƠN GIA HẠN GCN NHÃN HIỆU VN
+ * PUT/POST /api/application_gh_nh_vn/update | /edit | /approve
+ */
+export const updateApplication_GH_VN = async (req, res) => {
+    const transaction = await sequelize.transaction();
+    try {
+        const body = req.body || {};
+        const {
+            id,
+            maDonGiaHan,
             idGCN_NH,
             soDon,
+            maHoSoTTHC,
+            lanGiaHan,
+            phamViGiaHan,
+            noiDungGiaHanMotPhan,
+            trangThaiDuyet,
             ngayNopYCGiaHan,
+            hanXuLy,
             donGoc,
             ngayKQThamDinh_DuKien,
             trangThaiThamDinh,
+            ngayKQThamDinh,
             ngayThongBaoTuChoiGiaHan,
             hanTraLoiTuChoiGiaHan,
             ngayTraLoiThongBaoTuChoiGiaHan,
@@ -719,252 +755,419 @@ export const updateApplication_GH_VN = async (req, res) => {
             ngayQuyetDinhTuChoiGiaHan,
             ngayQuyetDinhGiaHan_DuKien,
             ngayQuyetDinhGiaHan,
-            ngayDangBa
-        }, { transaction });
+            ngayDangBa,
+            ngayTuChoi,
+            lyDoTuChoi,
+            soQuyetDinh,
+            ngayQuyetDinh,
+            giayUyQuyenGoc,
+            maUyQuyen,
+            idGUQ,
+            ghiChu,
+            maNhanSuCapNhap,
+            duLieuToKhai,
+            taiLieus,
+        } = body;
 
-        // 🔹 4. Tính hạn gia hạn tiếp theo = ngày đăng bạ + 9.5 năm
-        if (ngayDangBa) {
-            const baseDate = dayjs(ngayDangBa);
+        const targetId = id || maDonGiaHan;
+        if (!targetId) {
+            await transaction.rollback();
+            return res.status(400).json({ message: "Thiếu ID đơn gia hạn cần cập nhật!" });
+        }
 
-            const hanGiaHanTiepTheo = baseDate
-                .add(9, "year")
-                .add(6, "month")
-                .format("YYYY-MM-DD");
+        const donGiaHan = await DonGiaHan_NH_VN.findByPk(targetId, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
+        if (!donGiaHan) {
+            await transaction.rollback();
+            return res.status(404).json({ message: "Không tìm thấy đơn gia hạn tương ứng!" });
+        }
 
-            const ngayHetHanBang = baseDate
-                .add(10, "year")
-                .format("YYYY-MM-DD");
+        const targetGcnId = idGCN_NH || donGiaHan.idGCN_NH;
+        const gcn = await GCN_NH.findByPk(targetGcnId, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
+        if (!gcn) {
+            await transaction.rollback();
+            return res.status(404).json({ message: "Không tìm thấy GCN Nhãn hiệu tương ứng!" });
+        }
 
-            await gcn.update(
+        const currentStatus = Number(donGiaHan.trangThaiDuyet);
+        const hasNextStatus = trangThaiDuyet !== undefined && trangThaiDuyet !== null && trangThaiDuyet !== "";
+        const nextStatus = hasNextStatus ? Number(trangThaiDuyet) : currentStatus;
+        if (![0, 1, 2].includes(nextStatus)) {
+            await transaction.rollback();
+            return res.status(400).json({ message: "trangThaiDuyet không hợp lệ (0, 1 hoặc 2)." });
+        }
+
+        const updatePayload = {
+            ...(idGCN_NH !== undefined ? { idGCN_NH: gcn.id } : {}),
+            ...(soDon !== undefined ? { soDon: normalizeOptionalText(soDon) } : {}),
+            ...(maHoSoTTHC !== undefined ? { maHoSoTTHC: normalizeOptionalText(maHoSoTTHC) } : {}),
+            ...(lanGiaHan !== undefined ? { lanGiaHan: Number(lanGiaHan) } : {}),
+            ...(phamViGiaHan !== undefined
+                ? { phamViGiaHan: String(phamViGiaHan).trim().toUpperCase() === "MOT_PHAN" ? "MOT_PHAN" : "TOAN_BO" }
+                : {}),
+            ...(noiDungGiaHanMotPhan !== undefined ? { noiDungGiaHanMotPhan: normalizeOptionalText(noiDungGiaHanMotPhan) } : {}),
+            ...(ngayNopYCGiaHan !== undefined ? { ngayNopYCGiaHan: normalizeOptionalDate(ngayNopYCGiaHan) } : {}),
+            ...(hanXuLy !== undefined ? { hanXuLy: normalizeOptionalDate(hanXuLy) } : {}),
+            ...(donGoc !== undefined ? { donGoc: Boolean(donGoc) } : {}),
+            ...(ngayKQThamDinh_DuKien !== undefined ? { ngayKQThamDinh_DuKien: normalizeOptionalDate(ngayKQThamDinh_DuKien) } : {}),
+            ...(trangThaiThamDinh !== undefined ? { trangThaiThamDinh } : {}),
+            ...(ngayKQThamDinh !== undefined ? { ngayKQThamDinh: normalizeOptionalDate(ngayKQThamDinh) } : {}),
+            ...(ngayThongBaoTuChoiGiaHan !== undefined ? { ngayThongBaoTuChoiGiaHan: normalizeOptionalDate(ngayThongBaoTuChoiGiaHan) } : {}),
+            ...(hanTraLoiTuChoiGiaHan !== undefined ? { hanTraLoiTuChoiGiaHan: normalizeOptionalDate(hanTraLoiTuChoiGiaHan) } : {}),
+            ...(ngayTraLoiThongBaoTuChoiGiaHan !== undefined ? { ngayTraLoiThongBaoTuChoiGiaHan: normalizeOptionalDate(ngayTraLoiThongBaoTuChoiGiaHan) } : {}),
+            ...(trangThaiTuChoiGiaHan !== undefined ? { trangThaiTuChoiGiaHan } : {}),
+            ...(ngayQuyetDinhTuChoiGiaHan !== undefined ? { ngayQuyetDinhTuChoiGiaHan: normalizeOptionalDate(ngayQuyetDinhTuChoiGiaHan) } : {}),
+            ...(ngayQuyetDinhGiaHan_DuKien !== undefined ? { ngayQuyetDinhGiaHan_DuKien: normalizeOptionalDate(ngayQuyetDinhGiaHan_DuKien) } : {}),
+            ...(ngayQuyetDinhGiaHan !== undefined ? { ngayQuyetDinhGiaHan: normalizeOptionalDate(ngayQuyetDinhGiaHan) } : {}),
+            ...(ngayDangBa !== undefined ? { ngayDangBa: normalizeOptionalDate(ngayDangBa) } : {}),
+            ...(giayUyQuyenGoc !== undefined
+                ? { giayUyQuyenGoc: giayUyQuyenGoc === null ? null : Boolean(giayUyQuyenGoc) }
+                : {}),
+            ...(maUyQuyen !== undefined ? { maUyQuyen: normalizeOptionalText(maUyQuyen) } : {}),
+            ...(idGUQ !== undefined ? { idGUQ: idGUQ ? Number(idGUQ) : null } : {}),
+            ...(ghiChu !== undefined ? { ghiChu: normalizeOptionalText(ghiChu) } : {}),
+            ...(duLieuToKhai !== undefined
+                ? {
+                      duLieuToKhai: {
+                          ...parseJsonObject(donGiaHan.duLieuToKhai),
+                          ...parseJsonObject(duLieuToKhai),
+                      },
+                  }
+                : {}),
+            maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || donGiaHan.maNhanSuCapNhap,
+        };
+
+        await donGiaHan.update(updatePayload, { transaction });
+
+        // Đồng bộ danh sách tài liệu nếu FE truyền
+        if (Array.isArray(taiLieus)) {
+            const taiLieusHienTai = await TaiLieuGH_NH_VN.findAll({
+                where: { idDonGiaHan: targetId },
+                transaction,
+            });
+            const maTaiLieusTruyenLen = taiLieus.filter((tl) => tl.maTaiLieu).map((tl) => tl.maTaiLieu);
+            for (const tlCu of taiLieusHienTai) {
+                if (!maTaiLieusTruyenLen.includes(tlCu.maTaiLieu)) {
+                    await tlCu.destroy({ transaction });
+                }
+            }
+            for (const tl of taiLieus) {
+                if (tl.maTaiLieu) {
+                    await TaiLieuGH_NH_VN.update(
+                        { tenTaiLieu: tl.tenTaiLieu, linkTaiLieu: tl.linkTaiLieu, trangThai: tl.trangThai },
+                        { where: { maTaiLieu: tl.maTaiLieu }, transaction }
+                    );
+                } else {
+                    await TaiLieuGH_NH_VN.create(
+                        {
+                            tenTaiLieu: tl.tenTaiLieu,
+                            linkTaiLieu: tl.linkTaiLieu || null,
+                            trangThai: tl.trangThai,
+                            idDonGiaHan: targetId,
+                        },
+                        { transaction }
+                    );
+                }
+            }
+        }
+
+        const incomingSoQD = normalizeOptionalText(soQuyetDinh);
+        const incomingNgayQD = normalizeOptionalDate(ngayQuyetDinh);
+
+        if (nextStatus === 1) {
+            await approveDonGiaHan_VN(donGiaHan, gcn, body, transaction);
+        } else if (nextStatus === 2) {
+            if (currentStatus === 1) {
+                await rollbackGCNDatesIfAllowed(donGiaHan, gcn, transaction);
+            }
+            const resolvedSoQD = incomingSoQD !== undefined ? incomingSoQD : (donGiaHan.soQuyetDinh ?? null);
+            const resolvedNgayQD = incomingNgayQD !== undefined ? incomingNgayQD : (donGiaHan.ngayQuyetDinh ?? null);
+            await donGiaHan.update(
                 {
-                    hanGiaHan: hanGiaHanTiepTheo,
-                    ngayHetHanBang: ngayHetHanBang,
+                    trangThaiDuyet: 2,
+                    ngayChapThuan: null,
+                    ngayTuChoi: normalizeOptionalDate(ngayTuChoi) || resolvedNgayQD || donGiaHan.ngayTuChoi || todayVN(),
+                    lyDoTuChoi: lyDoTuChoi !== undefined ? lyDoTuChoi : donGiaHan.lyDoTuChoi,
+                    soQuyetDinh: resolvedSoQD,
+                    ngayQuyetDinh: resolvedNgayQD,
+                    hanTraLoi: null,
+                    tuDongTuChoi: currentStatus === 2 && body.tuDongTuChoi !== false ? Boolean(donGiaHan.tuDongTuChoi) : false,
                 },
                 { transaction }
             );
-        }
-
-
-        // 🔹 5. Cập nhật danh sách tài liệu
-        const taiLieusHienTai = await TaiLieuGH_NH_VN.findAll({
-            where: { idDonGiaHan: id },
-            transaction
-        });
-
-        const maTaiLieusTruyenLen = taiLieus?.filter(tl => tl.maTaiLieu)?.map(tl => tl.maTaiLieu) || [];
-
-        // Xóa tài liệu cũ không còn trong danh sách
-        for (const tlCu of taiLieusHienTai) {
-            if (!maTaiLieusTruyenLen.includes(tlCu.maTaiLieu)) {
-                await tlCu.destroy({ transaction });
+        } else {
+            if (currentStatus === 1) {
+                await rollbackGCNDatesIfAllowed(donGiaHan, gcn, transaction);
             }
+            await donGiaHan.update(
+                {
+                    trangThaiDuyet: 0,
+                    ngayChapThuan: null,
+                    ngayTuChoi: null,
+                    lyDoTuChoi: null,
+                    soQuyetDinh: null,
+                    ngayQuyetDinh: null,
+                    tuDongTuChoi: false,
+                },
+                { transaction }
+            );
+            await syncActiveHanTraLoiGiaHan_VN(donGiaHan.id, transaction);
         }
 
-        // Thêm hoặc cập nhật tài liệu mới
-        if (Array.isArray(taiLieus)) {
-            for (const tl of taiLieus) {
-                if (tl.maTaiLieu) {
-                    await TaiLieuGH_NH_VN.update({
-                        tenTaiLieu: tl.tenTaiLieu,
-                        linkTaiLieu: tl.linkTaiLieu,
-                        trangThai: tl.trangThai
-                    }, {
-                        where: { maTaiLieu: tl.maTaiLieu },
-                        transaction
-                    });
-                } else {
-                    await TaiLieuGH_NH_VN.create({
-                        tenTaiLieu: tl.tenTaiLieu,
-                        linkTaiLieu: tl.linkTaiLieu,
-                        trangThai: tl.trangThai,
-                        idDonGiaHan: id
-                    }, { transaction });
-                }
-            }
-        }
-
-        // 🔹 6. Commit transaction
+        await donGiaHan.reload({ transaction });
+        await gcn.reload({ transaction });
         await transaction.commit();
-
-        // 🔹 7. Trả lại đơn gia hạn cập nhật
-        // const updated = await DonGiaHan_NH_VN.findByPk(id, {
-        //     include: [
-        //         {
-        //             model: GCN_NH,
-        //             as: "gcn",
-        //             include: ["NhanHieu", "KhachHangCuoi", "DoiTac"]
-        //         },
-        //         {
-        //             model: TaiLieuGH_NH_VN,
-        //             as: "taiLieus"
-        //         }
-        //     ]
-        // });
 
         return res.status(200).json({
             message: "Cập nhật đơn gia hạn thành công!",
-
+            data: donGiaHan,
+            donGiaHan,
+            gcn,
         });
-
     } catch (error) {
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
         console.error("❌ Lỗi khi cập nhật đơn gia hạn:", error);
-        await transaction.rollback();
         return res.status(500).json({
             message: "Đã xảy ra lỗi khi cập nhật đơn gia hạn!",
-            error: error.message
+            error: error.message,
         });
     }
 };
 
+/**
+ * 5. XÓA ĐƠN GIA HẠN GCN NHÃN HIỆU VN
+ * POST /api/application_gh_nh_vn/delete | DELETE /api/application_gh_nh_vn/delete/:id
+ */
 export const deleteApplication_GH_VN = async (req, res) => {
+    const transaction = await sequelize.transaction();
     try {
-        const { maDonGiaHan, maNhanSuCapNhap } = req.body;
+        const targetId = req.params?.id || req.body?.id || req.body?.maDonGiaHan;
+        const maNhanSuCapNhap = req.user?.maNhanSu || req.body?.maNhanSuCapNhap;
 
-        if (!maDonGiaHan) {
-            return res.status(400).json({ message: "Thiếu mã đơn gia hạn" });
+        if (!targetId) {
+            await transaction.rollback();
+            return res.status(400).json({ message: "Thiếu mã/ID đơn gia hạn!" });
         }
 
-        const don = await DonGiaHan_NH_VN.findByPk(maDonGiaHan);
+        const don = await DonGiaHan_NH_VN.findByPk(targetId, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
         if (!don) {
-            return res.status(404).json({ message: "Không tìm thấy đơn gia hạn" });
+            await transaction.rollback();
+            return res.status(404).json({ message: "Không tìm thấy đơn gia hạn!" });
         }
-        await TaiLieu_KH.destroy({ where: { maDonGiaHan: maDonGiaHan } });
-        await don.destroy();
-        await sendGenericNotification({
-            maNhanSuCapNhap,
-            title: "Xóa đơn gia hạn",
-            bodyTemplate: (tenNhanSu) =>
-                `${tenNhanSu} đã xóa đơn đăng ký '${don.soDon}'`,
-            data: {
-                maDonGiaHan,
+
+        if (Number(don.trangThaiDuyet) === 1 && don.idGCN_NH) {
+            const gcn = await GCN_NH.findByPk(don.idGCN_NH, {
+                transaction,
+                lock: transaction.LOCK.UPDATE,
+            });
+            if (gcn) {
+                await rollbackGCNDatesIfAllowed(don, gcn, transaction);
+            }
+        }
+
+        await TaiLieuGH_NH_VN.destroy({ where: { idDonGiaHan: targetId }, transaction });
+        await LichSuPhanHoiGiaHan_NH_VN.destroy({ where: { idDonGiaHan: targetId }, transaction });
+        await don.destroy({ transaction });
+
+        await transaction.commit();
+
+        if (maNhanSuCapNhap) {
+            sendGenericNotification({
+                maNhanSuCapNhap,
+                title: "Xóa đơn gia hạn",
+                bodyTemplate: (tenNhanSu) => `${tenNhanSu} đã xóa đơn gia hạn '${don.soDon || targetId}'`,
+                data: { idDonGiaHan: targetId },
+            }).catch(() => {});
+        }
+
+        return res.status(200).json({
+            message: "Đã xoá đơn gia hạn và tài liệu liên quan",
+            data: { id: Number(targetId) },
+        });
+    } catch (error) {
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
+        if (error.name === "SequelizeForeignKeyConstraintError") {
+            return res.status(400).json({ message: "Đơn gia hạn đang được sử dụng, không thể xóa." });
+        }
+        return res.status(500).json({ message: error.message });
+    }
+};
+
+/**
+ * 6. VÒNG PHẢN HỒI VỚI CỤC SHTT (GIA HẠN GCN VN)
+ * POST /api/application_gh_nh_vn/phan-hoi/save
+ */
+export const savePhanHoiGiaHan_VN = async (req, res) => {
+    const transaction = await sequelize.transaction();
+    try {
+        const body = req.body || {};
+        const idDonGiaHan = body.idDonGiaHan ?? body.donGiaHanId;
+        const phanHoiId = body.id ?? body.phanHoiId ?? null;
+
+        if (!idDonGiaHan) {
+            await transaction.rollback();
+            return res.status(400).json({ message: "Thiếu idDonGiaHan." });
+        }
+
+        const don = await DonGiaHan_NH_VN.findByPk(idDonGiaHan, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
+        if (!don) {
+            await transaction.rollback();
+            return res.status(404).json({ message: "Không tìm thấy đơn gia hạn." });
+        }
+
+        const FIELDS = [
+            "soThongBao", "ngayNhanThongBao", "hanTraLoi", "noiDungThongBao", "tenFileThongBao", "linkFileThongBao",
+            "ngayTraLoi", "noiDungTraLoi", "tenFileTraLoi", "linkFileTraLoi",
+        ];
+        const pickFields = () => {
+            const out = {};
+            for (const k of FIELDS) {
+                if (body[k] !== undefined) out[k] = body[k] === "" ? null : body[k];
+            }
+            return out;
+        };
+        const maNhanSuCapNhap = req.user?.maNhanSu || body.maNhanSuCapNhap || null;
+
+        let phanHoi;
+        if (!phanHoiId) {
+            if (Number(don.trangThaiDuyet) === 1) {
+                await transaction.rollback();
+                return res.status(400).json({ message: "Đơn gia hạn đã được chấp thuận, không thể thêm vòng thông báo mới." });
+            }
+            const data = pickFields();
+            if (!data.ngayNhanThongBao || !data.hanTraLoi) {
+                await transaction.rollback();
+                return res.status(400).json({ message: "Thiếu ngayNhanThongBao hoặc hanTraLoi của thông báo Cục." });
+            }
+            if (String(data.hanTraLoi) < String(data.ngayNhanThongBao)) {
+                await transaction.rollback();
+                return res.status(400).json({ message: "Hạn trả lời không được nhỏ hơn ngày nhận thông báo." });
+            }
+            const maxLan = (await LichSuPhanHoiGiaHan_NH_VN.max("lanThongBao", { where: { idDonGiaHan }, transaction })) || 0;
+            phanHoi = await LichSuPhanHoiGiaHan_NH_VN.create(
+                { ...data, idDonGiaHan, lanThongBao: maxLan + 1, maNhanSuCapNhap },
+                { transaction }
+            );
+        } else {
+            phanHoi = await LichSuPhanHoiGiaHan_NH_VN.findOne({ where: { id: phanHoiId, idDonGiaHan }, transaction });
+            if (!phanHoi) {
+                await transaction.rollback();
+                return res.status(404).json({ message: "Không tìm thấy vòng phản hồi." });
+            }
+            const data = pickFields();
+            const nhan = data.ngayNhanThongBao ?? phanHoi.ngayNhanThongBao;
+            const han = data.hanTraLoi ?? phanHoi.hanTraLoi;
+            if (!han || !nhan || String(han) < String(nhan)) {
+                await transaction.rollback();
+                return res.status(400).json({ message: "Hạn trả lời không hợp lệ (thiếu hoặc nhỏ hơn ngày nhận thông báo)." });
+            }
+            await phanHoi.update({ ...data, maNhanSuCapNhap: maNhanSuCapNhap || phanHoi.maNhanSuCapNhap }, { transaction });
+        }
+
+        let reopened = false;
+        if (body.reopenIfAutoRejected === true && Number(don.trangThaiDuyet) === 2 && don.tuDongTuChoi) {
+            await don.update(
+                { trangThaiDuyet: 0, tuDongTuChoi: false, ngayTuChoi: null, lyDoTuChoi: null },
+                { transaction }
+            );
+            reopened = true;
+        }
+
+        const hanTraLoi = await syncActiveHanTraLoiGiaHan_VN(idDonGiaHan, transaction);
+        await don.reload({ transaction });
+        await transaction.commit();
+
+        return res.status(200).json({
+            message: reopened ? "Đã lưu vòng phản hồi và mở lại đơn gia hạn." : "Lưu vòng phản hồi thành công.",
+            phanHoi,
+            hanTraLoi,
+            reopened,
+            donGiaHan: {
+                id: don.id,
+                trangThaiDuyet: don.trangThaiDuyet,
+                tuDongTuChoi: don.tuDongTuChoi,
+                hanTraLoi: don.hanTraLoi,
             },
         });
-        res.status(200).json({ message: "Đã xoá đơn đăng ký và tài liệu liên quan" });
     } catch (error) {
-        if (error.name === "SequelizeForeignKeyConstraintError") {
-            return res.status(400).json({ message: "Đơn đăng ký đang được sử dụng, không thể xóa." });
-        }
-
-        res.status(500).json({ message: error.message });
+        if (transaction && !transaction.finished) await transaction.rollback();
+        console.error("❌ Lỗi lưu vòng phản hồi gia hạn VN:", error);
+        return res.status(500).json({ message: error.message });
     }
 };
 
-
-export const getFullApplicationDetail_GH_VN = async (req, res) => {
+/**
+ * POST /api/application_gh_nh_vn/phan-hoi/delete | DELETE /api/application_gh_nh_vn/phan-hoi/:phanHoiId
+ */
+export const deletePhanHoiGiaHan_VN = async (req, res) => {
+    const transaction = await sequelize.transaction();
     try {
-        const { maDonGiaHan } = req.body;
-        if (!maDonGiaHan) return res.status(400).json({ message: "Thiếu mã đơn gia hạn" });
-
-        const don = await DonGiaHan_NH_VN.findOne({
-            where: { maDonGiaHan },
-            include: [
-                {
-                    model: TaiLieuGH_NH_VN,
-                    as: "TaiLieuGH_NH_VN",
-                    attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai"]
-                },
-                {
-                    model: NhanHieu,
-                    as: "NhanHieu",
-                    attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh"]
-                },
-                {
-                    model: KhachHangCuoi,
-                    as: "khachHang",
-                    attributes: ["id", "maKhachHang", "tenKhachHang", "diaChi", "sdt"]
-                }
-            ]
-        });
-
-        if (!don) return res.status(404).json({ message: "Không tìm thấy đơn đăng ký" });
-
-        const plainDon = don.toJSON();
-        // plainDon.lichSuThamDinhHT = [];
-        // plainDon.lichSuThamDinhND = [];
-
-        // if (Array.isArray(plainDon.lichSuThamDinh)) {
-        //     for (const item of plainDon.lichSuThamDinh) {
-        //         if (item.loaiThamDinh === "HinhThuc") {
-        //             plainDon.lichSuThamDinhHT.push(item);
-        //         } else if (item.loaiThamDinh === "NoiDung") {
-        //             plainDon.lichSuThamDinhND.push(item);
-        //         }
-        //     }
-        // }
-
-        // delete plainDon.lichSuThamDinh;
-
-        if (plainDon.khachHang) {
-            plainDon.maKhachHang = plainDon.khachHang.maKhachHang;
-            plainDon.tenKhachHang = plainDon.khachHang.tenKhachHang;
-            plainDon.diaChi = plainDon.khachHang.diaChi;
-            plainDon.sdt = plainDon.khachHang.sdt;
+        const phanHoiId = req.params?.phanHoiId || req.body?.id || req.body?.phanHoiId;
+        if (!phanHoiId) {
+            await transaction.rollback();
+            return res.status(400).json({ message: "Thiếu id vòng phản hồi cần xóa." });
         }
 
-        res.json(plainDon);
+        const phanHoi = await LichSuPhanHoiGiaHan_NH_VN.findByPk(phanHoiId, { transaction });
+        if (!phanHoi) {
+            await transaction.rollback();
+            return res.status(404).json({ message: "Không tìm thấy vòng phản hồi." });
+        }
+
+        const idDonGiaHan = phanHoi.idDonGiaHan;
+        const don = await DonGiaHan_NH_VN.findByPk(idDonGiaHan, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
+        if (!don) {
+            await transaction.rollback();
+            return res.status(404).json({ message: "Không tìm thấy đơn gia hạn." });
+        }
+        if (Number(don.trangThaiDuyet) === 1) {
+            await transaction.rollback();
+            return res.status(400).json({ message: "Đơn gia hạn đã được chấp thuận, không thể xóa vòng phản hồi." });
+        }
+
+        await phanHoi.destroy({ transaction });
+
+        const remaining = await LichSuPhanHoiGiaHan_NH_VN.findAll({
+            where: { idDonGiaHan },
+            attributes: ["id", "lanThongBao"],
+            order: [["lanThongBao", "ASC"], ["id", "ASC"]],
+            transaction,
+        });
+        for (let i = 0; i < remaining.length; i++) {
+            if (remaining[i].lanThongBao !== i + 1) {
+                await remaining[i].update({ lanThongBao: i + 1 }, { transaction });
+            }
+        }
+
+        const hanTraLoi = await syncActiveHanTraLoiGiaHan_VN(idDonGiaHan, transaction);
+        await transaction.commit();
+
+        return res.status(200).json({
+            message: "Đã xóa vòng phản hồi.",
+            data: { id: Number(phanHoiId), idDonGiaHan },
+            hanTraLoi,
+        });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        if (transaction && !transaction.finished) await transaction.rollback();
+        console.error("❌ Lỗi xóa vòng phản hồi gia hạn VN:", error);
+        return res.status(500).json({ message: error.message });
     }
 };
-
-// export const getApplicationsByMaKhachHang_KH = async (req, res) => {
-//     try {
-//         const { maKhachHang } = req.body;
-
-//         if (!maKhachHang) {
-//             return res.status(400).json({ message: "Thiếu mã khách hàng" });
-//         }
-
-//         const applications = await DonDangKyNhanHieu_KH.findAll({
-//             attributes: ['maDonDangKy', 'soDon'],
-//             where: {
-//                 giayUyQuyenGoc: true
-//             },
-//             include: [
-//                 {
-//                     model: HoSo_VuViec,
-//                     as: 'hoSoVuViec',
-//                     required: true,
-//                     attributes: [],
-//                     on: {
-//                         '$hoSoVuViec.maHoSoVuViec$': { [Op.eq]: Sequelize.col('DonDangKyNhanHieu_KH.maHoSoVuViec') },
-//                         '$hoSoVuViec.maKhachHang$': maKhachHang
-//                     }
-//                 }
-//             ]
-
-//         });
-//         if (!applications || applications.length === 0) {
-//             // return res.status(404).json({ message: "Không tìm thấy đơn nào" });
-//         }
-
-//         res.status(200).json(applications);
-//     } catch (error) {
-//         console.error("Lỗi getApplicationsByMaKhachHang:", error);
-//         res.status(500).json({ message: error.message });
-//     }
-// };
-
-// export const getMaKhachHangByMaHoSoVuViec_KH = async (req, res) => {
-//     try {
-//         const { maHoSoVuViec } = req.body;
-
-//         if (!maHoSoVuViec) {
-//             return res.status(400).json({ message: "Thiếu mã hồ sơ vụ việc" });
-//         }
-
-//         const hoSo = await HoSo_VuViec.findOne({
-//             where: { maHoSoVuViec },
-//             attributes: ['maKhachHang'],
-//         });
-
-//         if (!hoSo) {
-//             return res.status(404).json({ message: "Không tìm thấy hồ sơ vụ việc" });
-//         }
-
-//         res.status(200).json({ maKhachHang: hoSo.maKhachHang });
-//     } catch (error) {
-//         console.error("Lỗi getMaKhachHangByMaHoSoVuViec:", error);
-//         res.status(500).json({ message: error.message });
-//     }
-// };

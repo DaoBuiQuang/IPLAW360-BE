@@ -6,6 +6,7 @@ import {
     updateIndustry,
     deleteIndustry,
 } from "../controllers/nganhNgheController.js";
+import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 
 const router = express.Router();
 
@@ -39,6 +40,6 @@ router.post("/industry/update", updateIndustry);
 router.post("/industry/list", getIndustries);
 router.post("/industry/detail", getIndustryById);
 router.post("/industry/add", addIndustry);
-router.post("/industry/delete", deleteIndustry);
+router.post("/industry/delete", authenticateUser, authorizeRoles("admin", "staff"), deleteIndustry);
 
 export default router;

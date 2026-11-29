@@ -176,6 +176,24 @@ export const GCN_NH = sequelize.define("GCN_NH", {
         type: DataTypes.STRING,
         allowNull: true,
     },
+    maNguoiTiepNhan: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        references: {
+            model: NhanSu,
+            key: "maNhanSu",
+        },
+    },
+    tinhTrangPhapLy: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        defaultValue: "CON_HIEU_LUC",
+    },
+    laBangChiDinhNghiepVu: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
 }, {
     timestamps: true,
     tableName: "gcn_nh",

@@ -73,7 +73,7 @@ router.post("/denghithanhtoan/add", authenticateUser, addDeNghiThanhToan);
  *       200:
  *         description: Lấy danh sách thành công
  */
-router.post("/denghithanhtoan_vn/list", authenticateUser, authorizeRoles("admin", "staff"), getDeNghiThanhToansVN);
+router.post("/denghithanhtoan_vn/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getDeNghiThanhToansVN);
 
 /**
  * @swagger
@@ -102,7 +102,7 @@ router.post("/denghithanhtoan_vn/list", authenticateUser, authorizeRoles("admin"
  *       200:
  *         description: Lấy danh sách thành công
  */
-router.post("/denghithanhtoan_kh/list", authenticateUser, authorizeRoles("admin", "staff"), getDeNghiThanhToansKH);
+router.post("/denghithanhtoan_kh/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getDeNghiThanhToansKH);
 
 /**
  * @swagger
@@ -130,7 +130,7 @@ router.post("/denghithanhtoan_kh/list", authenticateUser, authorizeRoles("admin"
  *       404:
  *         description: Không tìm thấy đề nghị thanh toán
  */
-router.post("/denghithanhtoan/detail", authenticateUser, authorizeRoles("admin", "staff"), getDeNghiThanhToanDetail);
+router.post("/denghithanhtoan/detail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getDeNghiThanhToanDetail);
 
 /**
  * @swagger
@@ -188,6 +188,6 @@ router.post("/denghithanhtoan/edit", authenticateUser, editDeNghiThanhToan);
  *       200:
  *         description: Lấy danh sách thành công
  */
-router.post("/denghithanhtoan_all/list", authenticateUser, authorizeRoles("admin", "staff"), getDeNghiThanhToans);
+router.post("/denghithanhtoan_all/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getDeNghiThanhToans);
 
 export default router;

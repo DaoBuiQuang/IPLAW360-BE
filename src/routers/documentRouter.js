@@ -6,6 +6,7 @@ import {
     updateDocument,
     deleteDocument
 } from "../controllers/documentController.js";
+import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 
 const router = express.Router();
 
@@ -100,6 +101,6 @@ router.put("/document/:id", updateDocument);
  *       200:
  *         description: Xóa thành công
  */
-router.delete("/document/:id", deleteDocument);
+router.delete("/document/:id", authenticateUser, authorizeRoles("admin", "staff"), deleteDocument);
 
 export default router;

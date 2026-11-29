@@ -25,7 +25,7 @@ const router = express.Router();
  *       401:
  *         description: Không có quyền truy cập
  */
-router.post("/application_gh_nh_kh/list", authenticateUser, authorizeRoles("admin", "staff"), getAllApplication_GH_KH);
+router.post("/application_gh_nh_kh/list", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getAllApplication_GH_KH);
 
 /**
  * @swagger
@@ -84,7 +84,7 @@ router.post("/application_gh_nh_kh/add", authenticateUser, authorizeRoles("admin
  *       404:
  *         description: Không tìm thấy đơn
  */
-router.post("/application_gh_nh_kh/detail", authenticateUser, authorizeRoles("admin", "staff"), getApplicationById_GH_KH);
+router.post("/application_gh_nh_kh/detail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getApplicationById_GH_KH);
 
 /**
  * @swagger
@@ -112,7 +112,7 @@ router.post("/application_gh_nh_kh/detail", authenticateUser, authorizeRoles("ad
  *       404:
  *         description: Không tìm thấy đơn
  */
-router.post("/application_gh_nh_kh/fulldetail", authenticateUser, authorizeRoles("admin", "staff"), getFullApplicationDetail_GH_KH);
+router.post("/application_gh_nh_kh/fulldetail", authenticateUser, authorizeRoles("admin", "staff", "trainee"), getFullApplicationDetail_GH_KH);
 
 /**
  * @swagger

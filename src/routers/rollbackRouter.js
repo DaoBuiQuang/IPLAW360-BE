@@ -1,5 +1,6 @@
 import express from "express";
 import {  getHistoryByNotification, rollbackByLogId } from "../controllers/rollbackController.js";
+import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 
 
 const router = express.Router();
@@ -23,7 +24,7 @@ const router = express.Router();
  *       400:
  *         description: Không thể hoàn tác
  */
-router.post("/rollback/:logId", rollbackByLogId);
+router.post("/rollback/:logId", authenticateUser, authorizeRoles("admin", "staff"), rollbackByLogId);
 
 /**
  * @swagger
