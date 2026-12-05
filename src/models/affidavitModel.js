@@ -50,7 +50,29 @@ export const Affidavit = sequelize.define("Affidavit", {
         allowNull: false,
         defaultValue: false, 
         comment: 'Phân biệt dữ liệu nhập tay hoặc nhập tự động'
-    }
+    },
+    chuKyGiaHan: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+    },
+    trangThaiAffidavit: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "DA_NOP",
+    },
+    lyDoKhongSuDungChinhDang: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    soThongBaoGhiNhan: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    fileThongBaoGhiNhan: {
+        type: DataTypes.STRING(500),
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "Affidavit",

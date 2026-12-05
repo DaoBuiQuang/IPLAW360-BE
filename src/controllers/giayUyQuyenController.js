@@ -6,6 +6,7 @@ import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DoiTac } from "../models/doiTacModel.js";
 import { QuocGia } from "../models/quocGiaModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
+import { computeGeneralPOAKHExpiry } from "../utils/gcnCamDateHelper.js";
 
 // 📄 Lấy danh sách giấy ủy quyền (phân trang + tìm kiếm)
 export const getGiayUyQuyen = async (req, res) => {
@@ -236,6 +237,16 @@ export const addGiayUyQuyen = async (req, res) => {
             }
         }
 
+        // Đặc thù Campuchia: GUQ chung (loaiGUQ === 1) có thời hạn 10 năm nếu chưa nhập ngayHetHan
+        const isEmptyExpiry = ngayHetHan === undefined || ngayHetHan === null || String(ngayHetHan).trim() === "";
+        const resolvedNgayHetHan =
+            String(maQuocGia || "").trim().toUpperCase() === "KH" &&
+            Number(loaiGUQ) === 1 &&
+            ngayUyQuyen &&
+            isEmptyExpiry
+                ? computeGeneralPOAKHExpiry(ngayUyQuyen)
+                : ngayHetHan;
+
         const newRecord = await GiayUyQuyen.create({
             soGUQ,
             idKhachHang,
@@ -243,7 +254,7 @@ export const addGiayUyQuyen = async (req, res) => {
             maQuocGia,
             soDonGoc,
             ngayUyQuyen,
-            ngayHetHan,
+            ngayHetHan: resolvedNgayHetHan,
             linkAnh,
             ghiChu,
             maNhanSuCapNhap,
@@ -275,6 +286,7 @@ export const updateGiayUyQuyen = async (req, res) => {
             soDonGoc,
             ngayUyQuyen,
             ngayHetHan,
+            loaiGUQ,
             linkAnh,
             ghiChu,
             maNhanSuCapNhap,
@@ -300,12 +312,29 @@ export const updateGiayUyQuyen = async (req, res) => {
             }
         };
 
+        const effectiveMaQuocGia = maQuocGia !== undefined ? maQuocGia : record.maQuocGia;
+        const effectiveLoaiGUQ = loaiGUQ !== undefined ? loaiGUQ : record.loaiGUQ;
+        const effectiveNgayUyQuyen = ngayUyQuyen !== undefined ? ngayUyQuyen : record.ngayUyQuyen;
+        const effectiveNgayHetHan = ngayHetHan !== undefined ? ngayHetHan : record.ngayHetHan;
+        const isEmptyEffectiveExpiry =
+            effectiveNgayHetHan === undefined ||
+            effectiveNgayHetHan === null ||
+            String(effectiveNgayHetHan).trim() === "";
+        const resolvedNgayHetHan =
+            String(effectiveMaQuocGia || "").trim().toUpperCase() === "KH" &&
+            Number(effectiveLoaiGUQ) === 1 &&
+            effectiveNgayUyQuyen &&
+            isEmptyEffectiveExpiry
+                ? computeGeneralPOAKHExpiry(effectiveNgayUyQuyen)
+                : ngayHetHan;
+
         updateField("idKhachHang", idKhachHang);
         updateField("idDoiTac", idDoiTac);
         updateField("maQuocGia", maQuocGia);
         updateField("soDonGoc", soDonGoc);
+        updateField("loaiGUQ", loaiGUQ);
         updateField("ngayUyQuyen", ngayUyQuyen);
-        updateField("ngayHetHan", ngayHetHan);
+        updateField("ngayHetHan", resolvedNgayHetHan);
         updateField("linkAnh", linkAnh);
         updateField("ghiChu", ghiChu);
 

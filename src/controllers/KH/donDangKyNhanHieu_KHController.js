@@ -20,19 +20,32 @@ import { GiayUyQuyen } from "../../models/GiayUyQuyenModel.js";
 import { DonSuaDoi_NH_KH } from "../../models/KH_SuaDoi_NH/donSuaDoiNH_KHModel.js";
 import { DonCQSH_KH } from "../../models/KH_ChuyenQuyenSH/donCQSH_KHModel.js";
 import { DonTachNH_KH } from "../../models/index.js";
-import { resolveGCNDatesForSave } from "../../utils/gcnDateHelper.js";
+import {
+    ALLOWED_KH_MARK_TYPES,
+    todayKH,
+    computeHanNopBanGocGUQ,
+    computeHanHoanThanhTaiLieuKH,
+    computeHanNopBanGocUuTien,
+    validatePriorityWindow,
+    computeHanTraLoiTuChoiKH,
+    computeHanGiaHanTuChoiKH,
+    computeAffidavitWindow,
+    computeRenewalWindowKH,
+    computeHanPhanDoiSauCapBang,
+} from "../../utils/gcnCamDateHelper.js";
 import { autoRejectExpiredDonSuaDoi_KH, getDonKHLineageGraph } from "./donSuaDoi_NH_KHController.js";
 import { autoRejectExpiredDonCQSH_KH } from "./donCQSH_NH_KHController.js";
 const tinhHanXuLy = (app) => {
     let duKienDate = null;
 
-    switch (app.trangThaiDon) {
-        case "Hoàn thành hồ sơ tài liệu":
-            duKienDate = app.ngayHoanThanhHoSoTaiLieu_DuKien;
-            break;
-        case "Thẩm định":
-            duKienDate = app.ngayKQThamDinh_DuKien;
-            break;
+    if (app.trangThaiDon === "Thẩm định") {
+        duKienDate = app.ngayKQThamDinh_DuKien;
+    } else if (
+        app.trangThaiDon === "Hoàn thành hồ sơ tài liệu" ||
+        (!app.ngayHoanThanhHoSoTaiLieu &&
+            (app.trangThaiDon === "Đã nộp đơn" || app.trangThaiHoSoKH === "DA_NOP_DON"))
+    ) {
+        duKienDate = app.ngayHoanThanhHoSoTaiLieu_DuKien;
     }
 
     if (!duKienDate) return null;
@@ -49,7 +62,18 @@ export const tinhHanTraLoi = async (app, transaction = null) => {
 
     const lichSu = await LichSuThamDinh_KH.findOne({
         where: { maDonDangKy: app.maDonDangKy },
-        order: [["lanThamDinh", "DESC"]],
+        include: [
+            {
+                model: LichSuGiaHan_KH,
+                as: "giaHanList",
+                required: false,
+            },
+        ],
+        order: [
+            ["lanThamDinh", "DESC"],
+            [{ model: LichSuGiaHan_KH, as: "giaHanList" }, "lanGiaHan", "DESC"],
+            [{ model: LichSuGiaHan_KH, as: "giaHanList" }, "id", "DESC"],
+        ],
         transaction,
     });
 
@@ -58,7 +82,10 @@ export const tinhHanTraLoi = async (app, transaction = null) => {
     // ✅ nếu đã trả lời -> không còn "Hạn trả lời Cục"
     if (lichSu.ngayTraLoiThongBaoTuChoi) return null;
 
-    const han = lichSu.hanTraLoiGiaHan || lichSu.hanTraLoi;
+    const latestGiaHan = Array.isArray(lichSu.giaHanList) && lichSu.giaHanList.length > 0
+        ? lichSu.giaHanList[0]
+        : null;
+    const han = latestGiaHan?.hanTraLoiGiaHan || lichSu.hanTraLoiGiaHan || lichSu.hanTraLoi;
     if (!han) return null;
 
     const hanDate = new Date(han);
@@ -465,13 +492,13 @@ export const getApplicationById_KH = async (req, res) => {
                     model: TaiLieu_KH,
                     as: "taiLieuChuaNop_KH",
                     required: false,
-                    attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai"]
+                    attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai", "loaiBanNop", "hanNopBanGoc", "ngayNopBanGoc", "daCongChung"]
                 },
                 {
                     model: DonDK_SPDV_KH,
                     as: "DonDK_SPDV_KH",
                     required: false,
-                    attributes: ["maSPDV"]
+                    attributes: ["maSPDV", "danhMucChiTietSPDV"]
                 },
                 {
                     model: NhanHieu,
@@ -529,9 +556,13 @@ export const getApplicationById_KH = async (req, res) => {
         }
         plainDon.laDonTiepNhan = Boolean(plainDon.laDonTiepNhan);
         plainDon.laDonChiDinhNghiepVu = Boolean(plainDon.laDonChiDinhNghiepVu);
-        plainDon.maSPDVList = Array.isArray(plainDon.DonDK_SPDV_KH)
-            ? plainDon.DonDK_SPDV_KH.map(sp => sp.maSPDV)
+        plainDon.spdvDetails = Array.isArray(plainDon.DonDK_SPDV_KH)
+            ? plainDon.DonDK_SPDV_KH.map(sp => ({
+                maSPDV: sp.maSPDV,
+                danhMucChiTietSPDV: sp.danhMucChiTietSPDV || null,
+            }))
             : [];
+        plainDon.maSPDVList = plainDon.spdvDetails.map(sp => sp.maSPDV);
         delete plainDon.DonDK_SPDV_KH;
         if (plainDon.loaiDon === 2) {
             const donSuaDoi = await DonSuaDoi_NH_KH.findOne({
@@ -558,6 +589,211 @@ const generateMaDonDangKy = (prefix) => {
 
 const parseBoolFlag = (val) => val === true || val === "true" || val === 1 || val === "1";
 
+const GENERIC_CLASS_HEADING_PATTERNS = [
+    /^all\s+goods\s+in\s+class\b/i,
+    /^all\s+services\s+in\s+class\b/i,
+    /^toàn\s+bộ\s+sản\s+phẩm\s+thuộc\s+nhóm\b/i,
+    /^toàn\s+bộ\s+dịch\s+vụ\s+thuộc\s+nhóm\b/i,
+    /^class\s+heading\b/i,
+];
+
+const normalizeSpdvInputs = (maSPDVList, spdvDetails) => {
+    const detailMap = new Map();
+    if (Array.isArray(spdvDetails)) {
+        for (const item of spdvDetails) {
+            if (!item || !item.maSPDV) continue;
+            const code = String(item.maSPDV).trim();
+            if (!code) continue;
+            detailMap.set(code, item.danhMucChiTietSPDV !== undefined ? (item.danhMucChiTietSPDV ? String(item.danhMucChiTietSPDV).trim() : null) : null);
+        }
+    }
+    if (Array.isArray(maSPDVList)) {
+        for (const rawCode of maSPDVList) {
+            const code = rawCode ? String(rawCode).trim() : "";
+            if (!code) continue;
+            if (!detailMap.has(code)) {
+                detailMap.set(code, null);
+            }
+        }
+    }
+    return Array.from(detailMap.entries()).map(([maSPDV, danhMucChiTietSPDV]) => ({
+        maSPDV,
+        danhMucChiTietSPDV,
+    }));
+};
+
+const validateCambodiaApplicationInput = async ({
+    payload,
+    isRelaxedIPACMode,
+    existingDon = null,
+    transaction,
+}) => {
+    // 1. Validate loại dấu hiệu nhìn thấy được tại Campuchia
+    if (payload.loaiDauHieu !== undefined && payload.loaiDauHieu !== null && String(payload.loaiDauHieu).trim() !== "") {
+        const markType = String(payload.loaiDauHieu).trim();
+        if (!ALLOWED_KH_MARK_TYPES.includes(markType)) {
+            return {
+                status: 400,
+                code: "INVALID_MARK_TYPE",
+                message: `Loại dấu hiệu "${markType}" không được bảo hộ tại Campuchia (chỉ chấp nhận: ${ALLOWED_KH_MARK_TYPES.join(", ")}).`,
+            };
+        }
+    }
+
+    // 2. Validate đại diện bắt buộc tại Campuchia nếu chủ đơn nước ngoài (maQuocGia !== "KH")
+    const effectiveIdKhachHang = payload.idKhachHang !== undefined ? payload.idKhachHang : existingDon?.idKhachHang;
+    if (!isRelaxedIPACMode && effectiveIdKhachHang) {
+        const kh = await KhachHangCuoi.findByPk(effectiveIdKhachHang, {
+            attributes: ["id", "maQuocGia"],
+            transaction,
+        });
+        if (kh?.maQuocGia && String(kh.maQuocGia).trim().toUpperCase() !== "KH") {
+            const effectiveDaiDien = payload.daiDienSHTT !== undefined ? payload.daiDienSHTT : existingDon?.daiDienSHTT;
+            const effectiveDiaChiKH = payload.diaChiGiaoDichDaiDienKH !== undefined ? payload.diaChiGiaoDichDaiDienKH : existingDon?.diaChiGiaoDichDaiDienKH;
+            if (!String(effectiveDaiDien || "").trim() || !String(effectiveDiaChiKH || "").trim()) {
+                return {
+                    status: 400,
+                    code: "LOCAL_AGENT_REQUIRED",
+                    message: "Chủ đơn nước ngoài nộp đơn tại Campuchia bắt buộc phải chỉ định Đại diện SHTT và địa chỉ giao dịch tại Campuchia.",
+                };
+            }
+        }
+    }
+
+    // 3. Validate quyền ưu tiên 6 tháng
+    const effectiveCoUuTien = payload.coQuyenUuTien !== undefined
+        ? parseBoolFlag(payload.coQuyenUuTien)
+        : Boolean(existingDon?.coQuyenUuTien);
+    const effectiveNgayUuTien = payload.ngayUuTien !== undefined ? payload.ngayUuTien : existingDon?.ngayUuTien;
+    const effectiveNgayNopDon = payload.ngayNopDon !== undefined ? payload.ngayNopDon : existingDon?.ngayNopDon;
+    if (effectiveCoUuTien && effectiveNgayUuTien && effectiveNgayNopDon) {
+        const prioCheck = validatePriorityWindow(effectiveNgayUuTien, effectiveNgayNopDon);
+        if (!prioCheck.valid) {
+            return {
+                status: 400,
+                code: "PRIORITY_EXPIRED",
+                message: prioCheck.reason,
+                maxNgayNopDon: prioCheck.maxNgayNopDon,
+            };
+        }
+    }
+
+    // 4. Validate tối đa 1 lần gia hạn cho mỗi thông báo từ chối tạm thời
+    if (Array.isArray(payload.lichSuThamDinh)) {
+        for (const item of payload.lichSuThamDinh) {
+            if (Array.isArray(item.giaHanList) && item.giaHanList.length > 1) {
+                return {
+                    status: 400,
+                    code: "MAX_EXTENSION_EXCEEDED",
+                    message: "Mỗi thông báo từ chối tạm thời tại Campuchia chỉ được gia hạn tối đa 01 lần.",
+                };
+            }
+        }
+    }
+
+    // 5. Chặn tiêu đề nhóm Nice chung chung nếu truyền spdvDetails
+    if (Array.isArray(payload.spdvDetails) && payload.spdvDetails.length > 0) {
+        const codes = [...new Set(payload.spdvDetails.map(d => String(d?.maSPDV || "").trim()).filter(Boolean))];
+        const spdvRows = codes.length > 0
+            ? await SanPham_DichVu.findAll({
+                where: { maSPDV: { [Op.in]: codes } },
+                attributes: ["maSPDV", "tenSPDV", "moTa"],
+                raw: true,
+                transaction,
+            })
+            : [];
+        const spdvMap = new Map(spdvRows.map(r => [String(r.maSPDV).trim(), r]));
+        const effectiveTrangThaiHoSo = payload.trangThaiHoSoKH !== undefined
+            ? payload.trangThaiHoSoKH
+            : existingDon?.trangThaiHoSoKH;
+
+        for (const item of payload.spdvDetails) {
+            const code = String(item?.maSPDV || "").trim();
+            const detail = item?.danhMucChiTietSPDV ? String(item.danhMucChiTietSPDV).trim() : "";
+            if (!detail) {
+                if (!isRelaxedIPACMode && effectiveTrangThaiHoSo === "DA_NOP_DON") {
+                    return {
+                        status: 400,
+                        code: "GENERIC_CLASS_HEADING_NOT_ALLOWED",
+                        message: `Nhóm Nice "${code}" chưa có danh mục sản phẩm/dịch vụ chi tiết.`,
+                    };
+                }
+                continue;
+            }
+            const ref = spdvMap.get(code);
+            const normDetail = detail.toLowerCase();
+            const matchesTen = ref?.tenSPDV && normDetail === String(ref.tenSPDV).trim().toLowerCase();
+            const matchesMoTa = ref?.moTa && normDetail === String(ref.moTa).trim().toLowerCase();
+            const matchesGeneric = GENERIC_CLASS_HEADING_PATTERNS.some(re => re.test(detail));
+            if (matchesTen || matchesMoTa || matchesGeneric) {
+                return {
+                    status: 400,
+                    code: "GENERIC_CLASS_HEADING_NOT_ALLOWED",
+                    message: `Danh mục sản phẩm/dịch vụ cho nhóm "${code}" không được dùng tiêu đề nhóm Nice chung chung.`,
+                };
+            }
+        }
+    }
+
+    return null;
+};
+
+const computeCambodiaFilingDatesForDon = ({
+    ngayNopDon,
+    coQuyenUuTien,
+    daNopBanGocUuTien,
+    hanNopBanGocUuTien,
+    trangThaiBanGocGUQ,
+    hanNopBanGocGUQ,
+    ngayNopBanGocGUQ,
+}) => {
+    const out = {};
+    if (coQuyenUuTien) {
+        if (daNopBanGocUuTien) {
+            out.hanNopBanGocUuTien = null;
+        } else if (hanNopBanGocUuTien !== undefined && hanNopBanGocUuTien !== null && hanNopBanGocUuTien !== "") {
+            out.hanNopBanGocUuTien = hanNopBanGocUuTien;
+        } else if (ngayNopDon) {
+            out.hanNopBanGocUuTien = computeHanNopBanGocUuTien(ngayNopDon);
+        }
+    }
+
+    if (trangThaiBanGocGUQ === "DA_NOP_BAN_QUET") {
+        out.hanNopBanGocGUQ = hanNopBanGocGUQ || (ngayNopDon ? computeHanNopBanGocGUQ(ngayNopDon) : null);
+    } else if (trangThaiBanGocGUQ === "DA_NOP_BAN_GOC") {
+        out.ngayNopBanGocGUQ = ngayNopBanGocGUQ || todayKH();
+        out.hanNopBanGocGUQ = null;
+    }
+    return out;
+};
+
+const buildCambodiaGCNDatesPayload = ({
+    ngayNopDon,
+    ngayCapBang,
+    ngayHetHanBang,
+    hanGiaHan,
+    ngayCongBo,
+    ngayGiaHanGanNhat,
+    hanNopTuyenThe,
+}) => {
+    const renewalWin = computeRenewalWindowKH({
+        ngayNopDon,
+        currentNgayHetHanBang: ngayHetHanBang,
+    });
+    const affidavitWin = computeAffidavitWindow(ngayGiaHanGanNhat || ngayCapBang);
+    const resolvedHanPhanDoi = ngayCongBo ? computeHanPhanDoiSauCapBang(ngayCongBo) : null;
+    return {
+        ngayHetHanBang: renewalWin.ngayHetHanBang || null,
+        ngayMoGiaHan: renewalWin.ngayMoGiaHan || null,
+        hanGiaHan: hanGiaHan || renewalWin.hanGiaHan || null,
+        hanAnHanGiaHan: renewalWin.hanAnHanGiaHan || null,
+        ngayMoNopTuyenThe: affidavitWin.ngayMoNopTuyenThe || null,
+        hanChotNopTuyenThe: affidavitWin.hanChotNopTuyenThe || null,
+        hanNopTuyenThe: hanNopTuyenThe || affidavitWin.hanNopTuyenThe || null,
+        hanPhanDoi: resolvedHanPhanDoi,
+    };
+};
+
 export const createApplication_KH = async (req, res) => {
     const transaction = await DonDangKyNhanHieu_KH.sequelize.transaction();
     try {
@@ -571,6 +807,7 @@ export const createApplication_KH = async (req, res) => {
             laDonChiDinhNghiepVu = false,
             lichSuThamDinh,
             maSPDVList,
+            spdvDetails,
             maNguoiXuLy1,
             maNguoiXuLy2,
             maNhanSuCapNhap,
@@ -604,6 +841,21 @@ export const createApplication_KH = async (req, res) => {
                 ? Number(donData.idGUQ)
                 : null;
         const cleanSoDon = donData.soDon && String(donData.soDon).trim() !== "" ? String(donData.soDon).trim() : null;
+
+        const validationError = await validateCambodiaApplicationInput({
+            payload: {
+                ...donData,
+                idKhachHang: cleanIdKhachHang,
+                lichSuThamDinh,
+                spdvDetails,
+            },
+            isRelaxedIPACMode,
+            transaction,
+        });
+        if (validationError) {
+            await transaction.rollback();
+            return res.status(validationError.status).json(validationError);
+        }
 
         const hasMaNhanHieu =
             donData.maNhanHieu !== undefined &&
@@ -668,9 +920,32 @@ export const createApplication_KH = async (req, res) => {
             donData.maUyQuyen = null;
         }
 
+        const normalizedSPDVs = normalizeSpdvInputs(maSPDVList, spdvDetails);
+        const khDates = computeCambodiaFilingDatesForDon({
+            ngayNopDon: donData.ngayNopDon || null,
+            coQuyenUuTien: parseBoolFlag(donData.coQuyenUuTien),
+            daNopBanGocUuTien: parseBoolFlag(donData.daNopBanGocUuTien),
+            hanNopBanGocUuTien: donData.hanNopBanGocUuTien,
+            trangThaiBanGocGUQ: donData.trangThaiBanGocGUQ || "CHUA_NOP",
+            hanNopBanGocGUQ: donData.hanNopBanGocGUQ,
+            ngayNopBanGocGUQ: donData.ngayNopBanGocGUQ,
+        });
+        const initialTrangThaiHoSoKH = donData.soBang
+            ? "DA_CAP_VAN_BANG_DIEN_TU"
+            : (donData.trangThaiHoSoKH || (donData.ngayNopDon ? "DA_NOP_DON" : "KHOI_TAO_TRA_CUU"));
+
+        const hasClientDocDeadline =
+            donData.ngayHoanThanhHoSoTaiLieu_DuKien !== undefined &&
+            donData.ngayHoanThanhHoSoTaiLieu_DuKien !== null &&
+            String(donData.ngayHoanThanhHoSoTaiLieu_DuKien).trim() !== "";
+        if (donData.ngayNopDon && !hasClientDocDeadline) {
+            donData.ngayHoanThanhHoSoTaiLieu_DuKien = computeHanHoanThanhTaiLieuKH(donData.ngayNopDon);
+        }
+
         const newDon = await DonDangKyNhanHieu_KH.create(
             {
                 ...donData,
+                ...khDates,
                 loaiDon: donData.loaiDon || 1,
                 maDonDangKy,
                 soDon: cleanSoDon,
@@ -681,6 +956,8 @@ export const createApplication_KH = async (req, res) => {
                 idGUQ: cleanIdGUQ,
                 laDonTiepNhan: isDonTiepNhan,
                 laDonChiDinhNghiepVu: isDonChiDinhNghiepVu,
+                soLuongNhomNice: normalizedSPDVs.length > 0 ? normalizedSPDVs.length : (Number(donData.soLuongNhomNice) || 0),
+                trangThaiHoSoKH: initialTrangThaiHoSoKH,
                 maNguoiXuLy1: maNguoiXuLy1 || null,
                 maNguoiXuLy2: maNguoiXuLy2 || null,
                 maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || donData.maNhanSuCapNhap || null,
@@ -691,10 +968,13 @@ export const createApplication_KH = async (req, res) => {
         if (donData.soBang) {
             const actualMaHoSo = cleanMaHoSo || newDon.maHoSo || newDon.maHoSoVuViec || null;
             const effectiveNgayNopDon = newDon.ngayNopDon || donData.ngayNopDon || null;
-            const resolvedGCNDates = resolveGCNDatesForSave({
+            const resolvedCamDates = buildCambodiaGCNDatesPayload({
                 ngayNopDon: effectiveNgayNopDon,
+                ngayCapBang: donData.ngayCapBang || null,
                 ngayHetHanBang: donData.ngayHetHanBang,
                 hanGiaHan: donData.hanGiaHan,
+                ngayCongBo: donData.ngayCongBo || null,
+                hanNopTuyenThe: donData.hanNopTuyenThe || null,
             });
             const gcnData = {
                 maDonDangKy: newDon.maDonDangKy,
@@ -702,8 +982,17 @@ export const createApplication_KH = async (req, res) => {
                 quyetDinhSo: donData.quyetDinhSo || null,
                 ngayNopDon: effectiveNgayNopDon,
                 ngayCapBang: donData.ngayCapBang || null,
-                ngayHetHanBang: resolvedGCNDates.ngayHetHanBang,
-                hanGiaHan: resolvedGCNDates.hanGiaHan,
+                ngayHetHanBang: resolvedCamDates.ngayHetHanBang,
+                hanGiaHan: resolvedCamDates.hanGiaHan,
+                ngayMoGiaHan: resolvedCamDates.ngayMoGiaHan,
+                hanAnHanGiaHan: resolvedCamDates.hanAnHanGiaHan,
+                ngayMoNopTuyenThe: resolvedCamDates.ngayMoNopTuyenThe,
+                hanChotNopTuyenThe: resolvedCamDates.hanChotNopTuyenThe,
+                hanNopTuyenThe: resolvedCamDates.hanNopTuyenThe,
+                hanPhanDoi: resolvedCamDates.hanPhanDoi,
+                ngayCongBo: donData.ngayCongBo || null,
+                laVanBangDienTu: donData.laVanBangDienTu !== undefined ? parseBoolFlag(donData.laVanBangDienTu) : true,
+                trangThaiHieuLucKH: donData.ngayCongBo ? "DA_CONG_BO_CHO_PHAN_DOI" : "DA_CAP_CHO_CONG_BO",
                 ngayGuiBangChoKhachHang: donData.ngayGuiBangChoKhachHang || null,
                 idKhachHang: cleanIdKhachHang,
                 idDoiTac: cleanIdDoiTac,
@@ -713,6 +1002,16 @@ export const createApplication_KH = async (req, res) => {
                 maNhanHieu: donData.maNhanHieu || null,
                 maQuocGia: "KH",
                 trangThaiDon: donData.trangThaiDon || null,
+                daiDienSHTT: newDon.daiDienSHTT || null,
+                diaChiGiaoDichDaiDienKH: newDon.diaChiGiaoDichDaiDienKH || null,
+                tuyenBoLoaiTruBaoHo: newDon.tuyenBoLoaiTruBaoHo || null,
+                thongTinQuyenUuTien: newDon.coQuyenUuTien
+                    ? {
+                        soDonUuTien: newDon.soDonUuTien || null,
+                        ngayUuTien: newDon.ngayUuTien || null,
+                        maQuocGiaUuTien: newDon.maQuocGiaUuTien || null,
+                    }
+                    : null,
             };
 
             const newGCN = await GCN_NH_KH.create(gcnData, { transaction });
@@ -743,11 +1042,19 @@ export const createApplication_KH = async (req, res) => {
         }
         if (Array.isArray(taiLieus)) {
             for (const tl of taiLieus) {
+                const loaiBanNop = tl.loaiBanNop || "CHUA_NOP";
+                const resolvedHanBanGoc = tl.hanNopBanGoc ||
+                    (loaiBanNop === "DA_NOP_BAN_QUET" && newDon.ngayNopDon ? computeHanNopBanGocGUQ(newDon.ngayNopDon) : null);
+                const resolvedNgayBanGoc = tl.ngayNopBanGoc || (loaiBanNop === "DA_NOP_BAN_GOC" ? todayKH() : null);
                 await TaiLieu_KH.create({
                     maDonDangKy: newDon.maDonDangKy,
                     tenTaiLieu: tl.tenTaiLieu,
                     trangThai: tl.trangThai,
                     linkTaiLieu: tl.linkTaiLieu || null,
+                    loaiBanNop,
+                    hanNopBanGoc: loaiBanNop === "DA_NOP_BAN_GOC" ? null : resolvedHanBanGoc,
+                    ngayNopBanGoc: resolvedNgayBanGoc,
+                    daCongChung: parseBoolFlag(tl.daCongChung),
                 }, { transaction });
             }
         }
@@ -786,27 +1093,35 @@ export const createApplication_KH = async (req, res) => {
                 );
             }
         }
-        if (Array.isArray(maSPDVList)) {
-            for (const maSPDV of maSPDVList) {
+        if (normalizedSPDVs.length > 0) {
+            for (const sp of normalizedSPDVs) {
                 await DonDK_SPDV_KH.create({
                     maDonDangKy: newDon.maDonDangKy,
-                    maSPDV: maSPDV,
+                    maSPDV: sp.maSPDV,
+                    danhMucChiTietSPDV: sp.danhMucChiTietSPDV,
                 }, { transaction });
             }
         }
         if (Array.isArray(lichSuThamDinh)) {
             for (const item of lichSuThamDinh) {
+                const loaiThongBao = item.loaiThongBao || "NOI_DUNG_60_NGAY";
+                const computedHanTraLoi = item.hanTraLoi || computeHanTraLoiTuChoiKH(item.ngayNhanThongBaoTuChoiTD, loaiThongBao);
                 const createdThamDinh = await LichSuThamDinh_KH.create({
                     maDonDangKy,
                     lanThamDinh: item.lanThamDinh,
                     ngayNhanThongBaoTuChoiTD: item.ngayNhanThongBaoTuChoiTD,
                     ketQuaThamDinh: "KhongDat",
-                    hanTraLoi: item.hanTraLoi || null,
+                    hanTraLoi: computedHanTraLoi || null,
                     giaHan: item.giaHan || false,
                     ngayGiaHan: item.ngayGiaHan || null,
                     hanTraLoiGiaHan: item.hanTraLoiGiaHan || null,
                     ngayTraLoiThongBaoTuChoi: item.ngayTraLoiThongBaoTuChoi || null,
                     ghiChu: item.ghiChu || null,
+                    loaiThongBao,
+                    lyDoTuChoi: item.lyDoTuChoi || null,
+                    noiDungTuChoi: item.noiDungTuChoi || null,
+                    soNgayGiaHan: item.soNgayGiaHan ?? null,
+                    daHetHanTuBo: parseBoolFlag(item.daHetHanTuBo),
                     trangThaiBiNhanQuyetDinhTuChoi: item.trangThaiBiNhanQuyetDinhTuChoi || false,
                     ngayNhanQuyetDinhTuChoi: item.ngayNhanQuyetDinhTuChoi,
                     hanKhieuNaiCSHTT: item.hanKhieuNaiCSHTT,
@@ -822,16 +1137,18 @@ export const createApplication_KH = async (req, res) => {
                     ngayNopYeuCauSauKN: item.ngayNopYeuCauSauKN
                 }, { transaction });
 
-                // Nếu có nhiều lần gia hạn trong lần thẩm định này
+                // Mỗi thông báo từ chối tại Campuchia tối đa 1 lần gia hạn; ghi vào hanTraLoiGiaHan
                 if (Array.isArray(item.giaHanList)) {
                     for (const gh of item.giaHanList) {
+                        const resolvedHanGH = gh.hanTraLoiGiaHan || gh.hanTraLoi ||
+                            computeHanGiaHanTuChoiKH(computedHanTraLoi, gh.soNgayGiaHan || item.soNgayGiaHan || 60);
                         await LichSuGiaHan_KH.create({
                             idLichSuThamDinh: createdThamDinh.id,
                             maDonDangKy,
                             lanGiaHan: gh.lanGiaHan,
                             ngayYeuCauGiaHan: gh.ngayYeuCauGiaHan,
                             ngayCapGiaHan: gh.ngayCapGiaHan,
-                            hanTraLoi: gh.hanTraLoi || null,
+                            hanTraLoiGiaHan: resolvedHanGH || null,
                             ghiChu: gh.ghiChu || null
                         }, { transaction });
                     }
@@ -858,7 +1175,7 @@ export const createApplication_KH = async (req, res) => {
 export const updateApplication_KH = async (req, res) => {
     const t = await DonDangKyNhanHieu_KH.sequelize.transaction();
     try {
-        const { maDonDangKy, maHoSo, laDonTiepNhan, laDonChiDinhNghiepVu, taiLieus, vuViecs, maSPDVList, lichSuThamDinh, maNhanHieu, maNhanSuCapNhap, nhanHieu, maNguoiXuLy1, maNguoiXuLy2, donSuaDoi, donTach, donData, ...updateData } = req.body;
+        const { maDonDangKy, maHoSo, laDonTiepNhan, laDonChiDinhNghiepVu, taiLieus, vuViecs, maSPDVList, spdvDetails, lichSuThamDinh, maNhanHieu, maNhanSuCapNhap, nhanHieu, maNguoiXuLy1, maNguoiXuLy2, donSuaDoi, donTach, donData, ...updateData } = req.body;
 
         if (!maDonDangKy) {
             await t.rollback();
@@ -904,6 +1221,57 @@ export const updateApplication_KH = async (req, res) => {
             updateData.laDonChiDinhNghiepVu = parseBoolFlag(laDonChiDinhNghiepVu);
         }
 
+        const effectiveRelaxed =
+            Boolean(updateData.laDonTiepNhan !== undefined ? updateData.laDonTiepNhan : don.laDonTiepNhan) ||
+            Boolean(updateData.laDonChiDinhNghiepVu !== undefined ? updateData.laDonChiDinhNghiepVu : don.laDonChiDinhNghiepVu);
+
+        const validationError = await validateCambodiaApplicationInput({
+            payload: {
+                ...updateData,
+                lichSuThamDinh,
+                spdvDetails,
+            },
+            isRelaxedIPACMode: effectiveRelaxed,
+            existingDon: don,
+            transaction: t,
+        });
+        if (validationError) {
+            await t.rollback();
+            return res.status(validationError.status).json(validationError);
+        }
+
+        const khDates = computeCambodiaFilingDatesForDon({
+            ngayNopDon: updateData.ngayNopDon !== undefined ? updateData.ngayNopDon : don.ngayNopDon,
+            coQuyenUuTien: updateData.coQuyenUuTien !== undefined ? parseBoolFlag(updateData.coQuyenUuTien) : Boolean(don.coQuyenUuTien),
+            daNopBanGocUuTien: updateData.daNopBanGocUuTien !== undefined ? parseBoolFlag(updateData.daNopBanGocUuTien) : Boolean(don.daNopBanGocUuTien),
+            hanNopBanGocUuTien: updateData.hanNopBanGocUuTien,
+            trangThaiBanGocGUQ: updateData.trangThaiBanGocGUQ !== undefined ? updateData.trangThaiBanGocGUQ : don.trangThaiBanGocGUQ,
+            hanNopBanGocGUQ: updateData.hanNopBanGocGUQ,
+            ngayNopBanGocGUQ: updateData.ngayNopBanGocGUQ,
+        });
+        Object.assign(updateData, khDates);
+
+        const effectiveNgayNopDonForDoc =
+            updateData.ngayNopDon !== undefined ? updateData.ngayNopDon : don.ngayNopDon;
+        const effectiveNgayHoanThanhForDoc =
+            updateData.ngayHoanThanhHoSoTaiLieu !== undefined
+                ? updateData.ngayHoanThanhHoSoTaiLieu
+                : don.ngayHoanThanhHoSoTaiLieu;
+        const isNgayNopDonChanged =
+            updateData.ngayNopDon !== undefined &&
+            String(updateData.ngayNopDon || "") !== String(don.ngayNopDon || "");
+        const clientProvidedDuKien =
+            updateData.ngayHoanThanhHoSoTaiLieu_DuKien !== undefined &&
+            updateData.ngayHoanThanhHoSoTaiLieu_DuKien !== null &&
+            String(updateData.ngayHoanThanhHoSoTaiLieu_DuKien).trim() !== "";
+        if (
+            effectiveNgayNopDonForDoc &&
+            !clientProvidedDuKien &&
+            (!don.ngayHoanThanhHoSoTaiLieu_DuKien || (isNgayNopDonChanged && !effectiveNgayHoanThanhForDoc))
+        ) {
+            updateData.ngayHoanThanhHoSoTaiLieu_DuKien = computeHanHoanThanhTaiLieuKH(effectiveNgayNopDonForDoc);
+        }
+
         const changedFields = [];
         if (maNhanSuCapNhap) {
             updateData.maNhanSuCapNhap = maNhanSuCapNhap;
@@ -947,17 +1315,25 @@ export const updateApplication_KH = async (req, res) => {
                 const gcn = await GCN_NH_KH.findByPk(don.idGCN_NH, { transaction: t });
                 if (gcn) {
                     const effectiveNgayNopDon = don.ngayNopDon || gcn.ngayNopDon;
-                    const resolvedGCNDates = resolveGCNDatesForSave({
+                    const resolvedCamDates = buildCambodiaGCNDatesPayload({
                         ngayNopDon: effectiveNgayNopDon,
+                        ngayCapBang: updateData.ngayCapBang !== undefined ? updateData.ngayCapBang : gcn.ngayCapBang,
                         ngayHetHanBang: updateData.ngayHetHanBang !== undefined ? updateData.ngayHetHanBang : gcn.ngayHetHanBang,
                         hanGiaHan: updateData.hanGiaHan !== undefined ? updateData.hanGiaHan : gcn.hanGiaHan,
+                        ngayGiaHanGanNhat: gcn.ngayGiaHanGanNhat,
+                        hanNopTuyenThe: gcn.hanNopTuyenThe,
                     });
                     await gcn.update({
                         soBang: updateData.soBang || gcn.soBang,
                         quyetDinhSo: updateData.quyetDinhSo || gcn.quyetDinhSo,
                         ngayCapBang: updateData.ngayCapBang || gcn.ngayCapBang,
-                        ngayHetHanBang: resolvedGCNDates.ngayHetHanBang,
-                        hanGiaHan: resolvedGCNDates.hanGiaHan,
+                        ngayHetHanBang: resolvedCamDates.ngayHetHanBang,
+                        hanGiaHan: resolvedCamDates.hanGiaHan,
+                        ngayMoGiaHan: resolvedCamDates.ngayMoGiaHan,
+                        hanAnHanGiaHan: resolvedCamDates.hanAnHanGiaHan,
+                        ngayMoNopTuyenThe: gcn.ngayMoNopTuyenThe || resolvedCamDates.ngayMoNopTuyenThe,
+                        hanChotNopTuyenThe: gcn.hanChotNopTuyenThe || resolvedCamDates.hanChotNopTuyenThe,
+                        hanNopTuyenThe: gcn.hanNopTuyenThe || resolvedCamDates.hanNopTuyenThe,
                         ngayGuiBangChoKhachHang: updateData.ngayGuiBangChoKhachHang || gcn.ngayGuiBangChoKhachHang,
                         maNhanHieu: updateData.maNhanHieu || gcn.maNhanHieu,
                         trangThaiDon: updateData.trangThaiDon || gcn.trangThaiDon,
@@ -972,8 +1348,9 @@ export const updateApplication_KH = async (req, res) => {
                 idGCN_NH = don.idGCN_NH;
             } else {
                 // 🔹 Nếu chưa có thì tạo mới
-                const resolvedGCNDates = resolveGCNDatesForSave({
+                const resolvedCamDates = buildCambodiaGCNDatesPayload({
                     ngayNopDon: don.ngayNopDon,
+                    ngayCapBang: updateData.ngayCapBang || null,
                     ngayHetHanBang: updateData.ngayHetHanBang,
                     hanGiaHan: updateData.hanGiaHan,
                 });
@@ -982,8 +1359,15 @@ export const updateApplication_KH = async (req, res) => {
                     soBang: updateData.soBang || null,
                     quyetDinhSo: updateData.quyetDinhSo || null,
                     ngayCapBang: updateData.ngayCapBang || null,
-                    ngayHetHanBang: resolvedGCNDates.ngayHetHanBang,
-                    hanGiaHan: resolvedGCNDates.hanGiaHan,
+                    ngayHetHanBang: resolvedCamDates.ngayHetHanBang,
+                    hanGiaHan: resolvedCamDates.hanGiaHan,
+                    ngayMoGiaHan: resolvedCamDates.ngayMoGiaHan,
+                    hanAnHanGiaHan: resolvedCamDates.hanAnHanGiaHan,
+                    ngayMoNopTuyenThe: resolvedCamDates.ngayMoNopTuyenThe,
+                    hanChotNopTuyenThe: resolvedCamDates.hanChotNopTuyenThe,
+                    hanNopTuyenThe: resolvedCamDates.hanNopTuyenThe,
+                    laVanBangDienTu: true,
+                    trangThaiHieuLucKH: "DA_CAP_CHO_CONG_BO",
                     ngayGuiBangChoKhachHang: updateData.ngayGuiBangChoKhachHang || null,
                     idKhachHang: don.idKhachHang,
                     idDoiTac: don.idDoiTac,
@@ -994,6 +1378,9 @@ export const updateApplication_KH = async (req, res) => {
                     trangThaiDon: updateData.trangThaiDon || don.trangThaiDon,
                     soDon: don.soDon,
                     ngayNopDon: don.ngayNopDon,
+                    daiDienSHTT: don.daiDienSHTT || null,
+                    diaChiGiaoDichDaiDienKH: don.diaChiGiaoDichDaiDienKH || null,
+                    tuyenBoLoaiTruBaoHo: don.tuyenBoLoaiTruBaoHo || null,
                 }, { transaction: t });
 
                 idGCN_NH = newGCN.id;
@@ -1001,7 +1388,7 @@ export const updateApplication_KH = async (req, res) => {
         }
         // ✅ Update lại DonDangKy
         if (idGCN_NH) {
-            await don.update({ idGCN_NH }, { transaction: t });
+            await don.update({ idGCN_NH, trangThaiHoSoKH: "DA_CAP_VAN_BANG_DIEN_TU" }, { transaction: t });
         }
 
         if (updateData.idGUQ) {
@@ -1040,11 +1427,19 @@ export const updateApplication_KH = async (req, res) => {
 
         if (Array.isArray(taiLieus)) {
             for (const taiLieu of taiLieus) {
+                const loaiBanNop = taiLieu.loaiBanNop || "CHUA_NOP";
+                const resolvedHanBanGoc = taiLieu.hanNopBanGoc ||
+                    (loaiBanNop === "DA_NOP_BAN_QUET" && don.ngayNopDon ? computeHanNopBanGocGUQ(don.ngayNopDon) : null);
+                const resolvedNgayBanGoc = taiLieu.ngayNopBanGoc || (loaiBanNop === "DA_NOP_BAN_GOC" ? todayKH() : null);
                 if (taiLieu.maTaiLieu) {
                     await TaiLieu_KH.update({
                         tenTaiLieu: taiLieu.tenTaiLieu,
                         linkTaiLieu: taiLieu.linkTaiLieu,
                         trangThai: taiLieu.trangThai,
+                        loaiBanNop,
+                        hanNopBanGoc: loaiBanNop === "DA_NOP_BAN_GOC" ? null : resolvedHanBanGoc,
+                        ngayNopBanGoc: resolvedNgayBanGoc,
+                        daCongChung: parseBoolFlag(taiLieu.daCongChung),
                     }, {
                         where: { maTaiLieu: taiLieu.maTaiLieu },
                         transaction: t
@@ -1054,6 +1449,10 @@ export const updateApplication_KH = async (req, res) => {
                         tenTaiLieu: taiLieu.tenTaiLieu,
                         linkTaiLieu: taiLieu.linkTaiLieu,
                         trangThai: taiLieu.trangThai,
+                        loaiBanNop,
+                        hanNopBanGoc: loaiBanNop === "DA_NOP_BAN_GOC" ? null : resolvedHanBanGoc,
+                        ngayNopBanGoc: resolvedNgayBanGoc,
+                        daCongChung: parseBoolFlag(taiLieu.daCongChung),
                         maDonDangKy: maDonDangKy
                     }, { transaction: t });
                 }
@@ -1148,17 +1547,20 @@ export const updateApplication_KH = async (req, res) => {
         }
 
 
-        if (Array.isArray(maSPDVList)) {
+        if (Array.isArray(maSPDVList) || Array.isArray(spdvDetails)) {
+            const normalizedSPDVs = normalizeSpdvInputs(maSPDVList, spdvDetails);
             await DonDK_SPDV_KH.destroy({
                 where: { maDonDangKy },
                 transaction: t
             });
-            for (const maSPDV of maSPDVList) {
+            for (const sp of normalizedSPDVs) {
                 await DonDK_SPDV_KH.create({
                     maDonDangKy,
-                    maSPDV
+                    maSPDV: sp.maSPDV,
+                    danhMucChiTietSPDV: sp.danhMucChiTietSPDV,
                 }, { transaction: t });
             }
+            await don.update({ soLuongNhomNice: normalizedSPDVs.length }, { transaction: t });
         }
         if (Array.isArray(lichSuThamDinh)) {
             let coGiaHan = false;
@@ -1185,17 +1587,24 @@ export const updateApplication_KH = async (req, res) => {
 
         if (Array.isArray(lichSuThamDinh)) {
             for (const item of lichSuThamDinh) {
+                const loaiThongBao = item.loaiThongBao || "NOI_DUNG_60_NGAY";
+                const computedHanTraLoi = item.hanTraLoi || computeHanTraLoiTuChoiKH(item.ngayNhanThongBaoTuChoiTD, loaiThongBao);
                 const createdThamDinh = await LichSuThamDinh_KH.create({
                     maDonDangKy,
                     lanThamDinh: item.lanThamDinh,
                     ngayNhanThongBaoTuChoiTD: item.ngayNhanThongBaoTuChoiTD,
                     ketQuaThamDinh: "KhongDat",
-                    hanTraLoi: item.hanTraLoi || null,
+                    hanTraLoi: computedHanTraLoi || null,
                     giaHan: item.giaHan || false,
                     ngayGiaHan: item.ngayGiaHan || null,
                     hanTraLoiGiaHan: item.hanTraLoiGiaHan || null,
                     ngayTraLoiThongBaoTuChoi: item.ngayTraLoiThongBaoTuChoi || null,
                     ghiChu: item.ghiChu || null,
+                    loaiThongBao,
+                    lyDoTuChoi: item.lyDoTuChoi || null,
+                    noiDungTuChoi: item.noiDungTuChoi || null,
+                    soNgayGiaHan: item.soNgayGiaHan ?? null,
+                    daHetHanTuBo: parseBoolFlag(item.daHetHanTuBo),
                     trangThaiBiNhanQuyetDinhTuChoi: item.trangThaiBiNhanQuyetDinhTuChoi || false,
                     ngayNhanQuyetDinhTuChoi: item.ngayNhanQuyetDinhTuChoi,
 
@@ -1216,14 +1625,16 @@ export const updateApplication_KH = async (req, res) => {
 
                 if (Array.isArray(item.giaHanList)) {
                     for (const gh of item.giaHanList) {
+                        const resolvedHanGH = gh.hanTraLoiGiaHan || gh.hanTraLoi ||
+                            computeHanGiaHanTuChoiKH(computedHanTraLoi, gh.soNgayGiaHan || item.soNgayGiaHan || 60);
                         await LichSuGiaHan_KH.create({
                             idLichSuThamDinh: createdThamDinh.id,
                             maDonDangKy,
                             lanGiaHan: gh.lanGiaHan,
                             ngayYeuCauGiaHan: gh.ngayYeuCauGiaHan,
                             ngayCapGiaHan: gh.ngayCapGiaHan,
-                            hanTraLoiGiaHan: gh.hanTraLoiGiaHan || null,
-                            // ghiChu: gh.ghiChu || null
+                            hanTraLoiGiaHan: resolvedHanGH || null,
+                            ghiChu: gh.ghiChu || null
                         }, { transaction: t });
                     }
                 }
@@ -1351,13 +1762,13 @@ export const getFullApplicationDetail_KH = async (req, res) => {
                     model: TaiLieu_KH,
                     as: "taiLieuChuaNop_KH",
                     required: false,
-                    attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai"]
+                    attributes: ["maTaiLieu", "tenTaiLieu", "linkTaiLieu", "trangThai", "loaiBanNop", "hanNopBanGoc", "ngayNopBanGoc", "daCongChung"]
                 },
                 {
                     model: DonDK_SPDV_KH,
                     as: "DonDK_SPDV_KH",
                     required: false,
-                    attributes: ["maSPDV"]
+                    attributes: ["maSPDV", "danhMucChiTietSPDV"]
                 },
                 {
                     model: NhanHieu,
@@ -1371,7 +1782,15 @@ export const getFullApplicationDetail_KH = async (req, res) => {
                     required: false,
                     attributes: {
                         exclude: ['createdAt', 'updatedAt']
-                    }
+                    },
+                    include: [
+                        {
+                            model: LichSuGiaHan_KH,
+                            as: "giaHanList",
+                            required: false,
+                            attributes: { exclude: ['createdAt', 'updatedAt'] }
+                        }
+                    ]
                 },
                 {
                     model: KhachHangCuoi,
@@ -1441,9 +1860,13 @@ export const getFullApplicationDetail_KH = async (req, res) => {
         } else {
             plainDon.vuViec = [];
         }
-        plainDon.maSPDVList = Array.isArray(plainDon.DonDK_SPDV_KH)
-            ? plainDon.DonDK_SPDV_KH.map(sp => sp.maSPDV)
+        plainDon.spdvDetails = Array.isArray(plainDon.DonDK_SPDV_KH)
+            ? plainDon.DonDK_SPDV_KH.map(sp => ({
+                maSPDV: sp.maSPDV,
+                danhMucChiTietSPDV: sp.danhMucChiTietSPDV || null,
+            }))
             : [];
+        plainDon.maSPDVList = plainDon.spdvDetails.map(sp => sp.maSPDV);
         delete plainDon.DonDK_SPDV_KH;
 
         // ====== PHẦN ĐƠN SỬA ĐỔI, CHUYỂN QUYỀN & PHẢ HỆ (KH) ======
