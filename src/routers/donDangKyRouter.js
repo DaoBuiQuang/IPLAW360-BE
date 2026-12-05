@@ -1,5 +1,5 @@
 import express from "express";
-import { createApplication, deleteApplication, getAllApplication, getApplicationById, getApplicationsByGUQ, getApplicationsByMaKhachHang, getFullApplicationDetail, getMaKhachHangByMaHoSoVuViec, exportApplicationsToExcel, updateApplication, getApplicationOptions } from "../controllers/donDangKyController.js";
+import { createApplication, batchCloneApplications, deleteApplication, getAllApplication, getApplicationById, getApplicationsByGUQ, getApplicationsByMaKhachHang, getFullApplicationDetail, getMaKhachHangByMaHoSoVuViec, exportApplicationsToExcel, updateApplication, getApplicationOptions } from "../controllers/donDangKyController.js";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 import { authorizeExportOrTraineeRequest } from "../controllers/traineeRequestController.js";
 const router = express.Router();
@@ -78,7 +78,7 @@ router.post("/application/list",authenticateUser, getAllApplication);
  * @swagger
  * /application/add:
  *   post:
- *     summary: Tạo đơn đăng ký mới
+ *     summary: Tạo đơn đăng ký mới (kiểm tra GUQ, tự động chặn ngayCongBoDonDuKien khi chưa đủ điều kiện)
  *     tags: [Application]
  *     security:
  *       - bearerAuth: []
@@ -98,7 +98,7 @@ router.post("/application/list",authenticateUser, getAllApplication);
  *                 type: string
  *                 example: "4-2024-123456"
  *               maNhanHieu:
- *                 type: string
+ *                 type: integer
  *               nhanHieu:
  *                 type: object
  *                 properties:
@@ -106,6 +106,10 @@ router.post("/application/list",authenticateUser, getAllApplication);
  *                     type: string
  *                   linkAnh:
  *                     type: string
+ *               giayUyQuyenGoc:
+ *                 type: boolean
+ *               maUyQuyen:
+ *                 type: string
  *               maSPDVList:
  *                 type: array
  *                 items:
@@ -122,11 +126,134 @@ router.post("/application/list",authenticateUser, getAllApplication);
  *       201:
  *         description: Tạo đơn thành công
  *       400:
- *         description: Dữ liệu không hợp lệ
+ *         description: Dữ liệu không hợp lệ (bao gồm thiếu maUyQuyen khi giayUyQuyenGoc = false)
  *       401:
  *         description: Không có quyền truy cập
+ *       409:
+ *         description: Trùng mã hồ sơ vụ việc hoặc giá trị duy nhất
  */
 router.post("/application/add",authenticateUser, authorizeRoles("admin", "staff"), createApplication);
+
+/**
+ * @swagger
+ * /application/batch-clone:
+ *   post:
+ *     summary: Nhân bản hàng loạt đơn đăng ký nhãn hiệu Việt Nam trong 1 transaction nguyên tử
+ *     tags: [Application]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required:
+ *               - items
+ *             properties:
+ *               sourceMaDonDangKy:
+ *                 type: string
+ *                 description: Mã đơn đăng ký nguồn (tùy chọn)
+ *               sharedData:
+ *                 type: object
+ *                 properties:
+ *                   idKhachHang:
+ *                     type: integer
+ *                   idDoiTac:
+ *                     type: integer
+ *                   loaiDon:
+ *                     type: integer
+ *                     default: 1
+ *                   daiDienSHTT:
+ *                     type: string
+ *                   ngayTiepNhan:
+ *                     type: string
+ *                     format: date
+ *                   ngayXuLy:
+ *                     type: string
+ *                     format: date
+ *                   ngayNopDon:
+ *                     type: string
+ *                     format: date
+ *                   trangThaiVuViec:
+ *                     type: string
+ *                   maNguoiXuLy1:
+ *                     type: string
+ *                   maNguoiXuLy2:
+ *                     type: string
+ *                   maNhanHieu:
+ *                     type: integer
+ *                   nhanHieu:
+ *                     type: object
+ *                     properties:
+ *                       tenNhanHieu:
+ *                         type: string
+ *                       linkAnh:
+ *                         type: string
+ *                   giayUyQuyenGoc:
+ *                     type: boolean
+ *                   maUyQuyen:
+ *                     type: string
+ *                   idGUQ:
+ *                     type: integer
+ *                   ghiChu:
+ *                     type: string
+ *                   taiLieus:
+ *                     type: array
+ *                     items:
+ *                       type: object
+ *                       properties:
+ *                         tenTaiLieu:
+ *                           type: string
+ *                         trangThai:
+ *                           type: string
+ *                         linkTaiLieu:
+ *                           type: string
+ *               items:
+ *                 type: array
+ *                 minItems: 1
+ *                 maxItems: 100
+ *                 items:
+ *                   type: object
+ *                   required:
+ *                     - maHoSoVuViec
+ *                     - maSPDVList
+ *                   properties:
+ *                     maHoSoVuViec:
+ *                       type: string
+ *                       example: "KH001-00010"
+ *                     soDon:
+ *                       type: string
+ *                       example: "4-2026-12346"
+ *                     maSPDVList:
+ *                       type: array
+ *                       items:
+ *                         type: string
+ *                     clientsRef:
+ *                       type: string
+ *                     ghiChu:
+ *                       type: string
+ *                     tenNhanHieu:
+ *                       type: string
+ *                     linkAnh:
+ *                       type: string
+ *                     giayUyQuyenGoc:
+ *                       type: boolean
+ *                     maUyQuyen:
+ *                       type: string
+ *     responses:
+ *       201:
+ *         description: Nhân bản hàng loạt thành công
+ *       400:
+ *         description: Dữ liệu không hợp lệ hoặc trùng mã (đã rollback toàn bộ)
+ *       401:
+ *         description: Không có quyền truy cập
+ *       403:
+ *         description: Không đủ quyền
+ *       404:
+ *         description: Không tìm thấy đơn nguồn
+ */
+router.post("/application/batch-clone", authenticateUser, authorizeRoles("admin", "staff"), batchCloneApplications);
 
 /**
  * @swagger
@@ -197,7 +324,7 @@ router.post("/application/fulldetail",authenticateUser, getFullApplicationDetail
  * @swagger
  * /application/edit:
  *   put:
- *     summary: Cập nhật đơn đăng ký
+ *     summary: Cập nhật đơn đăng ký (tự động ép ngayCongBoDonDuKien về null nếu chưa có KQ thẩm định hình thức và chưa công bố)
  *     tags: [Application]
  *     security:
  *       - bearerAuth: []
@@ -219,6 +346,15 @@ router.post("/application/fulldetail",authenticateUser, getFullApplicationDetail
  *                 type: string
  *               trangThaiVuViec:
  *                 type: string
+ *               ngayKQThamDinhHinhThuc:
+ *                 type: string
+ *                 format: date
+ *               ngayCongBoDon:
+ *                 type: string
+ *                 format: date
+ *               ngayCongBoDonDuKien:
+ *                 type: string
+ *                 format: date
  *     responses:
  *       200:
  *         description: Cập nhật thành công
@@ -228,6 +364,8 @@ router.post("/application/fulldetail",authenticateUser, getFullApplicationDetail
  *         description: Không có quyền truy cập
  *       404:
  *         description: Không tìm thấy đơn đăng ký
+ *       409:
+ *         description: Trùng mã hồ sơ vụ việc hoặc giá trị duy nhất
  */
 router.put("/application/edit",authenticateUser, authorizeRoles("admin", "staff"), updateApplication);
 

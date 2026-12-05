@@ -144,16 +144,28 @@ router.post("/case/delete",authenticateUser, authorizeRoles("admin", "staff"), d
  * @swagger
  * /case/generate-code-case:
  *   post:
- *     summary: Sinh mã hồ sơ vụ việc tự động
+ *     summary: Sinh mã hồ sơ vụ việc tự động (hỗ trợ sinh đơn lẻ và hàng loạt an toàn)
  *     tags: [Case File]
  *     security:
  *       - bearerAuth: []
  *     requestBody:
- *       required: false
+ *       required: true
  *       content:
  *         application/json:
  *           schema:
  *             type: object
+ *             required:
+ *               - maKhachHang
+ *             properties:
+ *               maKhachHang:
+ *                 type: string
+ *                 example: "KH001"
+ *               count:
+ *                 type: integer
+ *                 minimum: 1
+ *                 maximum: 100
+ *                 default: 1
+ *                 description: Số lượng mã cần sinh liên tiếp (1..100)
  *     responses:
  *       200:
  *         description: Sinh mã thành công
@@ -162,11 +174,26 @@ router.post("/case/delete",authenticateUser, authorizeRoles("admin", "staff"), d
  *             schema:
  *               type: object
  *               properties:
+ *                 message:
+ *                   type: string
+ *                   example: "Tạo mã hồ sơ vụ việc thành công"
  *                 maHoSoVuViec:
  *                   type: string
- *                   example: "HSVV042"
+ *                   example: "KH001-00010"
+ *                 maHoSoVuViecList:
+ *                   type: array
+ *                   items:
+ *                     type: string
+ *                   example: ["KH001-00010", "KH001-00011"]
+ *                 idKhachHang:
+ *                   type: integer
+ *                   example: 123
+ *       400:
+ *         description: Thiếu mã khách hàng hoặc count không hợp lệ
  *       401:
  *         description: Không có quyền truy cập
+ *       404:
+ *         description: Không tìm thấy khách hàng
  */
 router.post("/case/generate-code-case",authenticateUser, authorizeRoles("admin", "staff"), generateCaseCode);
 export default router;
