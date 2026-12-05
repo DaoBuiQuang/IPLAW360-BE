@@ -88,7 +88,57 @@ export const DonGiaHan_NH_KH = sequelize.define("DonGiaHan_NH_KH", {
         allowNull: false,
         defaultValue: false, // false = nhập tay, true = nhập máy
         comment: 'Phân biệt dữ liệu nhập tay hoặc nhập tự động'
-    }
+    },
+    lanGiaHan: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 1,
+    },
+    ngayHetHanCu: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayHetHanMoi: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    laGiaHanMuon: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    coPhuPhiGiaHanMuon: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    daKiemTraAffidavit: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    nopBuAffidavitKemTheo: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    idAffidavitLienKet: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    trangThaiDuyet: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+    },
+    soQuyetDinh: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    ghiChu: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "DonGiaHan_NH_KH",

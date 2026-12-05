@@ -30,11 +30,16 @@ export const TaiLieuGH_NH_KH = sequelize.define("TaiLieuGH_NH_KH", {
     trangThai: {  
         type: DataTypes.STRING,
         allowNull: true,
-    }
+    },
+    loaiBanNop: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "CHUA_NOP",
+    },
     
 }, {
     timestamps: true,
-    tableName: "TaiLieuGH_NH_VN",
+    tableName: "TaiLieuGH_NH_KH",
 });
 
 addAuditHooks(TaiLieuGH_NH_KH);

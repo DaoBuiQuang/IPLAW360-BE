@@ -52,11 +52,15 @@ import { autoRejectExpiredDonSuaDoiGCN_VN } from "./src/controllers/NH_VN_SD/don
 import { autoRejectExpiredDonCapLaiGCN_VN } from "./src/controllers/NH_VN_CL/donCapLaiGCN_NH_VNController.js";
 import donCapLai_GCN_NhanHieu_VNRouter from "./src/routers/donCapLai_GCN_NhanHieu_VNRouter.js";
 import donCQSH_NhanHieu_KHRouter from "./src/routers/donCQSH_NhanHieu_KHRouter.js";
+import phanDoiGCN_KHRouter from "./src/routers/phanDoiGCN_KHRouter.js";
+import donCQSH_GCN_KHRouter from "./src/routers/donCQSH_GCN_KHRouter.js";
+import hopDongLiXang_GCN_KHRouter from "./src/routers/hopDongLiXang_GCN_KHRouter.js";
 import traineeRequestRouter from "./src/routers/traineeRequestRouter.js";
+import { getCambodiaAlertsSummary, runCambodiaDeadlineMaintenance } from "./src/services/cambodiaDeadlineCron.js";
 import { swaggerUi, swaggerSpec } from "./src/config/swagger.js";
 
 import cors from "cors";
-import { authenticateApiRequest } from "./src/middleware/authMiddleware.js";
+import { authenticateApiRequest, authenticateUser } from "./src/middleware/authMiddleware.js";
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
@@ -123,6 +127,10 @@ app.use("/api", dsCongViecRouter);
 app.use("/api", nhomNhanSuRouter);
 app.use("/api", donCQSH_NhanHieu_VNRouter);
 app.use("/api", donCQSH_NhanHieu_KHRouter);
+app.use("/api", phanDoiGCN_KHRouter);
+app.use("/api", donCQSH_GCN_KHRouter);
+app.use("/api", hopDongLiXang_GCN_KHRouter);
+app.get("/api/kh/alerts/summary", authenticateUser, getCambodiaAlertsSummary);
 app.use("/api", donCapLai_GCN_NhanHieu_VNRouter);
 app.use("/api", traineeRequestRouter);
 connectDB();
@@ -140,6 +148,15 @@ cron.schedule(
     autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
     autoRejectExpiredDonCQSH_GCN_VN({ force: true });
     autoRejectExpiredDonCapLaiGCN_VN({ force: true });
+  },
+  { timezone: "Asia/Ho_Chi_Minh" }
+);
+
+// Cron Campuchia (00:10 giờ VN): tự động chuyển trạng thái & đồng bộ 8 mốc thời hạn KH
+cron.schedule(
+  "10 0 * * *",
+  () => {
+    runCambodiaDeadlineMaintenance();
   },
   { timezone: "Asia/Ho_Chi_Minh" }
 );

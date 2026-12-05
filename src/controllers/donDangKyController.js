@@ -34,6 +34,7 @@ import { approveDonSuaDoi_NH_VN, autoRejectExpiredDonSuaDoi } from "./NH_VN_SD/d
 import { autoRejectExpiredDonCQSH_VN } from "./NH_CQSH/donCQSH_NHController.js";
 import { resolveGCNDatesForSave } from "../utils/gcnDateHelper.js";
 import ExcelJS from "exceljs";
+import dayjs from "dayjs";
 
 // Helper for token-based substring search (case-insensitive)
 const buildTokensSearch = (val, field) => {
@@ -815,6 +816,32 @@ const generateMaDonDangKy = (prefix) => {
 
 const parseBoolFlag = (val) => val === true || val === "true" || val === 1 || val === "1";
 
+const hasNonEmptyValue = (val) => val !== undefined && val !== null && String(val).trim() !== "";
+const cleanString = (val) => (hasNonEmptyValue(val) ? String(val).trim() : null);
+const cleanInt = (val) => {
+    if (!hasNonEmptyValue(val)) return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+};
+const cleanDateOnly = (val) => {
+    if (!hasNonEmptyValue(val)) return null;
+    const d = dayjs(val);
+    return d.isValid() ? d.format("YYYY-MM-DD") : null;
+};
+const addMonthsDateOnly = (dateVal, months) => {
+    if (!hasNonEmptyValue(dateVal)) return null;
+    const d = dayjs(dateVal);
+    return d.isValid() ? d.add(months, "month").format("YYYY-MM-DD") : null;
+};
+const parseNullableBool = (val) => {
+    if (val === undefined || val === null || val === "") return null;
+    if (val === true || val === "true" || val === 1 || val === "1") return true;
+    if (val === false || val === "false" || val === 0 || val === "0") return false;
+    return Boolean(val);
+};
+const sanitizeNgayCongBoDonDuKien = (ngayKQThamDinhHinhThuc, ngayCongBoDon, ngayCongBoDonDuKien) =>
+    !hasNonEmptyValue(ngayKQThamDinhHinhThuc) && !hasNonEmptyValue(ngayCongBoDon) ? null : ngayCongBoDonDuKien;
+
 export const createApplication = async (req, res) => {
     const transaction = await DonDangKy.sequelize.transaction();
 
@@ -880,6 +907,23 @@ export const createApplication = async (req, res) => {
             }
         }
 
+        // ✅ Đồng bộ validate GUQ: bắt buộc nhập maUyQuyen khi là bản sao (trừ chế độ tiếp nhận IPAC), xóa maUyQuyen nếu là bản gốc
+        const normalizedGUQGoc = parseNullableBool(donData.giayUyQuyenGoc);
+        if (normalizedGUQGoc === false) {
+            const cleanMaUyQuyen = cleanString(donData.maUyQuyen);
+            if (!isRelaxedIPACMode && !cleanMaUyQuyen) {
+                await transaction.rollback();
+                return res.status(400).json({
+                    message: "Vui lòng nhập số đơn có giấy ủy quyền gốc khi sử dụng bản sao giấy ủy quyền.",
+                });
+            }
+            donData.giayUyQuyenGoc = false;
+            donData.maUyQuyen = cleanMaUyQuyen;
+        } else if (normalizedGUQGoc === true) {
+            donData.giayUyQuyenGoc = true;
+            donData.maUyQuyen = null;
+        }
+
         const sanitizedSoDonPrefix = cleanSoDon ? cleanSoDon.replace(/[^a-zA-Z0-9]/g, "") : "";
         const maDonPrefix = cleanMaHoSo || (sanitizedSoDonPrefix ? `TN_${sanitizedSoDonPrefix}` : "TN");
         const maDonDangKy = generateMaDonDangKy(maDonPrefix);
@@ -912,6 +956,13 @@ export const createApplication = async (req, res) => {
         } else {
             donData.maNhanHieu = cleanMaNhanHieu;
         }
+
+        // ✅ Chặn lưu sai ngayCongBoDonDuKien khi chưa có kết quả thẩm định hình thức và chưa công bố đơn
+        donData.ngayCongBoDonDuKien = sanitizeNgayCongBoDonDuKien(
+            donData.ngayKQThamDinhHinhThuc,
+            donData.ngayCongBoDon,
+            donData.ngayCongBoDonDuKien
+        );
 
         // ✅ Tạo đơn đăng ký trước
         if (donData.soBang) {
@@ -1106,7 +1157,7 @@ export const createApplication = async (req, res) => {
         await insertLichSu(lichSuThamDinhND, "ND");
 
         // ✅ Cập nhật hạn xử lý, hạn trả lời
-        const hanXuLy = await tinhHanXuLy(newDon);
+        const hanXuLy = await tinhHanXuLy(newDon, transaction);
         const hanTraLoi = await tinhHanTraLoi(newDon, transaction);
         await newDon.update({ hanXuLy, hanTraLoi }, { transaction });
 
@@ -1118,6 +1169,17 @@ export const createApplication = async (req, res) => {
         });
     } catch (err) {
         await transaction.rollback();
+
+        if (err.name === "SequelizeUniqueConstraintError" || err instanceof Sequelize.UniqueConstraintError) {
+            const errorField = err.errors?.[0]?.path || "";
+            const errorValue = err.errors?.[0]?.value || "";
+            const message = errorField.toLowerCase().includes("mahosovuviec") || !errorField
+                ? (errorValue
+                    ? `Mã hồ sơ vụ việc "${errorValue}" đã tồn tại trong hệ thống`
+                    : "Mã hồ sơ vụ việc đã tồn tại trong hệ thống")
+                : `Giá trị "${errorValue}" tại trường "${errorField}" đã tồn tại trong hệ thống`;
+            return res.status(409).json({ message });
+        }
 
         if (err.name === "SequelizeValidationError") {
             const messages = err.errors.map((e) => ({
@@ -1196,6 +1258,19 @@ export const updateApplication = async (req, res) => {
         const changedFields = [];
         if (maNhanSuCapNhap) {
             updateData.maNhanSuCapNhap = maNhanSuCapNhap;
+        }
+
+        // ✅ Chặn lưu sai ngayCongBoDonDuKien sau khi merge dữ liệu cập nhật
+        const effectiveNgayKQThamDinhHinhThuc =
+            updateData.ngayKQThamDinhHinhThuc !== undefined
+                ? updateData.ngayKQThamDinhHinhThuc
+                : don.ngayKQThamDinhHinhThuc;
+        const effectiveNgayCongBoDon =
+            updateData.ngayCongBoDon !== undefined
+                ? updateData.ngayCongBoDon
+                : don.ngayCongBoDon;
+        if (!hasNonEmptyValue(effectiveNgayKQThamDinhHinhThuc) && !hasNonEmptyValue(effectiveNgayCongBoDon)) {
+            updateData.ngayCongBoDonDuKien = null;
         }
 
         for (const key in updateData) {
@@ -1604,7 +1679,7 @@ export const updateApplication = async (req, res) => {
             });
 
         }
-        const hanXuLy = await tinhHanXuLy(don);
+        const hanXuLy = await tinhHanXuLy(don, t);
         const hanTraLoi = await tinhHanTraLoi(don, t);
 
         await don.update({ hanXuLy, hanTraLoi, idGCN_NH: don.idGCN_NH }, { transaction: t });
@@ -1612,6 +1687,16 @@ export const updateApplication = async (req, res) => {
         res.json({ message: "Cập nhật đơn thành công", data: don });
     } catch (error) {
         await t.rollback();
+        if (error.name === "SequelizeUniqueConstraintError" || error instanceof Sequelize.UniqueConstraintError) {
+            const errorField = error.errors?.[0]?.path || "";
+            const errorValue = error.errors?.[0]?.value || "";
+            const message = errorField.toLowerCase().includes("mahosovuviec") || !errorField
+                ? (errorValue
+                    ? `Mã hồ sơ vụ việc "${errorValue}" đã tồn tại trong hệ thống`
+                    : "Mã hồ sơ vụ việc đã tồn tại trong hệ thống")
+                : `Giá trị "${errorValue}" tại trường "${errorField}" đã tồn tại trong hệ thống`;
+            return res.status(409).json({ message });
+        }
         if (error.name === "SequelizeValidationError") {
             const messages = error.errors.map((e) => ({
                 field: e.path,
@@ -2349,7 +2434,6 @@ export const getApplicationsByGUQ = async (req, res) => {
 
 
 import iconv from "iconv-lite";
-import dayjs from "dayjs";
 
 const fixVietnamese = (str) => {
     if (!str) return str;
@@ -3034,5 +3118,499 @@ export const getApplicationOptions = async (req, res) => {
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const normalizeSpdvList = (list) => {
+    if (!Array.isArray(list)) return [];
+    const unique = new Set();
+    for (const val of list) {
+        const cleaned = val !== undefined && val !== null ? String(val).trim() : "";
+        if (cleaned) unique.add(cleaned);
+    }
+    return [...unique];
+};
+
+const resolveUniqueBatchMaDon = (prefix, usedSet) => {
+    let candidate = generateMaDonDangKy(prefix);
+    while (usedSet.has(candidate)) {
+        candidate = generateMaDonDangKy(prefix);
+    }
+    usedSet.add(candidate);
+    return candidate;
+};
+
+const mapBatchSequelizeError = (err, normalizedRows) => {
+    if (err.name === "SequelizeUniqueConstraintError" || err instanceof Sequelize.UniqueConstraintError) {
+        const errors = (err.errors || []).map((e) => {
+            const path = e.path || "unknown";
+            const value = e.value ? String(e.value).trim() : "";
+            const matchedRow = normalizedRows.find(
+                (r) =>
+                    (value && r.maHoSoVuViec && r.maHoSoVuViec.toUpperCase() === value.toUpperCase()) ||
+                    (value && r.soDon && r.soDon.toUpperCase() === value.toUpperCase())
+            );
+            const field = path.toLowerCase().includes("sodon")
+                ? "soDon"
+                : path.toLowerCase().includes("mahosovuviec")
+                    ? "maHoSoVuViec"
+                    : path;
+            return {
+                rowIndex: matchedRow ? matchedRow.rowIndex : 0,
+                field,
+                message: value
+                    ? `Giá trị "${value}" tại trường "${field}" đã tồn tại trong hệ thống`
+                    : `Dữ liệu bị trùng tại trường "${field}"`,
+            };
+        });
+        return {
+            message: "Dữ liệu nhân bản bị trùng lặp trong hệ thống",
+            errors: errors.length ? errors : [{ rowIndex: 0, field: "unknown", message: err.message }],
+        };
+    }
+
+    if (err.name === "SequelizeValidationError") {
+        const errors = (err.errors || []).map((e) => ({
+            rowIndex: 0,
+            field: e.path || "unknown",
+            message: e.message,
+        }));
+        return { message: "Dữ liệu nhân bản không hợp lệ", errors };
+    }
+
+    if (err.name === "SequelizeForeignKeyConstraintError") {
+        const field = err.fields?.[0] || err.index || "foreignKey";
+        return {
+            message: "Dữ liệu tham chiếu không hợp lệ",
+            errors: [{ rowIndex: 0, field: String(field), message: err.message }],
+        };
+    }
+
+    return null;
+};
+
+export const batchCloneApplications = async (req, res) => {
+    const { sourceMaDonDangKy, sharedData = {}, items } = req.body || {};
+
+    if (!sharedData || typeof sharedData !== "object" || Array.isArray(sharedData)) {
+        return res.status(400).json({
+            message: "sharedData phải là một object hợp lệ.",
+            errors: [{ rowIndex: 0, field: "sharedData", message: "sharedData không hợp lệ" }],
+        });
+    }
+
+    if (!Array.isArray(items) || items.length < 1 || items.length > 100) {
+        return res.status(400).json({
+            message: "Danh sách đơn cần nhân bản (items) phải là mảng có từ 1 đến 100 dòng.",
+            errors: [{ rowIndex: 0, field: "items", message: "Số lượng dòng phải từ 1 đến 100" }],
+        });
+    }
+
+    const transaction = await DonDangKy.sequelize.transaction();
+    const normalizedRows = [];
+
+    try {
+        const cleanSourceMaDon = cleanString(sourceMaDonDangKy);
+        let sourceDon = null;
+        if (cleanSourceMaDon) {
+            sourceDon = await DonDangKy.findOne({
+                where: { maDonDangKy: cleanSourceMaDon },
+                transaction,
+            });
+            if (!sourceDon) {
+                await transaction.rollback();
+                return res.status(404).json({
+                    message: "Không tìm thấy đơn nguồn để nhân bản",
+                });
+            }
+        }
+
+        const sharedMaNhanHieuInput = cleanInt(sharedData.maNhanHieu);
+        const effectiveSharedMaNhanHieu = sharedMaNhanHieuInput ?? (sourceDon?.maNhanHieu ?? null);
+
+        let sharedBrandRecord = null;
+        if (effectiveSharedMaNhanHieu) {
+            sharedBrandRecord = await NhanHieu.findByPk(effectiveSharedMaNhanHieu, {
+                attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh"],
+                transaction,
+            });
+            if (sharedMaNhanHieuInput && !sharedBrandRecord) {
+                await transaction.rollback();
+                return res.status(400).json({
+                    message: "Không tìm thấy nhãn hiệu dùng chung",
+                    errors: [
+                        {
+                            rowIndex: 0,
+                            field: "maNhanHieu",
+                            message: "Mã nhãn hiệu dùng chung không tồn tại",
+                        },
+                    ],
+                });
+            }
+        }
+
+        const baseTenNhanHieu = sharedBrandRecord
+            ? cleanString(sharedBrandRecord.tenNhanHieu)
+            : cleanString(sharedData.nhanHieu?.tenNhanHieu);
+        const baseLinkAnh = sharedBrandRecord
+            ? (sharedBrandRecord.linkAnh || null)
+            : (sharedData.nhanHieu?.linkAnh || null);
+
+        const errors = [];
+        const seenMaHoSo = new Map();
+        const seenSoDon = new Map();
+
+        items.forEach((rawItem, rowIndex) => {
+            const item = rawItem && typeof rawItem === "object" ? rawItem : {};
+            const maHoSoVuViec = cleanString(item.maHoSoVuViec);
+            const soDon = cleanString(item.soDon);
+            const maSPDVList = normalizeSpdvList(item.maSPDVList);
+
+            if (!maHoSoVuViec) {
+                errors.push({
+                    rowIndex,
+                    field: "maHoSoVuViec",
+                    message: "Mã hồ sơ vụ việc không được để trống",
+                });
+            } else {
+                const key = maHoSoVuViec.toUpperCase();
+                if (seenMaHoSo.has(key)) {
+                    errors.push({
+                        rowIndex,
+                        field: "maHoSoVuViec",
+                        message: `Mã hồ sơ vụ việc "${maHoSoVuViec}" bị trùng với dòng ${seenMaHoSo.get(key) + 1}`,
+                    });
+                } else {
+                    seenMaHoSo.set(key, rowIndex);
+                }
+            }
+
+            if (soDon) {
+                const key = soDon.toUpperCase();
+                if (seenSoDon.has(key)) {
+                    errors.push({
+                        rowIndex,
+                        field: "soDon",
+                        message: `Số đơn "${soDon}" bị trùng với dòng ${seenSoDon.get(key) + 1}`,
+                    });
+                } else {
+                    seenSoDon.set(key, rowIndex);
+                }
+            }
+
+            if (maSPDVList.length === 0) {
+                errors.push({
+                    rowIndex,
+                    field: "maSPDVList",
+                    message: "Vui lòng chọn ít nhất một nhóm sản phẩm/dịch vụ",
+                });
+            }
+
+            const effectiveGiayUyQuyenGoc =
+                item.giayUyQuyenGoc !== undefined
+                    ? parseNullableBool(item.giayUyQuyenGoc)
+                    : parseNullableBool(sharedData.giayUyQuyenGoc);
+
+            let effectiveMaUyQuyen = null;
+            if (effectiveGiayUyQuyenGoc === false) {
+                effectiveMaUyQuyen =
+                    cleanString(item.maUyQuyen) ||
+                    cleanString(sharedData.maUyQuyen) ||
+                    cleanString(sourceDon?.soDon);
+                if (!effectiveMaUyQuyen) {
+                    errors.push({
+                        rowIndex,
+                        field: "maUyQuyen",
+                        message: "Vui lòng nhập số đơn có giấy ủy quyền gốc khi sử dụng bản sao giấy ủy quyền.",
+                    });
+                }
+            } else if (effectiveGiayUyQuyenGoc !== true) {
+                effectiveMaUyQuyen =
+                    cleanString(item.maUyQuyen) ||
+                    cleanString(sharedData.maUyQuyen) ||
+                    null;
+            }
+
+            const rowTenOverride = item.tenNhanHieu !== undefined ? cleanString(item.tenNhanHieu) : undefined;
+            const rowLinkOverride = item.linkAnh !== undefined ? (item.linkAnh || null) : undefined;
+            const hasOverrideTen =
+                rowTenOverride !== undefined &&
+                rowTenOverride !== null &&
+                rowTenOverride !== baseTenNhanHieu;
+            const hasOverrideAnh =
+                rowLinkOverride !== undefined &&
+                rowLinkOverride !== baseLinkAnh;
+            const isBrandOverride = hasOverrideTen || hasOverrideAnh;
+
+            const effectiveTen = hasOverrideTen
+                ? rowTenOverride
+                : (rowTenOverride !== undefined && rowTenOverride !== null ? rowTenOverride : baseTenNhanHieu);
+            const effectiveLinkAnh = rowLinkOverride !== undefined ? rowLinkOverride : baseLinkAnh;
+
+            if ((!isBrandOverride && !sharedBrandRecord && !baseTenNhanHieu) || (isBrandOverride && !effectiveTen)) {
+                errors.push({
+                    rowIndex,
+                    field: "tenNhanHieu",
+                    message: "Vui lòng điền tên nhãn hiệu hoặc cung cấp mã nhãn hiệu dùng chung",
+                });
+            }
+
+            normalizedRows.push({
+                rowIndex,
+                rawItem: item,
+                maHoSoVuViec,
+                soDon,
+                maSPDVList,
+                giayUyQuyenGoc: effectiveGiayUyQuyenGoc,
+                maUyQuyen: effectiveMaUyQuyen,
+                isBrandOverride,
+                effectiveTen,
+                effectiveLinkAnh,
+                maNhanHieu: null,
+            });
+        });
+
+        // Kiểm tra trùng lặp trong DB bằng đúng 1 query / cột (Op.in, không N+1)
+        const allMaHoSo = [...new Set(normalizedRows.map((r) => r.maHoSoVuViec).filter(Boolean))];
+        const allSoDon = [...new Set(normalizedRows.map((r) => r.soDon).filter(Boolean))];
+
+        const [existingByMaHoSo, existingBySoDon] = await Promise.all([
+            allMaHoSo.length > 0
+                ? DonDangKy.findAll({
+                    where: { maHoSoVuViec: { [Op.in]: allMaHoSo } },
+                    attributes: ["maHoSoVuViec"],
+                    raw: true,
+                    transaction,
+                })
+                : [],
+            allSoDon.length > 0
+                ? DonDangKy.findAll({
+                    where: { soDon: { [Op.in]: allSoDon } },
+                    attributes: ["soDon"],
+                    raw: true,
+                    transaction,
+                })
+                : [],
+        ]);
+
+        const existingMaHoSoSet = new Set(
+            existingByMaHoSo.map((r) => String(r.maHoSoVuViec).trim().toUpperCase())
+        );
+        const existingSoDonSet = new Set(
+            existingBySoDon.map((r) => String(r.soDon).trim().toUpperCase())
+        );
+
+        for (const row of normalizedRows) {
+            if (row.maHoSoVuViec && existingMaHoSoSet.has(row.maHoSoVuViec.toUpperCase())) {
+                errors.push({
+                    rowIndex: row.rowIndex,
+                    field: "maHoSoVuViec",
+                    message: `Mã hồ sơ vụ việc "${row.maHoSoVuViec}" đã tồn tại trong hệ thống`,
+                });
+            }
+            if (row.soDon && existingSoDonSet.has(row.soDon.toUpperCase())) {
+                errors.push({
+                    rowIndex: row.rowIndex,
+                    field: "soDon",
+                    message: `Số đơn "${row.soDon}" đã tồn tại trong hệ thống`,
+                });
+            }
+        }
+
+        if (errors.length > 0) {
+            await transaction.rollback();
+            return res.status(400).json({
+                message: "Dữ liệu nhân bản không hợp lệ",
+                errors,
+            });
+        }
+
+        // Tái sử dụng hoặc tạo đúng 1 NhanHieu dùng chung; chỉ tạo mới cho dòng thực sự override
+        let resolvedSharedMaNhanHieu = sharedBrandRecord ? sharedBrandRecord.maNhanHieu : null;
+        const needsSharedBrand = normalizedRows.some((r) => !r.isBrandOverride);
+        if (needsSharedBrand && !resolvedSharedMaNhanHieu) {
+            const createdSharedBrand = await NhanHieu.create(
+                {
+                    tenNhanHieu: baseTenNhanHieu,
+                    linkAnh: baseLinkAnh,
+                },
+                { transaction }
+            );
+            resolvedSharedMaNhanHieu = createdSharedBrand.maNhanHieu;
+        }
+
+        for (const row of normalizedRows) {
+            if (row.isBrandOverride) {
+                const customBrand = await NhanHieu.create(
+                    {
+                        tenNhanHieu: row.effectiveTen,
+                        linkAnh: row.effectiveLinkAnh,
+                    },
+                    { transaction }
+                );
+                row.maNhanHieu = customBrand.maNhanHieu;
+            } else {
+                row.maNhanHieu = resolvedSharedMaNhanHieu;
+            }
+        }
+
+        const todayStr = dayjs().format("YYYY-MM-DD");
+        const sharedIdKhachHang =
+            sharedData.idKhachHang !== undefined
+                ? cleanInt(sharedData.idKhachHang)
+                : (sourceDon?.idKhachHang ?? null);
+        const sharedIdDoiTac =
+            sharedData.idDoiTac !== undefined
+                ? cleanInt(sharedData.idDoiTac)
+                : (sourceDon?.idDoiTac ?? null);
+        const sharedLoaiDon =
+            (sharedData.loaiDon !== undefined
+                ? cleanInt(sharedData.loaiDon)
+                : (sourceDon?.loaiDon ?? 1)) ?? 1;
+        const sharedDaiDienSHTT =
+            sharedData.daiDienSHTT !== undefined
+                ? cleanString(sharedData.daiDienSHTT)
+                : (sourceDon?.daiDienSHTT ?? null);
+        const sharedNgayTiepNhan = cleanDateOnly(sharedData.ngayTiepNhan) || todayStr;
+        const sharedNgayXuLy = cleanDateOnly(sharedData.ngayXuLy) || todayStr;
+        const sharedNgayNopDon = cleanDateOnly(sharedData.ngayNopDon);
+        const sharedTrangThaiVuViec = cleanString(sharedData.trangThaiVuViec) || "1";
+        const sharedMaNguoiXuLy1 =
+            sharedData.maNguoiXuLy1 !== undefined
+                ? cleanString(sharedData.maNguoiXuLy1)
+                : (sourceDon?.maNguoiXuLy1 ?? null);
+        const sharedMaNguoiXuLy2 =
+            sharedData.maNguoiXuLy2 !== undefined
+                ? cleanString(sharedData.maNguoiXuLy2)
+                : (sourceDon?.maNguoiXuLy2 ?? null);
+        const sharedIdGUQ =
+            sharedData.idGUQ !== undefined
+                ? cleanInt(sharedData.idGUQ)
+                : (sourceDon?.idGUQ ?? null);
+        const sharedGhiChu = cleanString(sharedData.ghiChu);
+        const sharedClientsRef = cleanString(sharedData.clientsRef);
+        const sharedTaiLieus = Array.isArray(sharedData.taiLieus) ? sharedData.taiLieus : [];
+        const maNhanSuCapNhap = req.user?.maNhanSu || null;
+
+        const usedMaDonDangKy = new Set();
+        const donRowsToCreate = [];
+        const spdvRowsToCreate = [];
+        const taiLieuRowsToCreate = [];
+
+        for (const row of normalizedRows) {
+            const maDonDangKy = resolveUniqueBatchMaDon(row.maHoSoVuViec, usedMaDonDangKy);
+            const effectiveNgayNopDon =
+                row.rawItem.ngayNopDon !== undefined
+                    ? cleanDateOnly(row.rawItem.ngayNopDon)
+                    : sharedNgayNopDon;
+
+            let ngayHoanThanhHoSoTaiLieu_DuKien = null;
+            let ngayKQThamDinhHinhThuc_DuKien = null;
+            let trangThaiDon = "Nộp đơn";
+            let hanXuLy = null;
+
+            if (effectiveNgayNopDon) {
+                ngayHoanThanhHoSoTaiLieu_DuKien = addMonthsDateOnly(effectiveNgayNopDon, 1);
+                ngayKQThamDinhHinhThuc_DuKien = addMonthsDateOnly(effectiveNgayNopDon, 1);
+                trangThaiDon = "Thẩm định hình thức";
+                hanXuLy = ngayKQThamDinhHinhThuc_DuKien;
+            }
+
+            const clientsRef =
+                row.rawItem.clientsRef !== undefined
+                    ? cleanString(row.rawItem.clientsRef)
+                    : sharedClientsRef;
+            const ghiChu =
+                row.rawItem.ghiChu !== undefined
+                    ? cleanString(row.rawItem.ghiChu)
+                    : sharedGhiChu;
+
+            donRowsToCreate.push({
+                maDonDangKy,
+                loaiDon: sharedLoaiDon,
+                donGoc: 0,
+                idKhachHang: sharedIdKhachHang,
+                idDoiTac: sharedIdDoiTac,
+                idGUQ: sharedIdGUQ,
+                daiDienSHTT: sharedDaiDienSHTT,
+                maHoSo: row.maHoSoVuViec,
+                maHoSoVuViec: row.maHoSoVuViec,
+                soDon: row.soDon,
+                clientsRef,
+                ngayTiepNhan: sharedNgayTiepNhan,
+                ngayXuLy: sharedNgayXuLy,
+                ngayNopDon: effectiveNgayNopDon,
+                ngayHoanThanhHoSoTaiLieu_DuKien,
+                ngayKQThamDinhHinhThuc_DuKien,
+                ngayCongBoDonDuKien: null,
+                trangThaiVuViec: sharedTrangThaiVuViec,
+                trangThaiDon,
+                hanXuLy,
+                hanTraLoi: null,
+                maNhanHieu: row.maNhanHieu,
+                giayUyQuyenGoc: row.giayUyQuyenGoc,
+                maUyQuyen: row.maUyQuyen,
+                maNguoiXuLy1: sharedMaNguoiXuLy1,
+                maNguoiXuLy2: sharedMaNguoiXuLy2,
+                ghiChu,
+                maNhanSuCapNhap,
+                daXoa: false,
+                laDonTiepNhan: false,
+                laDonChiDinhNghiepVu: false,
+            });
+
+            for (const maSPDV of row.maSPDVList) {
+                spdvRowsToCreate.push({
+                    maDonDangKy,
+                    maSPDV,
+                });
+            }
+
+            const rowTaiLieus = Array.isArray(row.rawItem.taiLieus)
+                ? row.rawItem.taiLieus
+                : sharedTaiLieus;
+            for (const tl of rowTaiLieus) {
+                if (!tl || typeof tl !== "object") continue;
+                const tenTaiLieu = cleanString(tl.tenTaiLieu);
+                if (!tenTaiLieu) continue;
+                taiLieuRowsToCreate.push({
+                    maDonDangKy,
+                    tenTaiLieu,
+                    trangThai: cleanString(tl.trangThai),
+                    linkTaiLieu: tl.linkTaiLieu || null,
+                });
+            }
+        }
+
+        await DonDangKy.bulkCreate(donRowsToCreate, { transaction });
+        if (spdvRowsToCreate.length > 0) {
+            await DonDK_SPDV.bulkCreate(spdvRowsToCreate, { transaction });
+        }
+        if (taiLieuRowsToCreate.length > 0) {
+            await TaiLieu.bulkCreate(taiLieuRowsToCreate, { transaction });
+        }
+
+        await transaction.commit();
+
+        return res.status(201).json({
+            message: "Nhân bản hàng loạt đơn đăng ký thành công",
+            createdCount: donRowsToCreate.length,
+            created: donRowsToCreate.map((d) => ({
+                maDonDangKy: d.maDonDangKy,
+                maHoSoVuViec: d.maHoSoVuViec,
+                soDon: d.soDon,
+                maNhanHieu: d.maNhanHieu,
+            })),
+        });
+    } catch (err) {
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
+        const mappedError = mapBatchSequelizeError(err, normalizedRows);
+        if (mappedError) {
+            return res.status(400).json(mappedError);
+        }
+        console.error("❌ Lỗi batchCloneApplications:", err);
+        return res.status(500).json({ message: err.message });
     }
 };
