@@ -130,7 +130,7 @@ router.post("/application/list",authenticateUser, getAllApplication);
  *       401:
  *         description: Không có quyền truy cập
  *       409:
- *         description: Trùng mã hồ sơ vụ việc hoặc giá trị duy nhất
+ *         description: Trùng số đơn đang hoạt động, mã hồ sơ vụ việc hoặc giá trị duy nhất
  */
 router.post("/application/add",authenticateUser, authorizeRoles("admin", "staff"), createApplication);
 

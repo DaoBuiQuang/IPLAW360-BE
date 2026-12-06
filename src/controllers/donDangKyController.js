@@ -842,6 +842,80 @@ const parseNullableBool = (val) => {
 const sanitizeNgayCongBoDonDuKien = (ngayKQThamDinhHinhThuc, ngayCongBoDon, ngayCongBoDonDuKien) =>
     !hasNonEmptyValue(ngayKQThamDinhHinhThuc) && !hasNonEmptyValue(ngayCongBoDon) ? null : ngayCongBoDonDuKien;
 
+const normalizeSoDon = (val) => {
+    const cleaned = cleanString(val);
+    if (!cleaned) return null;
+    const normalized = cleaned.replace(/[\s-]+/g, "").toUpperCase();
+    return normalized || null;
+};
+
+const normalizedSoDonSqlExpr = Sequelize.fn(
+    "REPLACE",
+    Sequelize.fn(
+        "REPLACE",
+        Sequelize.fn("UPPER", Sequelize.fn("TRIM", Sequelize.col("soDon"))),
+        "-",
+        ""
+    ),
+    " ",
+    ""
+);
+
+const formatDuplicateSoDonMessage = (soDon, duplicateRow) => {
+    const refCode = cleanString(duplicateRow?.maHoSoVuViec) || duplicateRow?.maDonDangKy || "";
+    return `Số đơn "${soDon}" đã tồn tại ở hồ sơ "${refCode}".`;
+};
+
+const findActiveDuplicatesBySoDon = async (soDonList, transaction = null) => {
+    const resultMap = new Map();
+    const exactList = [];
+    const normalizedList = [];
+    const seenExact = new Set();
+    const seenNormalized = new Set();
+
+    for (const raw of soDonList || []) {
+        const cleaned = cleanString(raw);
+        if (!cleaned) continue;
+        if (!seenExact.has(cleaned)) {
+            seenExact.add(cleaned);
+            exactList.push(cleaned);
+        }
+        const normalized = normalizeSoDon(cleaned);
+        if (normalized && !seenNormalized.has(normalized)) {
+            seenNormalized.add(normalized);
+            normalizedList.push(normalized);
+        }
+    }
+
+    if (exactList.length === 0) return resultMap;
+
+    const orConditions = [{ soDon: { [Op.in]: exactList } }];
+    if (normalizedList.length > 0) {
+        orConditions.push(Sequelize.where(normalizedSoDonSqlExpr, { [Op.in]: normalizedList }));
+    }
+
+    const matches = await DonDangKy.findAll({
+        where: {
+            daXoa: false,
+            donGoc: 0,
+            soDon: { [Op.and]: [{ [Op.not]: null }, { [Op.ne]: "" }] },
+            [Op.or]: orConditions,
+        },
+        attributes: ["maDonDangKy", "maHoSoVuViec", "soDon"],
+        raw: true,
+        transaction,
+    });
+
+    for (const row of matches) {
+        const key = normalizeSoDon(row.soDon) || cleanString(row.soDon)?.toUpperCase();
+        if (key && !resultMap.has(key)) {
+            resultMap.set(key, row);
+        }
+    }
+
+    return resultMap;
+};
+
 export const createApplication = async (req, res) => {
     const transaction = await DonDangKy.sequelize.transaction();
 
@@ -925,6 +999,19 @@ export const createApplication = async (req, res) => {
         }
 
         const sanitizedSoDonPrefix = cleanSoDon ? cleanSoDon.replace(/[^a-zA-Z0-9]/g, "") : "";
+
+        // ✅ Chặn trùng số đơn (chỉ kiểm tra khi cleanSoDon có giá trị; bỏ qua đơn đã xóa và đơn gốc đóng băng)
+        if (cleanSoDon) {
+            const duplicateSoDonMap = await findActiveDuplicatesBySoDon([cleanSoDon], transaction);
+            const lookupKey = normalizeSoDon(cleanSoDon) || cleanSoDon.toUpperCase();
+            const duplicateDon = duplicateSoDonMap.get(lookupKey);
+            if (duplicateDon) {
+                await transaction.rollback();
+                return res.status(409).json({
+                    message: formatDuplicateSoDonMessage(cleanSoDon, duplicateDon),
+                });
+            }
+        }
         const maDonPrefix = cleanMaHoSo || (sanitizedSoDonPrefix ? `TN_${sanitizedSoDonPrefix}` : "TN");
         const maDonDangKy = generateMaDonDangKy(maDonPrefix);
 
@@ -1168,7 +1255,9 @@ export const createApplication = async (req, res) => {
             don: newDon,
         });
     } catch (err) {
-        await transaction.rollback();
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
 
         if (err.name === "SequelizeUniqueConstraintError" || err instanceof Sequelize.UniqueConstraintError) {
             const errorField = err.errors?.[0]?.path || "";
@@ -1686,7 +1775,9 @@ export const updateApplication = async (req, res) => {
         await t.commit();
         res.json({ message: "Cập nhật đơn thành công", data: don });
     } catch (error) {
-        await t.rollback();
+        if (t && !t.finished) {
+            await t.rollback();
+        }
         if (error.name === "SequelizeUniqueConstraintError" || error instanceof Sequelize.UniqueConstraintError) {
             const errorField = error.errors?.[0]?.path || "";
             const errorValue = error.errors?.[0]?.value || "";
@@ -3286,7 +3377,7 @@ export const batchCloneApplications = async (req, res) => {
             }
 
             if (soDon) {
-                const key = soDon.toUpperCase();
+                const key = normalizeSoDon(soDon) || soDon.toUpperCase();
                 if (seenSoDon.has(key)) {
                     errors.push({
                         rowIndex,
@@ -3360,6 +3451,7 @@ export const batchCloneApplications = async (req, res) => {
                 rawItem: item,
                 maHoSoVuViec,
                 soDon,
+                normalizedSoDon: soDon ? (normalizeSoDon(soDon) || soDon.toUpperCase()) : null,
                 maSPDVList,
                 giayUyQuyenGoc: effectiveGiayUyQuyenGoc,
                 maUyQuyen: effectiveMaUyQuyen,
@@ -3374,7 +3466,7 @@ export const batchCloneApplications = async (req, res) => {
         const allMaHoSo = [...new Set(normalizedRows.map((r) => r.maHoSoVuViec).filter(Boolean))];
         const allSoDon = [...new Set(normalizedRows.map((r) => r.soDon).filter(Boolean))];
 
-        const [existingByMaHoSo, existingBySoDon] = await Promise.all([
+        const [existingByMaHoSo, existingSoDonMap] = await Promise.all([
             allMaHoSo.length > 0
                 ? DonDangKy.findAll({
                     where: { maHoSoVuViec: { [Op.in]: allMaHoSo } },
@@ -3384,20 +3476,12 @@ export const batchCloneApplications = async (req, res) => {
                 })
                 : [],
             allSoDon.length > 0
-                ? DonDangKy.findAll({
-                    where: { soDon: { [Op.in]: allSoDon } },
-                    attributes: ["soDon"],
-                    raw: true,
-                    transaction,
-                })
-                : [],
+                ? findActiveDuplicatesBySoDon(allSoDon, transaction)
+                : new Map(),
         ]);
 
         const existingMaHoSoSet = new Set(
             existingByMaHoSo.map((r) => String(r.maHoSoVuViec).trim().toUpperCase())
-        );
-        const existingSoDonSet = new Set(
-            existingBySoDon.map((r) => String(r.soDon).trim().toUpperCase())
         );
 
         for (const row of normalizedRows) {
@@ -3408,11 +3492,12 @@ export const batchCloneApplications = async (req, res) => {
                     message: `Mã hồ sơ vụ việc "${row.maHoSoVuViec}" đã tồn tại trong hệ thống`,
                 });
             }
-            if (row.soDon && existingSoDonSet.has(row.soDon.toUpperCase())) {
+            if (row.normalizedSoDon && existingSoDonMap.has(row.normalizedSoDon)) {
+                const duplicateDon = existingSoDonMap.get(row.normalizedSoDon);
                 errors.push({
                     rowIndex: row.rowIndex,
                     field: "soDon",
-                    message: `Số đơn "${row.soDon}" đã tồn tại trong hệ thống`,
+                    message: formatDuplicateSoDonMessage(row.soDon, duplicateDon),
                 });
             }
         }
