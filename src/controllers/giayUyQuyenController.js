@@ -1,11 +1,203 @@
 // controllers/giayUyQuyenController.js
 import { Op, Sequelize } from "sequelize";
 
+import dayjs from "dayjs";
 import { sendGenericNotification } from "../utils/notificationHelper.js";
 import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DoiTac } from "../models/doiTacModel.js";
 import { QuocGia } from "../models/quocGiaModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
+import { computeGeneralPOAKHExpiry } from "../utils/gcnCamDateHelper.js";
+import { DonDangKy } from "../models/donDangKyModel.js";
+import { DonDangKyNhanHieu_KH } from "../models/KH/donDangKyNhanHieu_KHModel.js";
+
+const hasNonEmptyValue = (val) =>
+    val !== undefined && val !== null && String(val).trim() !== "";
+
+const cleanString = (val) => (hasNonEmptyValue(val) ? String(val).trim() : null);
+
+const cleanDateOnly = (val) => {
+    if (!hasNonEmptyValue(val)) return null;
+    const d = dayjs(val);
+    return d.isValid() ? d.format("YYYY-MM-DD") : null;
+};
+
+const normalizeSoDon = (val) => {
+    const cleaned = cleanString(val);
+    if (!cleaned) return null;
+    const normalized = cleaned.replace(/[\s-]+/g, "").toUpperCase();
+    return normalized || null;
+};
+
+const buildNormalizedSoDonSqlExpr = () =>
+    Sequelize.fn(
+        "REPLACE",
+        Sequelize.fn(
+            "REPLACE",
+            Sequelize.fn("UPPER", Sequelize.fn("TRIM", Sequelize.col("soDon"))),
+            "-",
+            ""
+        ),
+        " ",
+        ""
+    );
+
+const isActiveDon = (row) => Number(row?.donGoc) === 0;
+
+const createEmptyAppIndex = () => ({
+    exactMap: new Map(),
+    normalizedMap: new Map(),
+});
+
+const mergeAppsIntoIndex = (index, rows, quocGia) => {
+    const setIfPreferred = (map, key, candidate) => {
+        if (!key) return;
+        const existing = map.get(key);
+        if (!existing || (!existing._isActive && candidate._isActive)) {
+            map.set(key, candidate);
+        }
+    };
+
+    for (const row of rows || []) {
+        const cleanedSoDon = cleanString(row.soDon);
+        if (!cleanedSoDon) continue;
+
+        const candidate = {
+            maDonDangKy: row.maDonDangKy,
+            soDon: cleanedSoDon,
+            maHoSoVuViec: row.maHoSoVuViec ?? null,
+            quocGia,
+            _isActive: isActiveDon(row),
+        };
+
+        setIfPreferred(index.exactMap, cleanedSoDon.toUpperCase(), candidate);
+        setIfPreferred(index.normalizedMap, normalizeSoDon(cleanedSoDon), candidate);
+    }
+
+    return index;
+};
+
+const toPublicDonGocInfo = (entry) =>
+    entry
+        ? {
+              maDonDangKy: entry.maDonDangKy,
+              soDon: entry.soDon,
+              maHoSoVuViec: entry.maHoSoVuViec,
+              quocGia: entry.quocGia,
+          }
+        : null;
+
+const findInAppIndex = (index, rawSoDon) => {
+    const cleaned = cleanString(rawSoDon);
+    if (!cleaned) return null;
+    const exact = index.exactMap.get(cleaned.toUpperCase());
+    if (exact) return exact;
+    const normalized = normalizeSoDon(cleaned);
+    return normalized ? index.normalizedMap.get(normalized) || null : null;
+};
+
+export const attachDonGocInfoBatch = async (records) => {
+    const plainList = (records || []).map((r) =>
+        typeof r?.toJSON === "function" ? r.toJSON() : { ...r }
+    );
+
+    const exactList = [];
+    const seenExact = new Set();
+
+    for (const item of plainList) {
+        const cleaned = cleanString(item.soDonGoc);
+        if (!cleaned) continue;
+        const exactUpper = cleaned.toUpperCase();
+        if (!seenExact.has(exactUpper)) {
+            seenExact.add(exactUpper);
+            exactList.push(cleaned);
+        }
+    }
+
+    if (exactList.length === 0) {
+        return plainList.map((item) => ({ ...item, donGocInfo: null }));
+    }
+
+    const vnIndex = createEmptyAppIndex();
+    const khIndex = createEmptyAppIndex();
+
+    // Pha 1 (Fast Path): ăn thẳng B-Tree index trên cột soDon
+    const [vnPhase1, khPhase1] = await Promise.all([
+        DonDangKy.findAll({
+            where: { daXoa: false, soDon: { [Op.in]: exactList } },
+            attributes: ["maDonDangKy", "soDon", "maHoSoVuViec", "donGoc"],
+            order: [["donGoc", "ASC"]],
+            raw: true,
+        }),
+        DonDangKyNhanHieu_KH.findAll({
+            where: { soDon: { [Op.in]: exactList } },
+            attributes: ["maDonDangKy", "soDon", "maHoSoVuViec", "donGoc"],
+            order: [["donGoc", "ASC"]],
+            raw: true,
+        }),
+    ]);
+
+    mergeAppsIntoIndex(vnIndex, vnPhase1, "VN");
+    mergeAppsIntoIndex(khIndex, khPhase1, "KH");
+
+    // Pha 2 (Fallback): chỉ query normalized cho các soDonGoc chưa khớp ở Pha 1
+    const missingNormalizedList = [];
+    const seenMissingNormalized = new Set();
+    for (const rawSoDon of exactList) {
+        if (findInAppIndex(vnIndex, rawSoDon) || findInAppIndex(khIndex, rawSoDon)) {
+            continue;
+        }
+        const normalized = normalizeSoDon(rawSoDon);
+        if (normalized && !seenMissingNormalized.has(normalized)) {
+            seenMissingNormalized.add(normalized);
+            missingNormalizedList.push(normalized);
+        }
+    }
+
+    if (missingNormalizedList.length > 0) {
+        const fallbackWhere = {
+            soDon: { [Op.and]: [{ [Op.not]: null }, { [Op.ne]: "" }] },
+            [Op.and]: [
+                Sequelize.where(buildNormalizedSoDonSqlExpr(), {
+                    [Op.in]: missingNormalizedList,
+                }),
+            ],
+        };
+
+        const [vnPhase2, khPhase2] = await Promise.all([
+            DonDangKy.findAll({
+                where: { daXoa: false, ...fallbackWhere },
+                attributes: ["maDonDangKy", "soDon", "maHoSoVuViec", "donGoc"],
+                order: [["donGoc", "ASC"]],
+                raw: true,
+            }),
+            DonDangKyNhanHieu_KH.findAll({
+                where: fallbackWhere,
+                attributes: ["maDonDangKy", "soDon", "maHoSoVuViec", "donGoc"],
+                order: [["donGoc", "ASC"]],
+                raw: true,
+            }),
+        ]);
+
+        mergeAppsIntoIndex(vnIndex, vnPhase2, "VN");
+        mergeAppsIntoIndex(khIndex, khPhase2, "KH");
+    }
+
+    return plainList.map((item) => {
+        if (!cleanString(item.soDonGoc)) {
+            return { ...item, donGocInfo: null };
+        }
+        const preferKH = String(item.maQuocGia || "").trim().toUpperCase() === "KH";
+        const matched = preferKH
+            ? findInAppIndex(khIndex, item.soDonGoc) || findInAppIndex(vnIndex, item.soDonGoc)
+            : findInAppIndex(vnIndex, item.soDonGoc) || findInAppIndex(khIndex, item.soDonGoc);
+
+        return {
+            ...item,
+            donGocInfo: toPublicDonGocInfo(matched),
+        };
+    });
+};
 
 // 📄 Lấy danh sách giấy ủy quyền (phân trang + tìm kiếm)
 export const getGiayUyQuyen = async (req, res) => {
@@ -18,9 +210,12 @@ export const getGiayUyQuyen = async (req, res) => {
             pageSize = 20,
             tenKhachHang,
             tenDoiTac,
-        } = req.body;
+            includeDonGocInfo = true,
+        } = req.body || {};
 
-        const offset = (pageIndex - 1) * pageSize;
+        const parsedPageIndex = Math.max(1, Number(pageIndex) || 1);
+        const parsedPageSize = Math.max(1, Number(pageSize) || 20);
+        const offset = (parsedPageIndex - 1) * parsedPageSize;
         const whereCondition = {};
 
         if (soDonGoc) {
@@ -52,71 +247,79 @@ export const getGiayUyQuyen = async (req, res) => {
             ]
         } : undefined;
 
-        /* ================= COUNT ================= */
-        const totalItems = await GiayUyQuyen.count({
-            where: whereCondition,
-            include: [
-                {
-                    model: KhachHangCuoi,
-                    as: "KhachHangCuoi",
-                    required: !!tenKhachHang,
-                    where: khachHangWhere,
-                },
-                {
-                    model: DoiTac,
-                    as: "DoiTac",
-                    required: !!tenDoiTac,
-                    where: doiTacWhere,
-                },
-            ],
-            distinct: true,
-        });
+        const countInclude = [];
+        if (tenKhachHang) {
+            countInclude.push({
+                model: KhachHangCuoi,
+                as: "KhachHangCuoi",
+                required: true,
+                where: khachHangWhere,
+            });
+        }
+        if (tenDoiTac) {
+            countInclude.push({
+                model: DoiTac,
+                as: "DoiTac",
+                required: true,
+                where: doiTacWhere,
+            });
+        }
 
-        /* ================= LIST ================= */
-        const list = await GiayUyQuyen.findAll({
+        const countOptions = {
             where: whereCondition,
-            attributes: [
-                "id",
-                "soGUQ",
-                "loaiGUQ",
-                "idKhachHang",
-                "idDoiTac",
-                "maQuocGia",
-                "soDonGoc",
-                "ngayUyQuyen",
-                "ngayHetHan",
-                "linkAnh",
-                "ghiChu",
-                "maNhanSuCapNhap",
-                "createdAt",
-                "updatedAt",
-            ],
-            include: [
-                {
-                    model: KhachHangCuoi,
-                    as: "KhachHangCuoi",
-                    attributes: ["tenKhachHang", "maKhachHang"],
-                    required: !!tenKhachHang,
-                    where: khachHangWhere,
-                },
-                {
-                    model: DoiTac,
-                    as: "DoiTac",
-                    attributes: ["tenDoiTac", "maDoiTac"],
-                    required: !!tenDoiTac,
-                    where: doiTacWhere,
-                },
-                {
-                    model: QuocGia,
-                    as: "QuocGia",
-                    attributes: ["tenQuocGia"],
-                    required: false,
-                },
-            ],
-            order: [["ngayUyQuyen", "DESC"]],
-            limit: pageSize,
-            offset,
-        });
+            ...(countInclude.length > 0 ? { include: countInclude, distinct: true } : {}),
+        };
+
+        /* ================= COUNT + LIST SONG SONG ================= */
+        const [totalItems, list] = await Promise.all([
+            GiayUyQuyen.count(countOptions),
+            GiayUyQuyen.findAll({
+                where: whereCondition,
+                attributes: [
+                    "id",
+                    "soGUQ",
+                    "loaiGUQ",
+                    "idKhachHang",
+                    "idDoiTac",
+                    "maQuocGia",
+                    "soDonGoc",
+                    "ngayUyQuyen",
+                    "ngayHetHan",
+                    "linkAnh",
+                    "ghiChu",
+                    "nguoiKy",
+                    "chucDanh",
+                    "maNhanSuCapNhap",
+                    "createdAt",
+                    "updatedAt",
+                ],
+                include: [
+                    {
+                        model: KhachHangCuoi,
+                        as: "KhachHangCuoi",
+                        attributes: ["tenKhachHang", "maKhachHang"],
+                        required: !!tenKhachHang,
+                        where: khachHangWhere,
+                    },
+                    {
+                        model: DoiTac,
+                        as: "DoiTac",
+                        attributes: ["tenDoiTac", "maDoiTac"],
+                        required: !!tenDoiTac,
+                        where: doiTacWhere,
+                    },
+                    {
+                        model: QuocGia,
+                        as: "QuocGia",
+                        attributes: ["tenQuocGia"],
+                        required: false,
+                    },
+                ],
+                order: [["ngayUyQuyen", "DESC"]],
+                limit: parsedPageSize,
+                offset,
+            }),
+        ]);
 
         if (!list.length) {
             return res
@@ -124,13 +327,19 @@ export const getGiayUyQuyen = async (req, res) => {
                 .json({ message: "Không có giấy ủy quyền nào phù hợp" });
         }
 
+        const shouldIncludeDonGocInfo =
+            includeDonGocInfo !== false && includeDonGocInfo !== "false";
+        const responseData = shouldIncludeDonGocInfo
+            ? await attachDonGocInfoBatch(list)
+            : list;
+
         res.status(200).json({
-            data: list,
+            data: responseData,
             pagination: {
                 totalItems,
-                totalPages: Math.ceil(totalItems / pageSize),
-                pageIndex: Number(pageIndex),
-                pageSize: Number(pageSize),
+                totalPages: Math.ceil(totalItems / parsedPageSize),
+                pageIndex: parsedPageIndex,
+                pageSize: parsedPageSize,
             },
         });
     } catch (error) {
@@ -185,7 +394,28 @@ export const getGiayUyQuyenById = async (req, res) => {
                 .json({ message: "Thiếu id giấy ủy quyền" });
         }
 
-        const record = await GiayUyQuyen.findByPk(id);
+        const record = await GiayUyQuyen.findByPk(id, {
+            include: [
+                {
+                    model: KhachHangCuoi,
+                    as: "KhachHangCuoi",
+                    attributes: ["id", "tenKhachHang", "maKhachHang"],
+                    required: false,
+                },
+                {
+                    model: DoiTac,
+                    as: "DoiTac",
+                    attributes: ["id", "tenDoiTac", "maDoiTac"],
+                    required: false,
+                },
+                {
+                    model: QuocGia,
+                    as: "QuocGia",
+                    attributes: ["maQuocGia", "tenQuocGia"],
+                    required: false,
+                },
+            ],
+        });
 
         if (!record) {
             return res
@@ -193,7 +423,9 @@ export const getGiayUyQuyenById = async (req, res) => {
                 .json({ message: "Giấy ủy quyền không tồn tại" });
         }
 
-        res.status(200).json(record);
+        const [enrichedRecord] = await attachDonGocInfoBatch([record]);
+
+        res.status(200).json(enrichedRecord);
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -215,7 +447,8 @@ export const addGiayUyQuyen = async (req, res) => {
             maNhanSuCapNhap,
             loaiGUQ,
             nguoiKy,
-            chucDang
+            chucDanh,
+            chucDang,
         } = req.body;
 
         if (!idKhachHang) {
@@ -224,10 +457,25 @@ export const addGiayUyQuyen = async (req, res) => {
                 .json({ message: "Thiếu id khách hàng" });
         }
 
+        const normalizedSoGUQ = cleanString(soGUQ);
+        if (!normalizedSoGUQ) {
+            return res
+                .status(400)
+                .json({ message: "Thiếu số giấy ủy quyền" });
+        }
+
+        const normalizedMaQuocGia = cleanString(maQuocGia);
+        const normalizedSoDonGoc = cleanString(soDonGoc);
+        const normalizedNguoiKy = cleanString(nguoiKy);
+        const normalizedChucDanh = cleanString(chucDanh !== undefined ? chucDanh : chucDang);
+        const normalizedNgayUyQuyen = cleanDateOnly(ngayUyQuyen);
+        const normalizedNgayHetHan = cleanDateOnly(ngayHetHan);
+        const normalizedIdDoiTac = hasNonEmptyValue(idDoiTac) ? idDoiTac : null;
+
         // Nếu có ràng unique soDonGoc thì có thể check trùng ở đây
-        if (soDonGoc) {
+        if (normalizedSoDonGoc) {
             const existing = await GiayUyQuyen.findOne({
-                where: { soDonGoc },
+                where: { soDonGoc: normalizedSoDonGoc },
             });
             if (existing) {
                 return res
@@ -236,20 +484,29 @@ export const addGiayUyQuyen = async (req, res) => {
             }
         }
 
+        // Đặc thù Campuchia: GUQ chung (loaiGUQ === 1) có thời hạn 10 năm nếu chưa nhập ngayHetHan
+        const resolvedNgayHetHan =
+            String(normalizedMaQuocGia || "").toUpperCase() === "KH" &&
+            Number(loaiGUQ) === 1 &&
+            normalizedNgayUyQuyen &&
+            !normalizedNgayHetHan
+                ? computeGeneralPOAKHExpiry(normalizedNgayUyQuyen)
+                : normalizedNgayHetHan;
+
         const newRecord = await GiayUyQuyen.create({
-            soGUQ,
+            soGUQ: normalizedSoGUQ,
             idKhachHang,
-            idDoiTac,
-            maQuocGia,
-            soDonGoc,
-            ngayUyQuyen,
-            ngayHetHan,
+            idDoiTac: normalizedIdDoiTac,
+            maQuocGia: normalizedMaQuocGia,
+            soDonGoc: normalizedSoDonGoc,
+            ngayUyQuyen: normalizedNgayUyQuyen,
+            ngayHetHan: resolvedNgayHetHan,
             linkAnh,
             ghiChu,
             maNhanSuCapNhap,
             loaiGUQ,
-            nguoiKy,
-            chucDang
+            nguoiKy: normalizedNguoiKy,
+            chucDanh: normalizedChucDanh,
         });
 
         res.status(201).json(newRecord);
@@ -269,14 +526,19 @@ export const updateGiayUyQuyen = async (req, res) => {
     try {
         const {
             id,
+            soGUQ,
             idKhachHang,
             idDoiTac,
             maQuocGia,
             soDonGoc,
             ngayUyQuyen,
             ngayHetHan,
+            loaiGUQ,
             linkAnh,
             ghiChu,
+            nguoiKy,
+            chucDanh,
+            chucDang,
             maNhanSuCapNhap,
         } = req.body;
 
@@ -300,14 +562,43 @@ export const updateGiayUyQuyen = async (req, res) => {
             }
         };
 
+        const normalizedSoGUQ = soGUQ !== undefined ? cleanString(soGUQ) : undefined;
+        const normalizedMaQuocGia = maQuocGia !== undefined ? cleanString(maQuocGia) : undefined;
+        const normalizedSoDonGoc = soDonGoc !== undefined ? cleanString(soDonGoc) : undefined;
+        const normalizedNguoiKy = nguoiKy !== undefined ? cleanString(nguoiKy) : undefined;
+        const rawChucDanh = chucDanh !== undefined ? chucDanh : chucDang;
+        const normalizedChucDanh = rawChucDanh !== undefined ? cleanString(rawChucDanh) : undefined;
+        const normalizedNgayUyQuyen = ngayUyQuyen !== undefined ? cleanDateOnly(ngayUyQuyen) : undefined;
+        const normalizedNgayHetHan = ngayHetHan !== undefined ? cleanDateOnly(ngayHetHan) : undefined;
+        const normalizedIdDoiTac = idDoiTac === "" ? null : idDoiTac;
+
+        const effectiveMaQuocGia = normalizedMaQuocGia !== undefined ? normalizedMaQuocGia : record.maQuocGia;
+        const effectiveLoaiGUQ = loaiGUQ !== undefined ? loaiGUQ : record.loaiGUQ;
+        const effectiveNgayUyQuyen = normalizedNgayUyQuyen !== undefined ? normalizedNgayUyQuyen : record.ngayUyQuyen;
+        const effectiveNgayHetHan = normalizedNgayHetHan !== undefined ? normalizedNgayHetHan : record.ngayHetHan;
+        const isEmptyEffectiveExpiry = !hasNonEmptyValue(effectiveNgayHetHan);
+        const resolvedNgayHetHan =
+            String(effectiveMaQuocGia || "").trim().toUpperCase() === "KH" &&
+            Number(effectiveLoaiGUQ) === 1 &&
+            effectiveNgayUyQuyen &&
+            isEmptyEffectiveExpiry
+                ? computeGeneralPOAKHExpiry(effectiveNgayUyQuyen)
+                : normalizedNgayHetHan;
+
+        if (normalizedSoGUQ !== undefined && normalizedSoGUQ !== null) {
+            updateField("soGUQ", normalizedSoGUQ);
+        }
         updateField("idKhachHang", idKhachHang);
-        updateField("idDoiTac", idDoiTac);
-        updateField("maQuocGia", maQuocGia);
-        updateField("soDonGoc", soDonGoc);
-        updateField("ngayUyQuyen", ngayUyQuyen);
-        updateField("ngayHetHan", ngayHetHan);
+        updateField("idDoiTac", normalizedIdDoiTac);
+        updateField("maQuocGia", normalizedMaQuocGia);
+        updateField("soDonGoc", normalizedSoDonGoc);
+        updateField("loaiGUQ", loaiGUQ);
+        updateField("ngayUyQuyen", normalizedNgayUyQuyen);
+        updateField("ngayHetHan", resolvedNgayHetHan);
         updateField("linkAnh", linkAnh);
         updateField("ghiChu", ghiChu);
+        updateField("nguoiKy", normalizedNguoiKy);
+        updateField("chucDanh", normalizedChucDanh);
 
         record.maNhanSuCapNhap = maNhanSuCapNhap;
 

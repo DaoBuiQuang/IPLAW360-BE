@@ -30,7 +30,25 @@ export const TaiLieu_KH = sequelize.define("TaiLieu_KH", {
     trangThai: {  
         type: DataTypes.STRING,
         allowNull: true,
-    }
+    },
+    loaiBanNop: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "CHUA_NOP",
+    },
+    hanNopBanGoc: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayNopBanGoc: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    daCongChung: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
     
 }, {
     timestamps: true,

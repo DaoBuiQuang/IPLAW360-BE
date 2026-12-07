@@ -1,5 +1,4 @@
 import { Op } from "sequelize";
-import dayjs from "dayjs";
 import { Affidavit } from "../../models/affidavitModel.js";
 import { GCN_NH_KH } from "../../models/GCN_NH_KHModel.js";
 import { NhanHieu } from "../../models/nhanHieuModel.js";
@@ -18,7 +17,12 @@ export const addAffidavit = async (req, res) => {
             loaiTuyenThe,
             ghiChu,
             isAutoImport,
-            taiLieus
+            taiLieus,
+            chuKyGiaHan,
+            trangThaiAffidavit,
+            lyDoKhongSuDungChinhDang,
+            soThongBaoGhiNhan,
+            fileThongBaoGhiNhan,
         } = req.body;
 
         // ✅ 1. Kiểm tra đầu vào
@@ -29,8 +33,11 @@ export const addAffidavit = async (req, res) => {
             });
         }
 
-        // ✅ 2. Kiểm tra văn bằng tồn tại
-        const gcn = await GCN_NH_KH.findByPk(idGCN_NH, { transaction });
+        // ✅ 2. Kiểm tra văn bằng tồn tại (khóa row để tránh race condition)
+        const gcn = await GCN_NH_KH.findByPk(idGCN_NH, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
         if (!gcn) {
             await transaction.rollback();
             return res.status(404).json({
@@ -45,17 +52,21 @@ export const addAffidavit = async (req, res) => {
             transaction,
         });
 
+        let resolvedLanNop = lanNop;
         if (existingAffidavits.length > 0) {
             const maxLanNop = Math.max(...existingAffidavits.map(a => a.lanNop || 1));
-            if (!lanNop || lanNop <= maxLanNop) {
+            if (resolvedLanNop === undefined || resolvedLanNop === null) {
+                resolvedLanNop = maxLanNop + 1;
+            } else if (resolvedLanNop <= maxLanNop) {
                 await transaction.rollback();
                 return res.status(400).json({
                     message: `Bạn đã nộp tuyên thệ lần ${maxLanNop}. Vui lòng chọn lần ${maxLanNop + 1}.`,
                 });
             }
         } else {
-            // Nếu chưa có lần nào => lần đầu tiên phải là 1
-            if (!lanNop || lanNop !== 1) {
+            if (resolvedLanNop === undefined || resolvedLanNop === null) {
+                resolvedLanNop = 1;
+            } else if (resolvedLanNop !== 1) {
                 await transaction.rollback();
                 return res.status(400).json({
                     message: "Lần nộp đầu tiên phải là lần 1.",
@@ -63,17 +74,30 @@ export const addAffidavit = async (req, res) => {
             }
         }
 
+        const effectiveChuKy =
+            chuKyGiaHan !== undefined && chuKyGiaHan !== null
+                ? Number(chuKyGiaHan)
+                : (gcn.chuKyHienTai || 0);
+        const effectiveTrangThai = ngayGhiNhan
+            ? "DA_GHI_NHAN"
+            : (trangThaiAffidavit || "DA_NOP");
+
         // ✅ 4. Tạo mới Affidavit
         const newAffidavit = await Affidavit.create(
             {
                 soAffidavit,
                 idGCN_NH,
-                lanNop,
+                lanNop: resolvedLanNop,
                 ngayNop: ngayNop || null,
                 ngayGhiNhan: ngayGhiNhan || null,
                 loaiTuyenThe: loaiTuyenThe || null,
                 ghiChu: ghiChu || null,
                 isAutoImport: isAutoImport || false,
+                chuKyGiaHan: effectiveChuKy,
+                trangThaiAffidavit: effectiveTrangThai,
+                lyDoKhongSuDungChinhDang: lyDoKhongSuDungChinhDang || null,
+                soThongBaoGhiNhan: soThongBaoGhiNhan || null,
+                fileThongBaoGhiNhan: fileThongBaoGhiNhan || null,
             },
             { transaction }
         );
@@ -91,24 +115,14 @@ export const addAffidavit = async (req, res) => {
             }
         }
 
-        // ✅ 5. Cập nhật thông tin tuyên thệ & hạn nộp tuyên thệ (+5 năm) lên GCN_NH_KH
-        const gcnUpdateData = {};
+        // ✅ 5. Cập nhật thông tin tuyên thệ lên GCN_NH_KH (KHÔNG ghi đè ngayMoNopTuyenThe / hanChotNopTuyenThe sang +5 năm từ ngayGhiNhan)
+        const gcnUpdateData = {
+            tinhTrangAffidavit: effectiveTrangThai,
+        };
         if (ngayNop !== undefined) gcnUpdateData.ngayNopYCTuyenThe = ngayNop || null;
         if (loaiTuyenThe !== undefined) gcnUpdateData.loaiTuyenThe = loaiTuyenThe || null;
         if (ngayGhiNhan !== undefined) gcnUpdateData.ngayGhiNhanTuyenThe = ngayGhiNhan || null;
-        if (ngayGhiNhan) {
-            const newHanNopTuyenThe = dayjs(ngayGhiNhan)
-                .add(5, "year")
-                .format("YYYY-MM-DD");
-            gcnUpdateData.hanNopTuyenThe = newHanNopTuyenThe;
-
-            console.log(
-                `🔁 Cập nhật hạn nộp tuyên thệ = ${newHanNopTuyenThe} cho GCN_NH id=${idGCN_NH}`
-            );
-        }
-        if (Object.keys(gcnUpdateData).length > 0) {
-            await gcn.update(gcnUpdateData, { transaction });
-        }
+        await gcn.update(gcnUpdateData, { transaction });
 
         await transaction.commit();
 
@@ -116,9 +130,13 @@ export const addAffidavit = async (req, res) => {
         return res.status(201).json({
             message: "Thêm mới Affidavit thành công!",
             data: newAffidavit,
+            affidavit: newAffidavit,
+            gcn,
         });
     } catch (error) {
-        await transaction.rollback();
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
         console.error("❌ Lỗi khi thêm Affidavit:", error);
         return res.status(500).json({
             message: "Đã xảy ra lỗi khi thêm mới Affidavit!",
@@ -192,9 +210,14 @@ export const getAffidavitList = async (req, res) => {
                         "ngayHetHanBang",
                         "hanGiaHan",
                         "hanNopTuyenThe",
+                        "ngayMoNopTuyenThe",
+                        "hanChotNopTuyenThe",
                         "ngayNopYCTuyenThe",
                         "loaiTuyenThe",
                         "ngayGhiNhanTuyenThe",
+                        "tinhTrangAffidavit",
+                        "chuKyHienTai",
+                        "trangThaiHieuLucKH",
                         "trangThaiBang",
                         "dsNhomSPDV",
                         "ngayNopDon",
@@ -277,9 +300,14 @@ export const getAffidavitDetail = async (req, res) => {
                         "idKhachHang",
                         "idDoiTac",
                         "hanNopTuyenThe",
+                        "ngayMoNopTuyenThe",
+                        "hanChotNopTuyenThe",
                         "ngayNopYCTuyenThe",
                         "loaiTuyenThe",
                         "ngayGhiNhanTuyenThe",
+                        "tinhTrangAffidavit",
+                        "chuKyHienTai",
+                        "trangThaiHieuLucKH",
                         "trangThaiBang",
                         "ngayNopDon",
                         "ghiChu",
@@ -330,7 +358,7 @@ export const getAffidavitDetail = async (req, res) => {
 };
 
 export const editAffidavit = async (req, res) => {
-    const transaction = await Affidavit.sequelize.transaction(); // ✅ Khai báo transaction ở đầu
+    const transaction = await Affidavit.sequelize.transaction();
     try {
         const {
             id,
@@ -342,7 +370,12 @@ export const editAffidavit = async (req, res) => {
             loaiTuyenThe,
             ghiChu,
             isAutoImport,
-            taiLieus
+            taiLieus,
+            chuKyGiaHan,
+            trangThaiAffidavit,
+            lyDoKhongSuDungChinhDang,
+            soThongBaoGhiNhan,
+            fileThongBaoGhiNhan,
         } = req.body;
 
         if (!id) {
@@ -356,27 +389,39 @@ export const editAffidavit = async (req, res) => {
             return res.status(404).json({ message: "Không tìm thấy Affidavit tương ứng!" });
         }
 
-        let gcn = null;
-        if (idGCN_NH) {
-            gcn = await GCN_NH_KH.findByPk(idGCN_NH, { transaction });
-            if (!gcn) {
-                await transaction.rollback();
-                return res.status(404).json({
-                    message: "Không tìm thấy văn bằng (GCN_NH) tương ứng!",
-                });
-            }
+        const targetGcnId = idGCN_NH || affidavit.idGCN_NH;
+        const gcn = await GCN_NH_KH.findByPk(targetGcnId, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+        });
+        if (!gcn) {
+            await transaction.rollback();
+            return res.status(404).json({
+                message: "Không tìm thấy văn bằng (GCN_NH) tương ứng!",
+            });
         }
+
+        const effectiveNgayNop = ngayNop !== undefined ? (ngayNop || null) : affidavit.ngayNop;
+        const effectiveNgayGhiNhan = ngayGhiNhan !== undefined ? (ngayGhiNhan || null) : affidavit.ngayGhiNhan;
+        const effectiveTrangThai = effectiveNgayGhiNhan
+            ? "DA_GHI_NHAN"
+            : (trangThaiAffidavit ?? (effectiveNgayNop ? "DA_NOP" : affidavit.trangThaiAffidavit));
 
         // ✅ 4. Cập nhật thông tin affidavit
         await affidavit.update({
             soAffidavit: soAffidavit ?? affidavit.soAffidavit,
-            idGCN_NH: idGCN_NH ?? affidavit.idGCN_NH,
+            idGCN_NH: targetGcnId,
             lanNop: lanNop ?? affidavit.lanNop,
-            ngayNop: ngayNop ?? affidavit.ngayNop,
-            ngayGhiNhan: ngayGhiNhan ?? affidavit.ngayGhiNhan,
-            loaiTuyenThe: loaiTuyenThe ?? affidavit.loaiTuyenThe,
+            ngayNop: effectiveNgayNop,
+            ngayGhiNhan: effectiveNgayGhiNhan,
+            loaiTuyenThe: loaiTuyenThe !== undefined ? (loaiTuyenThe || null) : affidavit.loaiTuyenThe,
             ghiChu: ghiChu ?? affidavit.ghiChu,
             isAutoImport: isAutoImport ?? affidavit.isAutoImport,
+            chuKyGiaHan: chuKyGiaHan !== undefined && chuKyGiaHan !== null ? Number(chuKyGiaHan) : affidavit.chuKyGiaHan,
+            trangThaiAffidavit: effectiveTrangThai,
+            lyDoKhongSuDungChinhDang: lyDoKhongSuDungChinhDang !== undefined ? (lyDoKhongSuDungChinhDang || null) : affidavit.lyDoKhongSuDungChinhDang,
+            soThongBaoGhiNhan: soThongBaoGhiNhan !== undefined ? (soThongBaoGhiNhan || null) : affidavit.soThongBaoGhiNhan,
+            fileThongBaoGhiNhan: fileThongBaoGhiNhan !== undefined ? (fileThongBaoGhiNhan || null) : affidavit.fileThongBaoGhiNhan,
         }, { transaction });
 
         // ✅ 5. Cập nhật danh sách tài liệu
@@ -387,14 +432,12 @@ export const editAffidavit = async (req, res) => {
 
         const maTaiLieusTruyenLen = taiLieus?.filter(tl => tl.maTaiLieu).map(tl => tl.maTaiLieu) || [];
 
-        // Xóa tài liệu cũ không còn trong danh sách
         for (const taiLieuCu of taiLieusHienTai) {
             if (!maTaiLieusTruyenLen.includes(taiLieuCu.maTaiLieu)) {
                 await taiLieuCu.destroy({ transaction });
             }
         }
 
-        // Thêm hoặc cập nhật tài liệu mới
         if (Array.isArray(taiLieus)) {
             for (const taiLieu of taiLieus) {
                 if (taiLieu.maTaiLieu) {
@@ -417,22 +460,14 @@ export const editAffidavit = async (req, res) => {
             }
         }
 
-        // ✅ 6. Cập nhật thông tin tuyên thệ & hạn nộp tuyên thệ trên văn bằng
-        const gcnUpdateData = {};
+        // ✅ 6. Cập nhật thông tin tuyên thệ lên văn bằng (KHÔNG ghi đè ngayMoNopTuyenThe / hanChotNopTuyenThe)
+        const gcnUpdateData = {
+            tinhTrangAffidavit: effectiveTrangThai,
+        };
         if (ngayNop !== undefined) gcnUpdateData.ngayNopYCTuyenThe = ngayNop || null;
         if (loaiTuyenThe !== undefined) gcnUpdateData.loaiTuyenThe = loaiTuyenThe || null;
         if (ngayGhiNhan !== undefined) gcnUpdateData.ngayGhiNhanTuyenThe = ngayGhiNhan || null;
-        if (ngayGhiNhan) {
-            gcnUpdateData.hanNopTuyenThe = dayjs(ngayGhiNhan)
-                .add(5, "year")
-                .format("YYYY-MM-DD");
-        }
-        if (Object.keys(gcnUpdateData).length > 0) {
-            const gcnUpdateTarget = gcn || (await GCN_NH_KH.findByPk(affidavit.idGCN_NH, { transaction }));
-            if (gcnUpdateTarget) {
-                await gcnUpdateTarget.update(gcnUpdateData, { transaction });
-            }
-        }
+        await gcn.update(gcnUpdateData, { transaction });
 
         // ✅ 7. Commit transaction
         await transaction.commit();
@@ -443,6 +478,7 @@ export const editAffidavit = async (req, res) => {
                 {
                     model: GCN_NH_KH,
                     as: "gcn",
+                    attributes: { exclude: ["anhBang"] },
                     include: ["NhanHieu", "KhachHangCuoi", "DoiTac"],
                 },
             ],
@@ -451,11 +487,15 @@ export const editAffidavit = async (req, res) => {
         return res.status(200).json({
             message: "Cập nhật Affidavit thành công!",
             data: updatedAffidavit,
+            affidavit: updatedAffidavit,
+            gcn: updatedAffidavit?.gcn || gcn,
         });
 
     } catch (error) {
         console.error("❌ Lỗi khi cập nhật Affidavit:", error);
-        await transaction.rollback(); // ✅ rollback khi có lỗi
+        if (transaction && !transaction.finished) {
+            await transaction.rollback();
+        }
         return res.status(500).json({
             message: "Đã xảy ra lỗi khi cập nhật Affidavit!",
             error: error.message,

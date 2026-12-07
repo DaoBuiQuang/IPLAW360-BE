@@ -107,7 +107,43 @@ export const DonSuaDoiGCN_NH_KH = sequelize.define("DonSuaDoiGCN_NH_KH", {
         allowNull: false,
         defaultValue: false, // false = nhập tay, true = nhập máy
         comment: 'Phân biệt dữ liệu nhập tay hoặc nhập tự động'
-    }
+    },
+    daCongChungGUQ: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    trangThaiBanGocGUQ: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "CHUA_NOP",
+    },
+    trangThaiBanGocTaiLieu: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "CHUA_NOP",
+    },
+    hanNopBanGoc: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayNopBanGoc: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    trangThaiDuyet: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+    },
+    soQuyetDinh: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    ngayQuyetDinh: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "DonSuaDoiGCN_NH_KH",

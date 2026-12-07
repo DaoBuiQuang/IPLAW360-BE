@@ -233,7 +233,111 @@ export const DonDangKyNhanHieu_KH = sequelize.define("DonDangKyNhanHieu_KH", {
         allowNull: false,
         defaultValue: false,
         comment: '1: Đơn được chỉ định nghiệp vụ cho IPAC (không theo đuổi)'
-    }
+    },
+    kenhNopDon: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "QUOC_GIA",
+    },
+    soDangKyQuocTe: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    diaChiGiaoDichDaiDienKH: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    loaiDauHieu: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+    },
+    mauSacYeuCauBaoHo: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    phienAm: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    dichNghia: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    maPhanLoaiVienna: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    tuyenBoLoaiTruBaoHo: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    coQuyenUuTien: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    soDonUuTien: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    ngayUuTien: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    maQuocGiaUuTien: {
+        type: DataTypes.STRING(20),
+        allowNull: true,
+    },
+    hanNopBanGocUuTien: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    daNopBanGocUuTien: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    giayUyQuyenGoc: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: true,
+    },
+    trangThaiBanGocGUQ: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "CHUA_NOP",
+    },
+    hanNopBanGocGUQ: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayNopBanGocGUQ: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    yeuCauThamDinhNhanh: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    lyDoThamDinhNhanh: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    soLuongNhomNice: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+    },
+    lePhiTronGoi: {
+        type: DataTypes.DECIMAL(15, 2),
+        allowNull: true,
+    },
+    trangThaiHoSoKH: {
+        type: DataTypes.STRING(50),
+        allowNull: false,
+        defaultValue: "KHOI_TAO_TRA_CUU",
+    },
 }, {
     timestamps: true,
     tableName: "DonDangKyNhanHieu_KH",

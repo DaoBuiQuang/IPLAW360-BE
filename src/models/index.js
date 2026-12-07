@@ -81,6 +81,9 @@ import { LichSuPhanHoiCQSH_NH_KH } from "./KH_ChuyenQuyenSH/lichSuPhanHoiCQSH_NH
 import { DonCapLaiGCN_NH_VN } from "./VN_CapLai_NH/donCapLaiGCN_NH_VNModel.js";
 import { LichSuPhanHoiCapLaiGCN_NH_VN } from "./VN_CapLai_NH/lichSuPhanHoiCapLaiGCN_NH_VNModel.js";
 import { TraineeApprovalRequest } from "./traineeApprovalRequestModel.js";
+import { PhanDoiGCN_NH_KH } from "./KH/phanDoiGCN_KHModel.js";
+import { DonCQSH_GCN_KH } from "./KH_ChuyenQuyenSH/donCQSH_GCN_KHModel.js";
+import { HopDongLiXang_GCN_KH } from "./KH/hopDongLiXang_GCN_KHModel.js";
 
 Auth.belongsTo(NhanSu, {
     foreignKey: 'maNhanSu',
@@ -840,6 +843,52 @@ NhanSu.hasMany(TraineeApprovalRequest, {
     as: "reviewedTraineeRequests",
 });
 
+// ========= Quan hệ mở rộng Văn bằng Campuchia (Phản đối, Chuyển nhượng VB, Li-xăng VB) =========
+GCN_NH_KH.hasMany(PhanDoiGCN_NH_KH, {
+    foreignKey: "idGCN_NH",
+    sourceKey: "id",
+    as: "phanDois",
+});
+PhanDoiGCN_NH_KH.belongsTo(GCN_NH_KH, {
+    foreignKey: "idGCN_NH",
+    targetKey: "id",
+    as: "gcn",
+    onDelete: "CASCADE",
+});
+
+GCN_NH_KH.hasMany(DonCQSH_GCN_KH, {
+    foreignKey: "idGCN_NH_Goc",
+    sourceKey: "id",
+    as: "donChuyenNhuongs",
+});
+DonCQSH_GCN_KH.belongsTo(GCN_NH_KH, {
+    foreignKey: "idGCN_NH_Goc",
+    targetKey: "id",
+    as: "gcnGoc",
+});
+DonCQSH_GCN_KH.belongsTo(GCN_NH_KH, {
+    foreignKey: "idGCN_NH",
+    targetKey: "id",
+    as: "gcnMoi",
+});
+DonCQSH_GCN_KH.belongsTo(KhachHangCuoi, {
+    foreignKey: "idKhachHangMoi",
+    targetKey: "id",
+    as: "khachHangMoi",
+});
+
+GCN_NH_KH.hasMany(HopDongLiXang_GCN_KH, {
+    foreignKey: "idGCN_NH",
+    sourceKey: "id",
+    as: "hopDongLiXangs",
+});
+HopDongLiXang_GCN_KH.belongsTo(GCN_NH_KH, {
+    foreignKey: "idGCN_NH",
+    targetKey: "id",
+    as: "gcn",
+    onDelete: "CASCADE",
+});
+
 export {
     sequelize,
     NganhNghe,
@@ -864,6 +913,7 @@ export {
     DonDK_SPDV,
     DonGiaHan_NH_VN,
     TaiLieuGH_NH_VN,
+    Affidavit,
     TaiLieuAffidavit,
     DonGiaHan_NH_KH,
     TaiLieuGH_NH_KH,
@@ -901,4 +951,7 @@ export {
     DonCapLaiGCN_NH_VN,
     LichSuPhanHoiCapLaiGCN_NH_VN,
     TraineeApprovalRequest,
+    PhanDoiGCN_NH_KH,
+    DonCQSH_GCN_KH,
+    HopDongLiXang_GCN_KH,
 };

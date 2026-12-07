@@ -205,6 +205,85 @@ export const GCN_NH_KH = sequelize.define("GCN_NH_KH", {
         type: DataTypes.STRING(50),
         allowNull: true,
     },
+    ngayCongBo: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    soCongBao: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    hanPhanDoi: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    laVanBangDienTu: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: true,
+    },
+    fileVanBangDienTu: {
+        type: DataTypes.STRING(500),
+        allowNull: true,
+    },
+    maXacThucDienTu: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    thongTinChuKySo: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    diaChiGiaoDichDaiDienKH: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    tuyenBoLoaiTruBaoHo: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    thongTinQuyenUuTien: {
+        type: DataTypes.JSON,
+        allowNull: true,
+    },
+    lyDoChamDutHuyBo: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    ngayChamDutHuyBo: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayMoNopTuyenThe: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    hanChotNopTuyenThe: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayMoGiaHan: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    hanAnHanGiaHan: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    chuKyHienTai: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+    },
+    ngayGiaHanGanNhat: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    trangThaiHieuLucKH: {
+        type: DataTypes.STRING(50),
+        allowNull: false,
+        defaultValue: "DA_CAP_CHO_CONG_BO",
+    },
 }, {
     timestamps: true,
     tableName: "GCN_NH_KH",

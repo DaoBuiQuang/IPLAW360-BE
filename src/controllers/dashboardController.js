@@ -7,6 +7,7 @@ import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DonDangKy } from "../models/donDangKyModel.js";
 import { VuViec } from "../models/vuViecModel.js";
 import { NhanSu } from "../models/nhanSuModel.js";
+import { computeCambodiaAlertsSummary } from "../services/cambodiaDeadlineCron.js";
 
 const buildDateRanges = () => {
   const now = new Date();
@@ -423,6 +424,18 @@ export const getDeadlineDashboard = async (req, res) => {
       "maDonDangKy",
       extraWhereKH_assignee
     );
+
+    /* ================== CẢNH BÁO 8 MỐC THỜI HẠN CAMPUCHIA (KH) ================== */
+    try {
+      const khSummary = await computeCambodiaAlertsSummary({
+        daysAhead: 30,
+        includeItems: false,
+      });
+      result.khAlerts = khSummary.counts;
+    } catch (khErr) {
+      console.warn("computeCambodiaAlertsSummary warning:", khErr?.message);
+      result.khAlerts = {};
+    }
 
     return res.status(200).json(result);
   } catch (error) {

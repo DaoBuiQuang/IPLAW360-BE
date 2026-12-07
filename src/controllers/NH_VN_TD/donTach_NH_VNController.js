@@ -12,6 +12,7 @@ import { TaiLieu_KH } from "../../models/KH/taiLieuKH_Model.js";
 import { createChildDonSafely } from "../NH_VN_SD/donSuaDoi_NH_VNController.js";
 import { createChildDonKHSafely } from "../KH/donSuaDoi_NH_KHController.js";
 import { getDonPendingBienDongMap } from "../../utils/lineageHelper.js";
+import { computeHanHoanThanhTaiLieuKH } from "../../utils/gcnCamDateHelper.js";
 
 // Helper for token-based substring search (case-insensitive)
 const buildTokensSearch = (val, field) => {
@@ -128,6 +129,21 @@ const buildResetSplitProgressFields = (item = {}, ngayNopDonMoi) => {
         trangThaiVuViec: item.trangThaiVuViec || "1",
         hanXuLy: item.hanXuLy || ngayKQThamDinhHinhThuc_DuKien,
         hanTraLoi: null,
+    };
+};
+
+// Nhánh tách đơn Campuchia: hạn hoàn thành hồ sơ tài liệu mặc định là ngayNopDon + 2 tháng
+const buildResetSplitProgressFields_KH = (item = {}, ngayNopDonMoi) => {
+    const base = buildResetSplitProgressFields(item, ngayNopDonMoi);
+    const ngayHoanThanhHoSoTaiLieu_DuKien =
+        item.ngayHoanThanhHoSoTaiLieu_DuKien || computeHanHoanThanhTaiLieuKH(ngayNopDonMoi);
+    const isDocWaitingStatus =
+        base.trangThaiDon === "Hoàn thành hồ sơ tài liệu" || base.trangThaiDon === "Đã nộp đơn";
+
+    return {
+        ...base,
+        ngayHoanThanhHoSoTaiLieu_DuKien,
+        hanXuLy: item.hanXuLy || (isDocWaitingStatus ? ngayHoanThanhHoSoTaiLieu_DuKien : base.hanXuLy),
     };
 };
 
@@ -336,7 +352,7 @@ export const tachDonDangKy_KH = async (req, res) => {
             delete basePlain.createdAt;
             delete basePlain.updatedAt;
 
-            const resetProgressFields = buildResetSplitProgressFields(item, ngayNopDonMoi);
+            const resetProgressFields = buildResetSplitProgressFields_KH(item, ngayNopDonMoi);
 
             // ====== 2) TẠO DON DANG KY KH MỚI AN TOÀN (tránh lỗi unique maHoSoVuViec khi tách nhiều lần) ======
             const donMoi = await createChildDonKHSafely(

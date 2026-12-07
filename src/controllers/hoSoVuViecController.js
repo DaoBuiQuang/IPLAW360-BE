@@ -182,15 +182,26 @@ export const searchCases = async (req, res) => {
 
 export const generateCaseCode = async (req, res) => {
     try {
-        const { maKhachHang } = req.body;
+        const { maKhachHang, count } = req.body || {};
+        const cleanMaKhachHang = maKhachHang ? String(maKhachHang).trim() : "";
 
-        if (!maKhachHang) {
+        if (!cleanMaKhachHang) {
             return res.status(400).json({ message: "Thiếu mã khách hàng" });
+        }
+
+        let parsedCount = 1;
+        if (count !== undefined && count !== null && count !== "") {
+            parsedCount = Number(count);
+            if (!Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > 100) {
+                return res.status(400).json({
+                    message: "Số lượng mã hồ sơ (count) phải là số nguyên từ 1 đến 100",
+                });
+            }
         }
 
         // 🔎 Lấy idKhachHang từ bảng KhachHang
         const khachHang = await KhachHangCuoi.findOne({
-            where: { maKhachHang }
+            where: { maKhachHang: cleanMaKhachHang },
         });
 
         if (!khachHang) {
@@ -198,29 +209,90 @@ export const generateCaseCode = async (req, res) => {
         }
 
         const idKhachHang = khachHang.id;
+        const tblName = (model) => {
+            const table = model.getTableName();
+            return typeof table === "string" ? table : table.tableName;
+        };
 
-        // ✅ Đếm số bản ghi trong từng bảng theo idKhachHang
-        const count1 = await DonDangKy.count({
-            where: { idKhachHang }
-        });
+        const donTable = tblName(DonDangKy);
+        const donKhTable = tblName(DonDangKyNhanHieu_KH);
+        const donGhTable = tblName(DonGiaHan_NH_VN);
 
-        const count2 = await DonDangKyNhanHieu_KH.count({
-            where: { idKhachHang }
-        });
+        const escapedPrefix = cleanMaKhachHang.replace(/[|%_]/g, "|$&");
+        const prefixPattern = `${escapedPrefix}-%`;
 
-        const count3 = await DonGiaHan_NH_VN.count({
-            where: { idKhachHang }
-        });
+        // Truy vấn gộp 1 lượt: tổng số dòng theo idKhachHang + tất cả mã hậu tố hiện có trên 3 bảng
+        const rows = await DonDangKy.sequelize.query(
+            `SELECT 'count' AS kind, CAST(
+                (SELECT COUNT(*) FROM \`${donTable}\` WHERE idKhachHang = :idKhachHang)
+                + (SELECT COUNT(*) FROM \`${donKhTable}\` WHERE idKhachHang = :idKhachHang)
+                + (SELECT COUNT(*) FROM \`${donGhTable}\` WHERE idKhachHang = :idKhachHang)
+            AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci AS val
+            UNION ALL
+            SELECT 'code' AS kind, CONVERT(maHoSoVuViec USING utf8mb4) COLLATE utf8mb4_unicode_ci AS val
+            FROM \`${donTable}\`
+            WHERE maHoSoVuViec IS NOT NULL AND maHoSoVuViec LIKE :prefixPattern ESCAPE '|'
+            UNION ALL
+            SELECT 'code' AS kind, CONVERT(maHoSoVuViec USING utf8mb4) COLLATE utf8mb4_unicode_ci AS val
+            FROM \`${donKhTable}\`
+            WHERE maHoSoVuViec IS NOT NULL AND maHoSoVuViec LIKE :prefixPattern ESCAPE '|'
+            UNION ALL
+            SELECT 'code' AS kind, CONVERT(maHoSoTTHC USING utf8mb4) COLLATE utf8mb4_unicode_ci AS val
+            FROM \`${donGhTable}\`
+            WHERE maHoSoTTHC IS NOT NULL AND maHoSoTTHC LIKE :prefixPattern ESCAPE '|'`,
+            {
+                replacements: { idKhachHang, prefixPattern },
+                type: Sequelize.QueryTypes.SELECT,
+            }
+        );
 
-        const totalCount = count1 + count2 + count3;
+        let totalCount = 0;
+        let maxExistingSuffix = 0;
+        const prefix = `${cleanMaKhachHang}-`;
+        const prefixUpper = prefix.toUpperCase();
+        const existingCodesUpper = new Set();
 
-        const stt = (totalCount + 1).toString().padStart(5, "0");
-        const maHoSo = `${maKhachHang}-${stt}`;
+        for (const row of rows) {
+            if (row.kind === "count") {
+                const n = Number.parseInt(String(row.val || "0"), 10);
+                if (Number.isFinite(n)) totalCount = n;
+                continue;
+            }
+            if (row.kind === "code" && row.val) {
+                const code = String(row.val).trim();
+                if (!code) continue;
+                const upperCode = code.toUpperCase();
+                existingCodesUpper.add(upperCode);
+                if (upperCode.startsWith(prefixUpper)) {
+                    const suffix = code.slice(prefix.length);
+                    if (/^\d+$/.test(suffix)) {
+                        const num = Number.parseInt(suffix, 10);
+                        if (Number.isFinite(num) && num > maxExistingSuffix) {
+                            maxExistingSuffix = num;
+                        }
+                    }
+                }
+            }
+        }
+
+        let nextNumber = Math.max(totalCount, maxExistingSuffix) + 1;
+        const maHoSoVuViecList = [];
+
+        while (maHoSoVuViecList.length < parsedCount) {
+            const candidate = `${cleanMaKhachHang}-${String(nextNumber).padStart(5, "0")}`;
+            nextNumber += 1;
+            const upperCandidate = candidate.toUpperCase();
+            if (!existingCodesUpper.has(upperCandidate)) {
+                existingCodesUpper.add(upperCandidate);
+                maHoSoVuViecList.push(candidate);
+            }
+        }
 
         res.status(200).json({
             message: "Tạo mã hồ sơ vụ việc thành công",
-            maHoSoVuViec: maHoSo,
-            idKhachHang
+            maHoSoVuViec: maHoSoVuViecList[0],
+            maHoSoVuViecList,
+            idKhachHang,
         });
     } catch (error) {
         res.status(500).json({ message: error.message });

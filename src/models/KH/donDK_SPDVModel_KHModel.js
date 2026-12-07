@@ -21,6 +21,10 @@ export const DonDK_SPDV_KH = sequelize.define("DonDK_SPDV_KH", {
             key: "maSPDV",
         },
     },
+    danhMucChiTietSPDV: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
     isAutoImport: {
         type: DataTypes.BOOLEAN,
         allowNull: false,

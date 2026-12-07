@@ -55,6 +55,28 @@ export const LichSuThamDinh_KH = sequelize.define("LichSuThamDinh_KH", {
         type: DataTypes.TEXT,
         allowNull: true,
     },
+    loaiThongBao: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "NOI_DUNG_60_NGAY",
+    },
+    lyDoTuChoi: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    noiDungTuChoi: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    soNgayGiaHan: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    daHetHanTuBo: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
 }, {
     timestamps: true,
     tableName: "LichSuThamDinh_KH",
