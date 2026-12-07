@@ -92,6 +92,19 @@ const buildPartnerSearch = (val) => {
         }))
     };
 };
+const hasNonEmptyValue = (val) =>
+    val !== undefined && val !== null && String(val).trim() !== "";
+
+const isThamDinhStageCompleted = (app, loaiThamDinh) => {
+    if (loaiThamDinh === "HinhThuc") {
+        return hasNonEmptyValue(app?.ngayKQThamDinhHinhThuc);
+    }
+    if (loaiThamDinh === "NoiDung") {
+        return hasNonEmptyValue(app?.ngayKQThamDinhND);
+    }
+    return false;
+};
+
 const tinhHanXuLy = async (app, transaction = null) => {
     console.log("tessttttt 1")
     if (app.soBang) return null;
@@ -104,8 +117,12 @@ const tinhHanXuLy = async (app, transaction = null) => {
             break;
         case "Thẩm định nội dung":
         case "Thẩm định hình thức":
-            // Nếu có lịch sử thẩm định và tồn tại hanTraLoi => return null
+            // Nếu giai đoạn thẩm định đã có kết quả Đạt -> không còn hạn xử lý
             const loaiThamDinh = app.trangThaiDon === "Thẩm định nội dung" ? "NoiDung" : "HinhThuc";
+            if (isThamDinhStageCompleted(app, loaiThamDinh)) {
+                return null;
+            }
+            // Nếu có lịch sử thẩm định và tồn tại hanTraLoi => return null
             const lichSu = await LichSuThamDinh.findOne({
                 where: { maDonDangKy: app.maDonDangKy, loaiThamDinh },
                 order: [["lanThamDinh", "DESC"]],
@@ -139,6 +156,9 @@ export const tinhHanTraLoi = async (app, transaction = null) => {
 
     if (app.trangThaiDon === "Thẩm định nội dung" || app.trangThaiDon === "Thẩm định hình thức") {
         const loaiThamDinh = app.trangThaiDon === "Thẩm định nội dung" ? "NoiDung" : "HinhThuc";
+        if (isThamDinhStageCompleted(app, loaiThamDinh)) {
+            return null;
+        }
 
         const lichSu = await LichSuThamDinh.findOne({
             where: { maDonDangKy: app.maDonDangKy, loaiThamDinh },
@@ -816,7 +836,6 @@ const generateMaDonDangKy = (prefix) => {
 
 const parseBoolFlag = (val) => val === true || val === "true" || val === 1 || val === "1";
 
-const hasNonEmptyValue = (val) => val !== undefined && val !== null && String(val).trim() !== "";
 const cleanString = (val) => (hasNonEmptyValue(val) ? String(val).trim() : null);
 const cleanInt = (val) => {
     if (!hasNonEmptyValue(val)) return null;
@@ -827,6 +846,103 @@ const cleanDateOnly = (val) => {
     if (!hasNonEmptyValue(val)) return null;
     const d = dayjs(val);
     return d.isValid() ? d.format("YYYY-MM-DD") : null;
+};
+const ALLOWED_KET_QUA_KN = new Set(["ThatBai", "ThanhCong"]);
+const cleanEnumValue = (val, allowedSet) => {
+    const s = cleanString(val);
+    return s && allowedSet.has(s) ? s : null;
+};
+const DON_DATE_ONLY_FIELDS = [
+    "ngayTiepNhan",
+    "ngayXuLy",
+    "ngayDongHS",
+    "ngayRutHS",
+    "hanTraLoi",
+    "hanXuLy",
+    "ngayNopDon",
+    "ngayHoanThanhHoSoTaiLieu_DuKien",
+    "ngayHoanThanhHoSoTaiLieu",
+    "ngayKQThamDinhHinhThuc_DuKien",
+    "ngayKQThamDinhHinhThuc_DK_SauKN",
+    "ngayKQThamDinhHinhThuc",
+    "ngayCongBoDonDuKien",
+    "ngayCongBoDon",
+    "ngayKQThamDinhND_DuKien",
+    "ngayKQThamDinhND_DK_SauKN",
+    "ngayKQThamDinhND",
+    "ngayTraLoiKQThamDinhND_DuKien",
+    "ngayTraLoiKQThamDinhND",
+    "ngayThongBaoCapBang",
+    "hanNopYKien",
+    "ngayNopYKien",
+    "ngayNhanKQYKien",
+    "hanNopPhiCapBang",
+    "ngayNopPhiCapBang",
+    "ngayNhanBang",
+    "ngayGuiBangChoKhachHang",
+    "ngayCapBang",
+    "ngayHetHanBang",
+    "hanGiaHan",
+];
+const sanitizeDonDateOnlyFields = (obj) => {
+    if (!obj || typeof obj !== "object") return obj;
+    for (const field of DON_DATE_ONLY_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(obj, field) && obj[field] !== undefined) {
+            obj[field] = cleanDateOnly(obj[field]);
+        }
+    }
+    return obj;
+};
+const buildLichSuThamDinhRecords = (maDonDangKy, items, loaiThamDinh) => {
+    if (!Array.isArray(items) || items.length === 0) {
+        return { records: [], error: null };
+    }
+
+    const records = [];
+    const loaiLabel = loaiThamDinh === "HinhThuc" ? "thẩm định hình thức" : "thẩm định nội dung";
+
+    for (let index = 0; index < items.length; index++) {
+        const rawItem = items[index];
+        const item = rawItem && typeof rawItem === "object" ? rawItem : {};
+        const lanThamDinh = cleanInt(item.lanThamDinh) ?? (index + 1);
+        const ngayNhanThongBaoTuChoiTD = cleanDateOnly(item.ngayNhanThongBaoTuChoiTD);
+
+        if (!ngayNhanThongBaoTuChoiTD) {
+            return {
+                records: [],
+                error: `Vui lòng nhập Ngày thông báo từ chối cho lần ${loaiLabel} #${lanThamDinh}.`,
+            };
+        }
+
+        records.push({
+            maDonDangKy,
+            loaiThamDinh,
+            lanThamDinh,
+            ngayNhanThongBaoTuChoiTD,
+            ketQuaThamDinh: "KhongDat",
+            hanTraLoi: cleanDateOnly(item.hanTraLoi),
+            giaHan: parseBoolFlag(item.giaHan),
+            ngayGiaHan: cleanDateOnly(item.ngayGiaHan),
+            hanTraLoiGiaHan: cleanDateOnly(item.hanTraLoiGiaHan),
+            ngayTraLoiThongBaoTuChoi: cleanDateOnly(item.ngayTraLoiThongBaoTuChoi),
+            ghiChu: cleanString(item.ghiChu),
+            trangThaiBiNhanQuyetDinhTuChoi: parseBoolFlag(item.trangThaiBiNhanQuyetDinhTuChoi),
+            ngayNhanQuyetDinhTuChoi: cleanDateOnly(item.ngayNhanQuyetDinhTuChoi),
+            hanKhieuNaiCSHTT: cleanDateOnly(item.hanKhieuNaiCSHTT),
+            ngayKhieuNaiCSHTT: cleanDateOnly(item.ngayKhieuNaiCSHTT),
+            ketQuaKhieuNaiCSHTT: cleanEnumValue(item.ketQuaKhieuNaiCSHTT, ALLOWED_KET_QUA_KN),
+            ngayKQ_KN_CSHTT: cleanDateOnly(item.ngayKQ_KN_CSHTT),
+            ghiChuKetQuaKNCSHTT: cleanString(item.ghiChuKetQuaKNCSHTT),
+            hanKhieuNaiBKHCN: cleanDateOnly(item.hanKhieuNaiBKHCN),
+            ngayKhieuNaiBKHCN: cleanDateOnly(item.ngayKhieuNaiBKHCN),
+            ketQuaKhieuNaiBKHCN: cleanEnumValue(item.ketQuaKhieuNaiBKHCN, ALLOWED_KET_QUA_KN),
+            ngayKQ_KN_BKHCN: cleanDateOnly(item.ngayKQ_KN_BKHCN),
+            ghiChuKetQuaKNBKHCN: cleanString(item.ghiChuKetQuaKNBKHCN),
+            ngayNopYeuCauSauKN: cleanDateOnly(item.ngayNopYeuCauSauKN),
+        });
+    }
+
+    return { records, error: null };
 };
 const addMonthsDateOnly = (dateVal, months) => {
     if (!hasNonEmptyValue(dateVal)) return null;
@@ -1015,6 +1131,17 @@ export const createApplication = async (req, res) => {
         const maDonPrefix = cleanMaHoSo || (sanitizedSoDonPrefix ? `TN_${sanitizedSoDonPrefix}` : "TN");
         const maDonDangKy = generateMaDonDangKy(maDonPrefix);
 
+        const htLichSuResult = buildLichSuThamDinhRecords(maDonDangKy, lichSuThamDinhHT, "HinhThuc");
+        if (htLichSuResult.error) {
+            await transaction.rollback();
+            return res.status(400).json({ message: htLichSuResult.error });
+        }
+        const ndLichSuResult = buildLichSuThamDinhRecords(maDonDangKy, lichSuThamDinhND, "NoiDung");
+        if (ndLichSuResult.error) {
+            await transaction.rollback();
+            return res.status(400).json({ message: ndLichSuResult.error });
+        }
+
         const cleanMaNhanHieu =
             donData.maNhanHieu !== undefined &&
             donData.maNhanHieu !== null &&
@@ -1043,6 +1170,9 @@ export const createApplication = async (req, res) => {
         } else {
             donData.maNhanHieu = cleanMaNhanHieu;
         }
+
+        // ✅ Chuẩn hóa toàn bộ các trường ngày trên DonDangKy trước khi lưu
+        sanitizeDonDateOnlyFields(donData);
 
         // ✅ Chặn lưu sai ngayCongBoDonDuKien khi chưa có kết quả thẩm định hình thức và chưa công bố đơn
         donData.ngayCongBoDonDuKien = sanitizeNgayCongBoDonDuKien(
@@ -1204,44 +1334,10 @@ export const createApplication = async (req, res) => {
         }
 
         // ✅ Tạo lịch sử thẩm định
-        const insertLichSu = async (items, loaiThamDinh) => {
-            if (Array.isArray(items)) {
-                for (const item of items) {
-                    await LichSuThamDinh.create(
-                        {
-                            maDonDangKy,
-                            loaiThamDinh,
-                            lanThamDinh: item.lanThamDinh,
-                            ngayNhanThongBaoTuChoiTD: item.ngayNhanThongBaoTuChoiTD,
-                            ketQuaThamDinh: "KhongDat",
-                            hanTraLoi: item.hanTraLoi || null,
-                            giaHan: item.giaHan || false,
-                            ngayGiaHan: item.ngayGiaHan || null,
-                            hanTraLoiGiaHan: item.hanTraLoiGiaHan || null,
-                            ngayTraLoiThongBaoTuChoi: item.ngayTraLoiThongBaoTuChoi || null,
-                            ghiChu: item.ghiChu || null,
-                            trangThaiBiNhanQuyetDinhTuChoi: item.trangThaiBiNhanQuyetDinhTuChoi || false,
-                            ngayNhanQuyetDinhTuChoi: item.ngayNhanQuyetDinhTuChoi,
-                            hanKhieuNaiCSHTT: item.hanKhieuNaiCSHTT,
-                            ngayKhieuNaiCSHTT: item.ngayKhieuNaiCSHTT,
-                            ketQuaKhieuNaiCSHTT: item.ketQuaKhieuNaiCSHTT,
-                            ngayKQ_KN_CSHTT: item.ngayKQ_KN_CSHTT,
-                            ghiChuKetQuaKNCSHTT: item.ghiChuKetQuaKNCSHTT,
-                            hanKhieuNaiBKHCN: item.hanKhieuNaiBKHCN,
-                            ngayKhieuNaiBKHCN: item.ngayKhieuNaiBKHCN,
-                            ketQuaKhieuNaiBKHCN: item.ketQuaKhieuNaiBKHCN,
-                            ngayKQ_KN_BKHCN: item.ngayKQ_KN_BKHCN,
-                            ghiChuKetQuaKNBKHCN: item.ghiChuKetQuaKNBKHCN,
-                            ngayNopYeuCauSauKN: item.ngayNopYeuCauSauKN,
-                        },
-                        { transaction }
-                    );
-                }
-            }
-        };
-
-        await insertLichSu(lichSuThamDinhHT, "HT");
-        await insertLichSu(lichSuThamDinhND, "ND");
+        const allLichSuRecords = [...htLichSuResult.records, ...ndLichSuResult.records];
+        if (allLichSuRecords.length > 0) {
+            await LichSuThamDinh.bulkCreate(allLichSuRecords, { transaction });
+        }
 
         // ✅ Cập nhật hạn xử lý, hạn trả lời
         const hanXuLy = await tinhHanXuLy(newDon, transaction);
@@ -1342,6 +1438,23 @@ export const updateApplication = async (req, res) => {
         }
         if (laDonChiDinhNghiepVu !== undefined) {
             updateData.laDonChiDinhNghiepVu = parseBoolFlag(laDonChiDinhNghiepVu);
+        }
+
+        sanitizeDonDateOnlyFields(updateData);
+
+        const htLichSuResult = Array.isArray(lichSuThamDinhHT)
+            ? buildLichSuThamDinhRecords(maDonDangKy, lichSuThamDinhHT, "HinhThuc")
+            : null;
+        if (htLichSuResult?.error) {
+            await t.rollback();
+            return res.status(400).json({ message: htLichSuResult.error });
+        }
+        const ndLichSuResult = Array.isArray(lichSuThamDinhND)
+            ? buildLichSuThamDinhRecords(maDonDangKy, lichSuThamDinhND, "NoiDung")
+            : null;
+        if (ndLichSuResult?.error) {
+            await t.rollback();
+            return res.status(400).json({ message: ndLichSuResult.error });
         }
 
         const changedFields = [];
@@ -1617,78 +1730,23 @@ export const updateApplication = async (req, res) => {
                 }, { transaction: t });
             }
         }
-        if (Array.isArray(lichSuThamDinhHT) || Array.isArray(lichSuThamDinhND)) {
+        if (htLichSuResult) {
             await LichSuThamDinh.destroy({
-                where: { maDonDangKy },
-                transaction: t
+                where: { maDonDangKy, loaiThamDinh: "HinhThuc" },
+                transaction: t,
             });
-        }
-
-        if (Array.isArray(lichSuThamDinhHT)) {
-            for (const item of lichSuThamDinhHT) {
-                await LichSuThamDinh.create({
-                    maDonDangKy,
-                    loaiThamDinh: item.loaiThamDinh,
-                    lanThamDinh: item.lanThamDinh,
-                    ngayNhanThongBaoTuChoiTD: item.ngayNhanThongBaoTuChoiTD,
-                    ketQuaThamDinh: "KhongDat",
-                    hanTraLoi: item.hanTraLoi || null,
-                    giaHan: item.giaHan || false,
-                    ngayGiaHan: item.ngayGiaHan || null,
-                    hanTraLoiGiaHan: item.hanTraLoiGiaHan || null,
-                    ghiChu: item.ghiChu || null,
-                    ngayTraLoiThongBaoTuChoi: item.ngayTraLoiThongBaoTuChoi || null,
-                    trangThaiBiNhanQuyetDinhTuChoi: item.trangThaiBiNhanQuyetDinhTuChoi || false,
-                    ngayNhanQuyetDinhTuChoi: item.ngayNhanQuyetDinhTuChoi,
-
-                    hanKhieuNaiCSHTT: item.hanKhieuNaiCSHTT,
-                    ngayKhieuNaiCSHTT: item.ngayKhieuNaiCSHTT,
-                    ketQuaKhieuNaiCSHTT: item.ketQuaKhieuNaiCSHTT,
-                    ngayKQ_KN_CSHTT: item.ngayKQ_KN_CSHTT,
-                    ghiChuKetQuaKNCSHTT: item.ghiChuKetQuaKNCSHTT,
-
-                    hanKhieuNaiBKHCN: item.hanKhieuNaiBKHCN,
-                    ngayKhieuNaiBKHCN: item.ngayKhieuNaiBKHCN,
-                    ketQuaKhieuNaiBKHCN: item.ketQuaKhieuNaiBKHCN,
-                    ngayKQ_KN_BKHCN: item.ngayKQ_KN_BKHCN,
-                    ghiChuKetQuaKNBKHCN: item.ghiChuKetQuaKNBKHCN,
-
-                    ngayNopYeuCauSauKN: item.ngayNopYeuCauSauKN
-                }, { transaction: t });
+            if (htLichSuResult.records.length > 0) {
+                await LichSuThamDinh.bulkCreate(htLichSuResult.records, { transaction: t });
             }
         }
 
-        if (Array.isArray(lichSuThamDinhND)) {
-            for (const item of lichSuThamDinhND) {
-                await LichSuThamDinh.create({
-                    maDonDangKy,
-                    loaiThamDinh: item.loaiThamDinh,
-                    lanThamDinh: item.lanThamDinh,
-                    ngayNhanThongBaoTuChoiTD: item.ngayNhanThongBaoTuChoiTD,
-                    ketQuaThamDinh: "KhongDat",
-                    hanTraLoi: item.hanTraLoi || null,
-                    giaHan: item.giaHan || false,
-                    ngayGiaHan: item.ngayGiaHan || null,
-                    hanTraLoiGiaHan: item.hanTraLoiGiaHan || null,
-                    ghiChu: item.ghiChu || null,
-                    ngayTraLoiThongBaoTuChoi: item.ngayTraLoiThongBaoTuChoi || null,
-                    trangThaiBiNhanQuyetDinhTuChoi: item.trangThaiBiNhanQuyetDinhTuChoi || false,
-                    ngayNhanQuyetDinhTuChoi: item.ngayNhanQuyetDinhTuChoi,
-
-                    hanKhieuNaiCSHTT: item.hanKhieuNaiCSHTT,
-                    ngayKhieuNaiCSHTT: item.ngayKhieuNaiCSHTT,
-                    ketQuaKhieuNaiCSHTT: item.ketQuaKhieuNaiCSHTT,
-                    ngayKQ_KN_CSHTT: item.ngayKQ_KN_CSHTT,
-                    ghiChuKetQuaKNCSHTT: item.ghiChuKetQuaKNCSHTT,
-
-                    hanKhieuNaiBKHCN: item.hanKhieuNaiBKHCN,
-                    ngayKhieuNaiBKHCN: item.ngayKhieuNaiBKHCN,
-                    ketQuaKhieuNaiBKHCN: item.ketQuaKhieuNaiBKHCN,
-                    ngayKQ_KN_BKHCN: item.ngayKQ_KN_BKHCN,
-                    ghiChuKetQuaKNBKHCN: item.ghiChuKetQuaKNBKHCN,
-
-                    ngayNopYeuCauSauKN: item.ngayNopYeuCauSauKN
-                }, { transaction: t });
+        if (ndLichSuResult) {
+            await LichSuThamDinh.destroy({
+                where: { maDonDangKy, loaiThamDinh: "NoiDung" },
+                transaction: t,
+            });
+            if (ndLichSuResult.records.length > 0) {
+                await LichSuThamDinh.bulkCreate(ndLichSuResult.records, { transaction: t });
             }
         }
         if (donSuaDoi) {
@@ -2504,14 +2562,28 @@ export const getApplicationsByGUQ = async (req, res) => {
         // Chuẩn hóa về mảng để dùng Op.in
         const idList = Array.isArray(idGUQ) ? idGUQ : [idGUQ];
 
-        const applications = await DonDangKy.findAll({
-            where: {
-                idGUQ: {
-                    [Op.in]: idList,
+        const [vnApps, khApps] = await Promise.all([
+            DonDangKy.findAll({
+                where: {
+                    idGUQ: { [Op.in]: idList },
+                    daXoa: false,
                 },
-            },
-            attributes: ["maDonDangKy", "soDon"], // chỉ lấy 2 field này
-        });
+                attributes: ["maDonDangKy", "soDon", "maHoSoVuViec"],
+                raw: true,
+            }),
+            DonDangKyNhanHieu_KH.findAll({
+                where: {
+                    idGUQ: { [Op.in]: idList },
+                },
+                attributes: ["maDonDangKy", "soDon", "maHoSoVuViec"],
+                raw: true,
+            }),
+        ]);
+
+        const applications = [
+            ...vnApps.map((app) => ({ ...app, quocGia: "VN" })),
+            ...khApps.map((app) => ({ ...app, quocGia: "KH" })),
+        ];
 
         return res.status(200).json({
             data: applications,

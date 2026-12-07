@@ -63,6 +63,14 @@ export const GiayUyQuyen = sequelize.define("GiayUyQuyen", {
         type: DataTypes.STRING,
         allowNull: true,
     },
+    nguoiKy: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    chucDanh: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "GiayUyQuyen",
