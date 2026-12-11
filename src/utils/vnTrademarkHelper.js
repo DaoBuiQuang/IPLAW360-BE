@@ -6,6 +6,7 @@ import { DonDangKy_ChuDon } from "../models/donDangKyChuDonModel.js";
 import { DonDangKy_QuyenUuTien } from "../models/donDangKyQuyenUuTienModel.js";
 import { DonDangKy_ChiTietPhi } from "../models/donDangKyChiTietPhiModel.js";
 import { DonDK_SPDV } from "../models/donDK_SPDVMolel.js";
+import { SanPham_DichVu } from "../models/sanPham_DichVuModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
 import { NhanHieu } from "../models/nhanHieuModel.js";
 import { GCN_NH } from "../models/GCN_NHModel.js";
@@ -30,11 +31,49 @@ const cleanDecimal = (v) => {
 };
 
 /**
+ * Lỗi nghiệp vụ chủ động để controller trả đúng HTTP status & thông báo sạch cho client.
+ */
+export class BusinessValidationError extends Error {
+    constructor(message, statusCode = 400) {
+        super(message);
+        this.name = "BusinessValidationError";
+        this.statusCode = statusCode;
+    }
+}
+
+/**
+ * Chuẩn hóa mã nhóm hàng hóa/dịch vụ Nice theo bảng `SanPham_DichVu` (không có số 0 đứng đầu):
+ * VD: "09" -> "9", "003" -> "3", "Nhóm 09" -> "9", "Class 35" -> "35".
+ */
+export const normalizeNiceClassCode = (raw) => {
+    if (raw === undefined || raw === null) return null;
+    let str = String(raw).trim();
+    if (!str) return null;
+
+    str = str
+        .replace(/^(?:nh[oó]m|nhom|class)\s*[:.\-]?\s*/i, "")
+        .trim();
+    if (!str) return null;
+
+    if (/^\d+$/.test(str)) {
+        return /^0+$/.test(str) ? "0" : String(parseInt(str, 10));
+    }
+
+    return str;
+};
+
+/**
  * Dual-sync DaiDienSHTT:
  * - Nếu nhận idDaiDienSHTT -> tự điền daiDienSHTT text theo tenDaiDien.
  * - Nếu chỉ nhận daiDienSHTT text -> tìm bản ghi khớp (hoặc IPAC mặc định nếu chứa IPAC), nếu chưa có thì tạo mới (laMacDinh = false).
  */
-export const resolveDaiDienSHTT = async ({ idDaiDienSHTT, daiDienSHTT, maQuocGia = "VN", transaction = null } = {}) => {
+export const resolveDaiDienSHTT = async ({
+    idDaiDienSHTT,
+    daiDienSHTT,
+    maQuocGia = "VN",
+    strictIdCheck = false,
+    transaction = null,
+} = {}) => {
     const cleanId = cleanInt(idDaiDienSHTT);
     const cleanText = cleanStr(daiDienSHTT);
 
@@ -49,6 +88,12 @@ export const resolveDaiDienSHTT = async ({ idDaiDienSHTT, daiDienSHTT, maQuocGia
                 daiDienSHTT: record.tenDaiDien,
                 daiDienRecord: record,
             };
+        }
+        if (strictIdCheck) {
+            throw new BusinessValidationError(
+                `Tổ chức đại diện SHCN (id=${cleanId}) không tồn tại hoặc đã bị xóa.`,
+                400
+            );
         }
     }
 
@@ -347,7 +392,17 @@ export const syncDonDangKyChuDon = async ({
             return (cleanInt(a.thuTu) ?? 999) - (cleanInt(b.thuTu) ?? 999);
         });
 
-        let primaryIdKhachHang = cleanInt(idKhachHang);
+        let primaryIdKhachHang = null;
+        if (cleanInt(idKhachHang)) {
+            const existingPrimaryKh = await KhachHangCuoi.findByPk(cleanInt(idKhachHang), {
+                attributes: ["id"],
+                transaction,
+            });
+            if (existingPrimaryKh) {
+                primaryIdKhachHang = existingPrimaryKh.id;
+            }
+        }
+
         const rows = [];
 
         for (let i = 0; i < sorted.length; i++) {
@@ -358,13 +413,14 @@ export const syncDonDangKyChuDon = async ({
                 khSnapshot = await KhachHangCuoi.findByPk(itemKhId, { transaction });
             }
 
-            if (i === 0 && itemKhId) {
-                primaryIdKhachHang = itemKhId;
+            const validKhId = khSnapshot ? khSnapshot.id : null;
+            if (i === 0 && validKhId) {
+                primaryIdKhachHang = validKhId;
             }
 
             rows.push({
                 maDonDangKy,
-                idKhachHang: itemKhId,
+                idKhachHang: validKhId,
                 thuTu: i + 1,
                 laChuDonChinh: i === 0,
                 tenChuDonTrenDon: cleanStr(item.tenChuDonTrenDon) ?? khSnapshot?.tenKhachHang ?? null,
@@ -451,7 +507,7 @@ export const syncDonDKSPDV = async ({
     if (Array.isArray(spdvDetails)) {
         for (const item of spdvDetails) {
             if (!item || typeof item !== "object") continue;
-            const maSPDV = cleanStr(item.maSPDV);
+            const maSPDV = normalizeNiceClassCode(item.maSPDV);
             if (!maSPDV) continue;
             itemsMap.set(maSPDV, {
                 maDonDangKy,
@@ -464,7 +520,7 @@ export const syncDonDKSPDV = async ({
         }
     } else if (Array.isArray(maSPDVList)) {
         for (const rawCode of maSPDVList) {
-            const maSPDV = cleanStr(rawCode);
+            const maSPDV = normalizeNiceClassCode(rawCode);
             if (!maSPDV) continue;
             itemsMap.set(maSPDV, {
                 maDonDangKy,
@@ -477,6 +533,24 @@ export const syncDonDKSPDV = async ({
         }
     } else {
         return;
+    }
+
+    if (itemsMap.size > 0) {
+        const candidateCodes = [...itemsMap.keys()];
+        const validRows = await SanPham_DichVu.findAll({
+            where: { maSPDV: { [Op.in]: candidateCodes } },
+            attributes: ["maSPDV"],
+            raw: true,
+            transaction,
+        });
+        const validSet = new Set(validRows.map((r) => String(r.maSPDV).trim()));
+        const invalidCodes = candidateCodes.filter((code) => !validSet.has(code));
+        if (invalidCodes.length > 0) {
+            throw new BusinessValidationError(
+                `Mã nhóm hàng hóa/dịch vụ không tồn tại trong danh mục: ${invalidCodes.join(", ")}. Vui lòng kiểm tra lại dòng dữ liệu trước khi phê duyệt.`,
+                400
+            );
+        }
     }
 
     if (replaceAll) {
