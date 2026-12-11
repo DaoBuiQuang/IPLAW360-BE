@@ -29,6 +29,27 @@ export const TaiLieu = sequelize.define("TaiLieu", {
         type: DataTypes.STRING,
         allowNull: true,
     },
+    maLoaiTaiLieu: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+    },
+    loaiBanNop: {
+        type: DataTypes.STRING(30),
+        allowNull: true,
+        comment: "BAN_GOC | BAN_SAO | NOP_SAU | CHUA_NOP",
+    },
+    soTrang: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    hanNopBanGoc: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayNopBanGoc: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "TaiLieu",

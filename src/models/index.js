@@ -84,6 +84,13 @@ import { TraineeApprovalRequest } from "./traineeApprovalRequestModel.js";
 import { PhanDoiGCN_NH_KH } from "./KH/phanDoiGCN_KHModel.js";
 import { DonCQSH_GCN_KH } from "./KH_ChuyenQuyenSH/donCQSH_GCN_KHModel.js";
 import { HopDongLiXang_GCN_KH } from "./KH/hopDongLiXang_GCN_KHModel.js";
+import { DaiDienSHTT } from "./daiDienSHTTModel.js";
+import { DonDangKy_ChuDon } from "./donDangKyChuDonModel.js";
+import { DonDangKy_QuyenUuTien } from "./donDangKyQuyenUuTienModel.js";
+import { DonDangKy_ChiTietPhi } from "./donDangKyChiTietPhiModel.js";
+import { AutoFillImportBatch } from "./autoFillImportBatchModel.js";
+import { AutoFillImportItem } from "./autoFillImportItemModel.js";
+import { AutoFillAuditLog } from "./autoFillAuditLogModel.js";
 
 Auth.belongsTo(NhanSu, {
     foreignKey: 'maNhanSu',
@@ -889,6 +896,104 @@ HopDongLiXang_GCN_KH.belongsTo(GCN_NH_KH, {
     onDelete: "CASCADE",
 });
 
+// ========= Quan hệ Phase 1: DaiDienSHTT, Đồng chủ đơn, Quyền ưu tiên, Chi tiết phí, AutoFill =========
+DonDangKy.belongsTo(DaiDienSHTT, {
+    foreignKey: "idDaiDienSHTT",
+    targetKey: "id",
+    as: "daiDienSHTTInfo",
+});
+DaiDienSHTT.hasMany(DonDangKy, {
+    foreignKey: "idDaiDienSHTT",
+    sourceKey: "id",
+    as: "donDangKys",
+});
+
+GCN_NH.belongsTo(DaiDienSHTT, {
+    foreignKey: "idDaiDienSHTT",
+    targetKey: "id",
+    as: "daiDienSHTTInfo",
+});
+DaiDienSHTT.hasMany(GCN_NH, {
+    foreignKey: "idDaiDienSHTT",
+    sourceKey: "id",
+    as: "gcnNhs",
+});
+
+DonDangKy.hasMany(DonDangKy_ChuDon, {
+    foreignKey: "maDonDangKy",
+    sourceKey: "maDonDangKy",
+    as: "dongChuDon",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+DonDangKy_ChuDon.belongsTo(DonDangKy, {
+    foreignKey: "maDonDangKy",
+    targetKey: "maDonDangKy",
+    as: "donDangKy",
+});
+DonDangKy_ChuDon.belongsTo(KhachHangCuoi, {
+    foreignKey: "idKhachHang",
+    targetKey: "id",
+    as: "khachHang",
+});
+KhachHangCuoi.hasMany(DonDangKy_ChuDon, {
+    foreignKey: "idKhachHang",
+    sourceKey: "id",
+    as: "donDangKyChuDons",
+});
+
+DonDangKy.hasMany(DonDangKy_QuyenUuTien, {
+    foreignKey: "maDonDangKy",
+    sourceKey: "maDonDangKy",
+    as: "quyenUuTiens",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+DonDangKy_QuyenUuTien.belongsTo(DonDangKy, {
+    foreignKey: "maDonDangKy",
+    targetKey: "maDonDangKy",
+    as: "donDangKy",
+});
+
+DonDangKy.hasMany(DonDangKy_ChiTietPhi, {
+    foreignKey: "maDonDangKy",
+    sourceKey: "maDonDangKy",
+    as: "chiTietPhis",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+DonDangKy_ChiTietPhi.belongsTo(DonDangKy, {
+    foreignKey: "maDonDangKy",
+    targetKey: "maDonDangKy",
+    as: "donDangKy",
+});
+
+AutoFillImportBatch.hasMany(AutoFillImportItem, {
+    foreignKey: "idBatch",
+    sourceKey: "id",
+    as: "items",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+AutoFillImportItem.belongsTo(AutoFillImportBatch, {
+    foreignKey: "idBatch",
+    targetKey: "id",
+    as: "batch",
+});
+
+AutoFillImportBatch.hasMany(AutoFillAuditLog, {
+    foreignKey: "batchId",
+    sourceKey: "id",
+    as: "auditLogs",
+    onDelete: "CASCADE",
+    hooks: true,
+});
+AutoFillAuditLog.belongsTo(AutoFillImportBatch, {
+    foreignKey: "batchId",
+    targetKey: "id",
+    as: "batch",
+});
+
 export {
     sequelize,
     NganhNghe,
@@ -954,4 +1059,11 @@ export {
     PhanDoiGCN_NH_KH,
     DonCQSH_GCN_KH,
     HopDongLiXang_GCN_KH,
+    DaiDienSHTT,
+    DonDangKy_ChuDon,
+    DonDangKy_QuyenUuTien,
+    DonDangKy_ChiTietPhi,
+    AutoFillImportBatch,
+    AutoFillImportItem,
+    AutoFillAuditLog,
 };

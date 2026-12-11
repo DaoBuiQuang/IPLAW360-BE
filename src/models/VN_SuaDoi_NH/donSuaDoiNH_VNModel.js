@@ -30,6 +30,10 @@ export const DonSuaDoi_NH_VN = sequelize.define("DonSuaDoi_NH_VN", {
         type: DataTypes.STRING,
         allowNull: true,
     },
+    maHoSoTTHC: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
     ngayYeuCau: {
         type: DataTypes.DATEONLY,
         allowNull: true,

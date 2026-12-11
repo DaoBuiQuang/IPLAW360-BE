@@ -111,6 +111,57 @@ export const LichSuThamDinh = sequelize.define("LichSuThamDinh", {
         type: DataTypes.DATEONLY,
         allowNull: true,
     },
+    soCongVan: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        comment: "Số công văn thông báo của Cục SHTT (chống trùng khi import lại)",
+    },
+    ngayCongVan: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+        comment: "Ngày ký công văn trên văn bản Cục",
+    },
+    soQuyetDinhTuChoi: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    ngayQuyetDinhTuChoi: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    loaiThongBao: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        comment: "THONG_BAO_HINH_THUC | TU_CHOI_NOI_DUNG | QUYET_DINH_TU_CHOI | KHAC",
+    },
+    lyDoTuChoi: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    noiDungTomTat: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    tenFileCongVan: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    linkFileCongVan: {
+        type: DataTypes.STRING(500),
+        allowNull: true,
+    },
+    soCongVanTraLoi: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    tenFileTraLoi: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    linkFileTraLoi: {
+        type: DataTypes.STRING(500),
+        allowNull: true,
+    },
 }, {
     timestamps: true,
     tableName: "LichSuThamDinh",

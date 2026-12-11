@@ -1,0 +1,636 @@
+import dayjs from "dayjs";
+import { Op } from "sequelize";
+import { DaiDienSHTT } from "../models/daiDienSHTTModel.js";
+import { DonDangKy } from "../models/donDangKyModel.js";
+import { DonDangKy_ChuDon } from "../models/donDangKyChuDonModel.js";
+import { DonDangKy_QuyenUuTien } from "../models/donDangKyQuyenUuTienModel.js";
+import { DonDangKy_ChiTietPhi } from "../models/donDangKyChiTietPhiModel.js";
+import { DonDK_SPDV } from "../models/donDK_SPDVMolel.js";
+import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
+import { NhanHieu } from "../models/nhanHieuModel.js";
+import { GCN_NH } from "../models/GCN_NHModel.js";
+import { isBrandImageRefPresent, saveBase64ToCategory } from "./fileStorageHelper.js";
+
+const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== "";
+const cleanStr = (v) => (hasVal(v) ? String(v).trim() : null);
+const cleanInt = (v) => {
+    if (!hasVal(v)) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+};
+const cleanDate = (v) => {
+    if (!hasVal(v)) return null;
+    const d = dayjs(v);
+    return d.isValid() ? d.format("YYYY-MM-DD") : null;
+};
+const cleanDecimal = (v) => {
+    if (!hasVal(v)) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+};
+
+/**
+ * Dual-sync DaiDienSHTT:
+ * - Nếu nhận idDaiDienSHTT -> tự điền daiDienSHTT text theo tenDaiDien.
+ * - Nếu chỉ nhận daiDienSHTT text -> tìm bản ghi khớp (hoặc IPAC mặc định nếu chứa IPAC), nếu chưa có thì tạo mới (laMacDinh = false).
+ */
+export const resolveDaiDienSHTT = async ({ idDaiDienSHTT, daiDienSHTT, maQuocGia = "VN", transaction = null } = {}) => {
+    const cleanId = cleanInt(idDaiDienSHTT);
+    const cleanText = cleanStr(daiDienSHTT);
+
+    if (cleanId) {
+        const record = await DaiDienSHTT.findOne({
+            where: { id: cleanId, daXoa: false },
+            transaction,
+        });
+        if (record) {
+            return {
+                idDaiDienSHTT: record.id,
+                daiDienSHTT: record.tenDaiDien,
+                daiDienRecord: record,
+            };
+        }
+    }
+
+    if (cleanText) {
+        // Khớp chính xác theo tên hoặc mã số đại diện
+        let record = await DaiDienSHTT.findOne({
+            where: {
+                daXoa: false,
+                [Op.or]: [
+                    { tenDaiDien: cleanText },
+                    { maSoDaiDien: cleanText },
+                ],
+            },
+            transaction,
+        });
+
+        if (!record && cleanText.toUpperCase().includes("IPAC")) {
+            record = await DaiDienSHTT.findOne({
+                where: { daXoa: false, laMacDinh: true, maQuocGia },
+                transaction,
+            });
+        }
+
+        if (!record) {
+            record = await DaiDienSHTT.create(
+                {
+                    tenDaiDien: cleanText,
+                    maQuocGia,
+                    laMacDinh: false,
+                },
+                { transaction }
+            );
+        }
+
+        return {
+            idDaiDienSHTT: record.id,
+            daiDienSHTT: record.tenDaiDien,
+            daiDienRecord: record,
+        };
+    }
+
+    return {
+        idDaiDienSHTT: idDaiDienSHTT === null ? null : undefined,
+        daiDienSHTT: daiDienSHTT === null ? null : undefined,
+        daiDienRecord: null,
+    };
+};
+
+/**
+ * Chuẩn hóa nghiệp vụ Giấy ủy quyền (GUQ):
+ * - Nếu trangThaiBanGocGUQ === 'BAN_SAO_NOP_GOC_SAU' -> cho phép giayUyQuyenGoc = false và maUyQuyen = null (không lỗi 400).
+ * - Nếu có ngayNopDon và chưa có hanNopBanGocGUQ -> tự tính hanNopBanGocGUQ = ngayNopDon + 1 tháng.
+ */
+export const normalizeGUQFields = ({
+    giayUyQuyenGoc,
+    maUyQuyen,
+    trangThaiBanGocGUQ,
+    hanNopBanGocGUQ,
+    ngayNopBanGocGUQ,
+    ngayNopDon,
+    isRelaxedIPACMode = false,
+} = {}) => {
+    const cleanStatus = cleanStr(trangThaiBanGocGUQ);
+    const cleanMaUQ = cleanStr(maUyQuyen);
+    const cleanNgayNopDon = cleanDate(ngayNopDon);
+    let cleanHanNop = cleanDate(hanNopBanGocGUQ);
+    const cleanNgayNopGoc = cleanDate(ngayNopBanGocGUQ);
+
+    let boolGUQGoc = undefined;
+    if (giayUyQuyenGoc === true || giayUyQuyenGoc === "true" || giayUyQuyenGoc === 1 || giayUyQuyenGoc === "1") {
+        boolGUQGoc = true;
+    } else if (giayUyQuyenGoc === false || giayUyQuyenGoc === "false" || giayUyQuyenGoc === 0 || giayUyQuyenGoc === "0") {
+        boolGUQGoc = false;
+    } else if (giayUyQuyenGoc === null) {
+        boolGUQGoc = null;
+    }
+
+    let resolvedStatus = cleanStatus;
+    if (!resolvedStatus) {
+        if (boolGUQGoc === true) resolvedStatus = "BAN_GOC_KEM_THEO";
+        else if (boolGUQGoc === false && cleanMaUQ) resolvedStatus = "BAN_GOC_THEO_DON_KHAC";
+    }
+
+    if (resolvedStatus === "BAN_SAO_NOP_GOC_SAU") {
+        if (boolGUQGoc === undefined) boolGUQGoc = false;
+        if (!cleanHanNop && cleanNgayNopDon) {
+            cleanHanNop = dayjs(cleanNgayNopDon).add(1, "month").format("YYYY-MM-DD");
+        }
+        return {
+            ok: true,
+            giayUyQuyenGoc: boolGUQGoc ?? false,
+            maUyQuyen: cleanMaUQ,
+            trangThaiBanGocGUQ: resolvedStatus,
+            hanNopBanGocGUQ: cleanHanNop,
+            ngayNopBanGocGUQ: cleanNgayNopGoc,
+        };
+    }
+
+    if (resolvedStatus === "DA_NOP_BO_SUNG_GOC" || resolvedStatus === "KHONG_CO") {
+        return {
+            ok: true,
+            giayUyQuyenGoc: boolGUQGoc,
+            maUyQuyen: cleanMaUQ,
+            trangThaiBanGocGUQ: resolvedStatus,
+            hanNopBanGocGUQ: cleanHanNop,
+            ngayNopBanGocGUQ: cleanNgayNopGoc,
+        };
+    }
+
+    if (boolGUQGoc === false && !cleanMaUQ && !isRelaxedIPACMode) {
+        return {
+            ok: false,
+            message: "Vui lòng nhập số đơn có giấy ủy quyền gốc hoặc chọn trạng thái nộp bản gốc sau (BAN_SAO_NOP_GOC_SAU).",
+        };
+    }
+
+    if (boolGUQGoc === true) {
+        return {
+            ok: true,
+            giayUyQuyenGoc: true,
+            maUyQuyen: null,
+            trangThaiBanGocGUQ: resolvedStatus || "BAN_GOC_KEM_THEO",
+            hanNopBanGocGUQ: cleanHanNop,
+            ngayNopBanGocGUQ: cleanNgayNopGoc,
+        };
+    }
+
+    return {
+        ok: true,
+        giayUyQuyenGoc: boolGUQGoc,
+        maUyQuyen: cleanMaUQ,
+        trangThaiBanGocGUQ: resolvedStatus,
+        hanNopBanGocGUQ: cleanHanNop,
+        ngayNopBanGocGUQ: cleanNgayNopGoc,
+    };
+};
+
+/**
+ * Bảo vệ NhanHieu dùng chung & hỗ trợ nhãn thuần hình (laNhanHinhThuanTuy = true):
+ * - Chuyển Base64 linkAnh sang file `uploads/brands/<uuid>.<ext>`.
+ * - Khi update nếu maNhanHieu đang được > 1 đơn hoặc GCN tham chiếu và nội dung thay đổi -> clone bản ghi NhanHieu mới thay vì ghi đè.
+ */
+export const safeUpsertNhanHieuForDon = async ({
+    existingMaNhanHieu = null,
+    nhanHieuInput = null,
+    isUpdate = false,
+    isRelaxedIPACMode = false,
+    transaction = null,
+} = {}) => {
+    const input = nhanHieuInput && typeof nhanHieuInput === "object" ? nhanHieuInput : null;
+    const rawTen = input?.tenNhanHieu !== undefined ? cleanStr(input.tenNhanHieu) : undefined;
+    const rawPhanChu = input?.phanChuNhanHieu !== undefined ? cleanStr(input.phanChuNhanHieu) : undefined;
+    const rawMoTa = input?.moTa !== undefined ? cleanStr(input.moTa) : undefined;
+    const isPureImage =
+        input?.laNhanHinhThuanTuy === true ||
+        input?.laNhanHinhThuanTuy === "true" ||
+        input?.laNhanHinhThuanTuy === 1 ||
+        input?.laNhanHinhThuanTuy === "1";
+
+    let resolvedLinkAnh = undefined;
+    if (input && input.linkAnh !== undefined) {
+        resolvedLinkAnh = saveBase64ToCategory(input.linkAnh, {
+            category: "brands",
+            imagesOnly: true,
+        });
+    }
+
+    if (!existingMaNhanHieu) {
+        if (!input) {
+            if (isRelaxedIPACMode) return { ok: true, maNhanHieu: null };
+            return { ok: false, message: "Vui lòng điền tên nhãn hiệu" };
+        }
+
+        const effectiveTen = rawTen ?? rawPhanChu ?? (isPureImage ? "" : null);
+        const hasImage = isBrandImageRefPresent(resolvedLinkAnh);
+
+        if (!hasVal(effectiveTen) && !(isPureImage && hasImage)) {
+            if (isRelaxedIPACMode) return { ok: true, maNhanHieu: null };
+            return { ok: false, message: "Vui lòng điền tên nhãn hiệu hoặc đính kèm hình mẫu cho nhãn thuần hình" };
+        }
+
+        const created = await NhanHieu.create(
+            {
+                tenNhanHieu: effectiveTen ?? "",
+                phanChuNhanHieu: rawPhanChu ?? (hasVal(effectiveTen) ? effectiveTen : null),
+                laNhanHinhThuanTuy: Boolean(isPureImage),
+                moTa: rawMoTa ?? null,
+                linkAnh: resolvedLinkAnh ?? null,
+            },
+            { transaction }
+        );
+        return { ok: true, maNhanHieu: created.maNhanHieu, nhanHieu: created };
+    }
+
+    if (!input) {
+        return { ok: true, maNhanHieu: existingMaNhanHieu };
+    }
+
+    const current = await NhanHieu.findByPk(existingMaNhanHieu, { transaction });
+    if (!current) {
+        return { ok: true, maNhanHieu: existingMaNhanHieu };
+    }
+
+    const nextTen = rawTen !== undefined ? rawTen : current.tenNhanHieu;
+    const nextPhanChu = rawPhanChu !== undefined ? rawPhanChu : current.phanChuNhanHieu;
+    const nextPureImage = input.laNhanHinhThuanTuy !== undefined ? Boolean(isPureImage) : Boolean(current.laNhanHinhThuanTuy);
+    const nextMoTa = rawMoTa !== undefined ? rawMoTa : current.moTa;
+    const nextLinkAnh = resolvedLinkAnh !== undefined ? resolvedLinkAnh : current.linkAnh;
+
+    const isChanged =
+        (rawTen !== undefined && (nextTen || "") !== (current.tenNhanHieu || "")) ||
+        (rawPhanChu !== undefined && (nextPhanChu || "") !== (current.phanChuNhanHieu || "")) ||
+        (input.laNhanHinhThuanTuy !== undefined && nextPureImage !== Boolean(current.laNhanHinhThuanTuy)) ||
+        (rawMoTa !== undefined && (nextMoTa || "") !== (current.moTa || "")) ||
+        (resolvedLinkAnh !== undefined && (nextLinkAnh || "") !== (current.linkAnh || ""));
+
+    if (!isChanged) {
+        return { ok: true, maNhanHieu: current.maNhanHieu, nhanHieu: current };
+    }
+
+    if (isUpdate) {
+        const [donCount, gcnCount] = await Promise.all([
+            DonDangKy.count({ where: { maNhanHieu: current.maNhanHieu }, transaction }),
+            GCN_NH.count({ where: { maNhanHieu: current.maNhanHieu }, transaction }),
+        ]);
+
+        if (donCount + gcnCount > 1) {
+            const cloned = await NhanHieu.create(
+                {
+                    tenNhanHieu: nextTen ?? "",
+                    phanChuNhanHieu: nextPhanChu ?? (hasVal(nextTen) ? nextTen : null),
+                    laNhanHinhThuanTuy: nextPureImage,
+                    moTa: nextMoTa ?? null,
+                    linkAnh: nextLinkAnh ?? null,
+                    isAutoImport: Boolean(current.isAutoImport),
+                },
+                { transaction }
+            );
+            return { ok: true, maNhanHieu: cloned.maNhanHieu, nhanHieu: cloned, clonedFromShared: true };
+        }
+    }
+
+    current.tenNhanHieu = nextTen ?? "";
+    current.phanChuNhanHieu = nextPhanChu ?? (hasVal(nextTen) ? nextTen : null);
+    current.laNhanHinhThuanTuy = nextPureImage;
+    current.moTa = nextMoTa;
+    current.linkAnh = nextLinkAnh;
+    await current.save({ transaction });
+
+    return { ok: true, maNhanHieu: current.maNhanHieu, nhanHieu: current };
+};
+
+/**
+ * Đồng bộ 2 chiều bảng `DonDangKy_ChuDon` và `DonDangKyNhanHieu.idKhachHang`:
+ * - Nếu nhận `dongChuDon` (mảng): chuẩn hóa `thuTu` (1..n), đồng bộ `idKhachHang` của chủ đơn chính (thuTu=1) về cho đơn.
+ * - Nếu không nhận `dongChuDon` nhưng có `idKhachHang`: tự đồng bộ bản ghi `thuTu = 1, laChuDonChinh = true` từ `KhachHangCuoi`.
+ */
+export const syncDonDangKyChuDon = async ({
+    maDonDangKy,
+    idKhachHang = undefined,
+    dongChuDon = undefined,
+    transaction = null,
+} = {}) => {
+    if (Array.isArray(dongChuDon)) {
+        await DonDangKy_ChuDon.destroy({ where: { maDonDangKy }, transaction });
+        const validItems = dongChuDon.filter((item) => item && typeof item === "object");
+
+        if (validItems.length === 0) {
+            if (idKhachHang) {
+                const kh = await KhachHangCuoi.findByPk(idKhachHang, { transaction });
+                if (kh) {
+                    await DonDangKy_ChuDon.create(
+                        {
+                            maDonDangKy,
+                            idKhachHang: kh.id,
+                            thuTu: 1,
+                            laChuDonChinh: true,
+                            tenChuDonTrenDon: kh.tenKhachHang,
+                            diaChiTrenDon: kh.diaChi,
+                            maQuocGiaTrenDon: kh.maQuocGia,
+                            maQuocTichTrenDon: kh.maQuocTich,
+                            loaiChuDon: kh.loaiKhachHang,
+                            maSoThueTrenDon: kh.maSoThue,
+                        },
+                        { transaction }
+                    );
+                }
+            }
+            return idKhachHang ?? null;
+        }
+
+        // Đưa chủ đơn chính (hoặc phần tử đầu) lên thuTu = 1
+        const sorted = [...validItems].sort((a, b) => {
+            if (a.laChuDonChinh && !b.laChuDonChinh) return -1;
+            if (!a.laChuDonChinh && b.laChuDonChinh) return 1;
+            return (cleanInt(a.thuTu) ?? 999) - (cleanInt(b.thuTu) ?? 999);
+        });
+
+        let primaryIdKhachHang = cleanInt(idKhachHang);
+        const rows = [];
+
+        for (let i = 0; i < sorted.length; i++) {
+            const item = sorted[i];
+            const itemKhId = cleanInt(item.idKhachHang) ?? (i === 0 ? primaryIdKhachHang : null);
+            let khSnapshot = null;
+            if (itemKhId) {
+                khSnapshot = await KhachHangCuoi.findByPk(itemKhId, { transaction });
+            }
+
+            if (i === 0 && itemKhId) {
+                primaryIdKhachHang = itemKhId;
+            }
+
+            rows.push({
+                maDonDangKy,
+                idKhachHang: itemKhId,
+                thuTu: i + 1,
+                laChuDonChinh: i === 0,
+                tenChuDonTrenDon: cleanStr(item.tenChuDonTrenDon) ?? khSnapshot?.tenKhachHang ?? null,
+                diaChiTrenDon: cleanStr(item.diaChiTrenDon) ?? khSnapshot?.diaChi ?? null,
+                maQuocGiaTrenDon: cleanStr(item.maQuocGiaTrenDon) ?? khSnapshot?.maQuocGia ?? null,
+                maQuocTichTrenDon: cleanStr(item.maQuocTichTrenDon) ?? khSnapshot?.maQuocTich ?? null,
+                loaiChuDon: cleanStr(item.loaiChuDon) ?? khSnapshot?.loaiKhachHang ?? null,
+                maSoThueTrenDon: cleanStr(item.maSoThueTrenDon) ?? khSnapshot?.maSoThue ?? null,
+            });
+        }
+
+        await DonDangKy_ChuDon.bulkCreate(rows, { transaction });
+        return primaryIdKhachHang;
+    }
+
+    // Trường hợp FE cũ chỉ truyền idKhachHang
+    if (idKhachHang !== undefined) {
+        const cleanKhId = cleanInt(idKhachHang);
+        const existingPrimary = await DonDangKy_ChuDon.findOne({
+            where: { maDonDangKy, thuTu: 1 },
+            transaction,
+        });
+
+        if (!cleanKhId) {
+            if (existingPrimary && !existingPrimary.tenChuDonTrenDon) {
+                await existingPrimary.destroy({ transaction });
+            }
+            return null;
+        }
+
+        const kh = await KhachHangCuoi.findByPk(cleanKhId, { transaction });
+        if (!kh) return cleanKhId;
+
+        if (existingPrimary) {
+            await existingPrimary.update(
+                {
+                    idKhachHang: kh.id,
+                    laChuDonChinh: true,
+                    tenChuDonTrenDon: existingPrimary.tenChuDonTrenDon || kh.tenKhachHang,
+                    diaChiTrenDon: existingPrimary.diaChiTrenDon || kh.diaChi,
+                    maQuocGiaTrenDon: existingPrimary.maQuocGiaTrenDon || kh.maQuocGia,
+                    maQuocTichTrenDon: existingPrimary.maQuocTichTrenDon || kh.maQuocTich,
+                    loaiChuDon: existingPrimary.loaiChuDon || kh.loaiKhachHang,
+                    maSoThueTrenDon: existingPrimary.maSoThueTrenDon || kh.maSoThue,
+                },
+                { transaction }
+            );
+        } else {
+            await DonDangKy_ChuDon.create(
+                {
+                    maDonDangKy,
+                    idKhachHang: kh.id,
+                    thuTu: 1,
+                    laChuDonChinh: true,
+                    tenChuDonTrenDon: kh.tenKhachHang,
+                    diaChiTrenDon: kh.diaChi,
+                    maQuocGiaTrenDon: kh.maQuocGia,
+                    maQuocTichTrenDon: kh.maQuocTich,
+                    loaiChuDon: kh.loaiKhachHang,
+                    maSoThueTrenDon: kh.maSoThue,
+                },
+                { transaction }
+            );
+        }
+        return cleanKhId;
+    }
+
+    return undefined;
+};
+
+/**
+ * Đồng bộ DonDK_SPDV hỗ trợ cả maSPDVList (cũ) và spdvDetails (mới).
+ */
+export const syncDonDKSPDV = async ({
+    maDonDangKy,
+    maSPDVList = undefined,
+    spdvDetails = undefined,
+    isAutoImport = false,
+    replaceAll = true,
+    transaction = null,
+} = {}) => {
+    const itemsMap = new Map();
+
+    if (Array.isArray(spdvDetails)) {
+        for (const item of spdvDetails) {
+            if (!item || typeof item !== "object") continue;
+            const maSPDV = cleanStr(item.maSPDV);
+            if (!maSPDV) continue;
+            itemsMap.set(maSPDV, {
+                maDonDangKy,
+                maSPDV,
+                danhMucChiTietSPDV: cleanStr(item.danhMucChiTietSPDV),
+                danhMucSPDV_EN: cleanStr(item.danhMucSPDV_EN),
+                soLuongSPDV: cleanInt(item.soLuongSPDV),
+                isAutoImport: Boolean(isAutoImport),
+            });
+        }
+    } else if (Array.isArray(maSPDVList)) {
+        for (const rawCode of maSPDVList) {
+            const maSPDV = cleanStr(rawCode);
+            if (!maSPDV) continue;
+            itemsMap.set(maSPDV, {
+                maDonDangKy,
+                maSPDV,
+                danhMucChiTietSPDV: null,
+                danhMucSPDV_EN: null,
+                soLuongSPDV: null,
+                isAutoImport: Boolean(isAutoImport),
+            });
+        }
+    } else {
+        return;
+    }
+
+    if (replaceAll) {
+        await DonDK_SPDV.destroy({ where: { maDonDangKy }, transaction });
+        const rows = [...itemsMap.values()];
+        if (rows.length > 0) {
+            await DonDK_SPDV.bulkCreate(rows, { transaction });
+        }
+        return;
+    }
+
+    // Chế độ bổ sung/cập nhật chọn lọc (dùng cho AutoFill)
+    for (const row of itemsMap.values()) {
+        const existing = await DonDK_SPDV.findOne({
+            where: { maDonDangKy, maSPDV: row.maSPDV },
+            transaction,
+        });
+        if (existing) {
+            await existing.update(
+                {
+                    ...(row.danhMucChiTietSPDV !== null ? { danhMucChiTietSPDV: row.danhMucChiTietSPDV } : {}),
+                    ...(row.danhMucSPDV_EN !== null ? { danhMucSPDV_EN: row.danhMucSPDV_EN } : {}),
+                    ...(row.soLuongSPDV !== null ? { soLuongSPDV: row.soLuongSPDV } : {}),
+                },
+                { transaction }
+            );
+        } else {
+            await DonDK_SPDV.create(row, { transaction });
+        }
+    }
+};
+
+export const syncDonDangKyQuyenUuTien = async ({
+    maDonDangKy,
+    quyenUuTiens = undefined,
+    transaction = null,
+} = {}) => {
+    if (!Array.isArray(quyenUuTiens)) return undefined;
+
+    await DonDangKy_QuyenUuTien.destroy({ where: { maDonDangKy }, transaction });
+    const rows = [];
+    for (let i = 0; i < quyenUuTiens.length; i++) {
+        const item = quyenUuTiens[i];
+        if (!item || typeof item !== "object") continue;
+        const soDonUuTien = cleanStr(item.soDonUuTien);
+        if (!soDonUuTien) continue;
+        rows.push({
+            maDonDangKy,
+            thuTu: cleanInt(item.thuTu) ?? (i + 1),
+            soDonUuTien,
+            ngayUuTien: cleanDate(item.ngayUuTien),
+            maQuocGiaUuTien: cleanStr(item.maQuocGiaUuTien),
+            coSoUuTien: cleanStr(item.coSoUuTien),
+            hanNopTaiLieuUuTien: cleanDate(item.hanNopTaiLieuUuTien),
+            daNopTaiLieuUuTien: Boolean(
+                item.daNopTaiLieuUuTien === true ||
+                item.daNopTaiLieuUuTien === "true" ||
+                item.daNopTaiLieuUuTien === 1
+            ),
+            ngayNopTaiLieuUuTien: cleanDate(item.ngayNopTaiLieuUuTien),
+            ghiChu: cleanStr(item.ghiChu),
+        });
+    }
+
+    if (rows.length > 0) {
+        await DonDangKy_QuyenUuTien.bulkCreate(rows, { transaction });
+    }
+    return rows.length > 0;
+};
+
+export const syncDonDangKyChiTietPhi = async ({
+    maDonDangKy,
+    chiTietPhis = undefined,
+    transaction = null,
+} = {}) => {
+    if (!Array.isArray(chiTietPhis)) return;
+
+    await DonDangKy_ChiTietPhi.destroy({ where: { maDonDangKy }, transaction });
+    const rows = [];
+    for (const item of chiTietPhis) {
+        if (!item || typeof item !== "object") continue;
+        const tenKhoanPhi = cleanStr(item.tenKhoanPhi);
+        if (!tenKhoanPhi) continue;
+        rows.push({
+            maDonDangKy,
+            giaiDoanPhi: cleanStr(item.giaiDoanPhi) || "NOP_DON",
+            loaiPhi: cleanStr(item.loaiPhi),
+            tenKhoanPhi,
+            donViTinh: cleanStr(item.donViTinh),
+            soLuong: cleanInt(item.soLuong) ?? 1,
+            mucThu: cleanDecimal(item.mucThu),
+            soTien: cleanDecimal(item.soTien) ?? 0,
+            loaiTienTe: cleanStr(item.loaiTienTe) || "VND",
+            nguonDuLieu: cleanStr(item.nguonDuLieu),
+        });
+    }
+
+    if (rows.length > 0) {
+        await DonDangKy_ChiTietPhi.bulkCreate(rows, { transaction });
+    }
+};
+
+/**
+ * Tạo payload kế thừa đầy đủ thông tin nhãn hiệu/đại diện/SPDV/ưu tiên từ DonDangKy sang GCN_NH.
+ */
+export const buildGCNInheritedPayloadFromDon = async (don, { transaction = null } = {}) => {
+    if (!don) return {};
+
+    const [spdvRows, qutRows] = await Promise.all([
+        DonDK_SPDV.findAll({
+            where: { maDonDangKy: don.maDonDangKy },
+            attributes: ["maSPDV", "danhMucChiTietSPDV", "danhMucSPDV_EN", "soLuongSPDV"],
+            raw: true,
+            transaction,
+        }).catch(() => []),
+        DonDangKy_QuyenUuTien.findAll({
+            where: { maDonDangKy: don.maDonDangKy },
+            order: [["thuTu", "ASC"]],
+            raw: true,
+            transaction,
+        }).catch(() => []),
+    ]);
+
+    const dsNhomSPDV = spdvRows.map((s) => s.maSPDV).filter(Boolean).join(", ") || null;
+    const chiTietParts = spdvRows
+        .map((s) => {
+            if (!s.danhMucChiTietSPDV) return null;
+            return `Nhóm ${s.maSPDV}: ${s.danhMucChiTietSPDV}`;
+        })
+        .filter(Boolean);
+    const chiTietNhomSPDV = chiTietParts.length > 0 ? chiTietParts.join("\n") : null;
+
+    const thongTinQuyenUuTien = qutRows.length > 0
+        ? qutRows.map((q) => ({
+              thuTu: q.thuTu,
+              soDonUuTien: q.soDonUuTien,
+              ngayUuTien: q.ngayUuTien,
+              maQuocGiaUuTien: q.maQuocGiaUuTien,
+              coSoUuTien: q.coSoUuTien,
+          }))
+        : null;
+
+    return {
+        idDaiDienSHTT: don.idDaiDienSHTT || null,
+        daiDienSHTT: don.daiDienSHTT || null,
+        mauSacNH: don.mauSacYeuCauBaoHo || null,
+        moTaNhanHieu: don.moTaNhanHieu || null,
+        tuyenBoLoaiTruBaoHo: don.tuyenBoLoaiTruBaoHo || null,
+        maPhanLoaiVienna: don.maPhanLoaiVienna || null,
+        loaiNhanHieu: don.loaiNhanHieu || null,
+        kenhNopDon: don.kenhNopDon || "QUOC_GIA",
+        soDangKyQuocTe: don.soDangKyQuocTe || null,
+        dsNhomSPDV,
+        chiTietNhomSPDV,
+        thongTinQuyenUuTien,
+    };
+};

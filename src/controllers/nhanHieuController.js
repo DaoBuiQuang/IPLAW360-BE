@@ -1,5 +1,6 @@
 import { Op, Sequelize } from "sequelize";
 import { NhanHieu } from "../models/nhanHieuModel.js";
+import { isBrandImageRefPresent, saveBase64ToCategory } from "../utils/fileStorageHelper.js";
 // Lấy danh sách nhãn hiệu (hỗ trợ phân trang & tìm kiếm tối ưu)
 export const getAllNhanHieu = async (req, res) => {
     try {
@@ -50,7 +51,7 @@ export const getAllNhanHieu = async (req, res) => {
 
         const { count: totalItems, rows } = await NhanHieu.findAndCountAll({
             where,
-            attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh", "moTa", "isAutoImport", "createdAt", "updatedAt"],
+            attributes: ["maNhanHieu", "tenNhanHieu", "phanChuNhanHieu", "laNhanHinhThuanTuy", "linkAnh", "moTa", "isAutoImport", "createdAt", "updatedAt"],
             order,
             limit: size,
             offset,
@@ -131,17 +132,27 @@ export const getNhanHieuById = async (req, res) => {
 // Thêm nhãn hiệu
 export const addNhanHieu = async (req, res) => {
     try {
-        const { maNhanHieu, tenNhanHieu, moTa, linkAnh } = req.body;
+        const { maNhanHieu, tenNhanHieu, phanChuNhanHieu, laNhanHinhThuanTuy, moTa, linkAnh } = req.body;
+        const isPureImage = Boolean(laNhanHinhThuanTuy === true || laNhanHinhThuanTuy === "true" || laNhanHinhThuanTuy === 1 || laNhanHinhThuanTuy === "1");
+        const storedLinkAnh = linkAnh !== undefined ? saveBase64ToCategory(linkAnh, { category: "brands", imagesOnly: true }) : null;
+        const cleanTen = tenNhanHieu !== undefined && tenNhanHieu !== null ? String(tenNhanHieu).trim() : "";
 
-        if (!maNhanHieu || !tenNhanHieu) {
-            return res.status(400).json({ message: "Vui lòng điền đầy đủ mã và tên nhãn hiệu" });
+        if (!maNhanHieu || (!cleanTen && !(isPureImage && isBrandImageRefPresent(storedLinkAnh)))) {
+            return res.status(400).json({ message: "Vui lòng điền đầy đủ mã và tên nhãn hiệu (hoặc hình mẫu nếu là nhãn thuần hình)" });
         }
         const existing = await NhanHieu.findOne({ where: { maNhanHieu } });
         if (existing) {
             return res.status(409).json({ message: "Mã nhãn hiệu đã tồn tại!" });
         }
 
-        const newNhanHieu = await NhanHieu.create({ maNhanHieu, tenNhanHieu, moTa, linkAnh });
+        const newNhanHieu = await NhanHieu.create({
+            maNhanHieu,
+            tenNhanHieu: cleanTen,
+            phanChuNhanHieu: phanChuNhanHieu ?? (cleanTen || null),
+            laNhanHinhThuanTuy: isPureImage,
+            moTa,
+            linkAnh: storedLinkAnh,
+        });
         res.status(201).json(newNhanHieu);
     } catch (error) {
         if (error instanceof Sequelize.UniqueConstraintError) {
@@ -157,10 +168,10 @@ export const addNhanHieu = async (req, res) => {
 
 export const updateNhanHieu = async (req, res) => {
     try {
-        const { maNhanHieu, tenNhanHieu, moTa, linkAnh } = req.body;
+        const { maNhanHieu, tenNhanHieu, phanChuNhanHieu, laNhanHinhThuanTuy, moTa, linkAnh } = req.body;
 
-        if (!maNhanHieu || !tenNhanHieu) {
-            return res.status(400).json({ message: "Thiếu thông tin cần thiết" });
+        if (!maNhanHieu) {
+            return res.status(400).json({ message: "Thiếu mã nhãn hiệu" });
         }
 
         const nhanHieu = await NhanHieu.findByPk(maNhanHieu);
@@ -168,9 +179,29 @@ export const updateNhanHieu = async (req, res) => {
             return res.status(404).json({ message: "Không tìm thấy nhãn hiệu" });
         }
 
-        nhanHieu.tenNhanHieu = tenNhanHieu;
-        nhanHieu.moTa = moTa;
-        nhanHieu.linkAnh = linkAnh;
+        const nextPureImage = laNhanHinhThuanTuy !== undefined
+            ? Boolean(laNhanHinhThuanTuy === true || laNhanHinhThuanTuy === "true" || laNhanHinhThuanTuy === 1 || laNhanHinhThuanTuy === "1")
+            : Boolean(nhanHieu.laNhanHinhThuanTuy);
+        const nextLinkAnh = linkAnh !== undefined
+            ? saveBase64ToCategory(linkAnh, { category: "brands", imagesOnly: true })
+            : nhanHieu.linkAnh;
+        const nextTen = tenNhanHieu !== undefined
+            ? (tenNhanHieu === null ? "" : String(tenNhanHieu).trim())
+            : (nhanHieu.tenNhanHieu || "");
+
+        if (!nextTen && !(nextPureImage && isBrandImageRefPresent(nextLinkAnh))) {
+            return res.status(400).json({ message: "Thiếu tên nhãn hiệu hoặc hình mẫu nhãn thuần hình" });
+        }
+
+        nhanHieu.tenNhanHieu = nextTen;
+        if (phanChuNhanHieu !== undefined) {
+            nhanHieu.phanChuNhanHieu = phanChuNhanHieu;
+        } else if (tenNhanHieu !== undefined) {
+            nhanHieu.phanChuNhanHieu = nextTen || null;
+        }
+        nhanHieu.laNhanHinhThuanTuy = nextPureImage;
+        if (moTa !== undefined) nhanHieu.moTa = moTa;
+        if (linkAnh !== undefined) nhanHieu.linkAnh = nextLinkAnh;
 
         await nhanHieu.save();
 

@@ -1,7 +1,16 @@
 // routes/upload.js
 import express from "express";
 import { uploadExcel, uploadExcelDoiTac, uploadExcelHoSoVuViec, importHSVVFromDB, importHSVVCamFromDB, uploadFile, viewFile, downloadFile } from "../controllers/uploadController.js";
-import { uploadSingle } from "../middleware/upload.js";
+import { uploadMemorySingle, uploadSingle } from "../middleware/upload.js";
+import { authenticateUser } from "../middleware/authMiddleware.js";
+import { PRIVATE_CATEGORIES } from "../utils/fileStorageHelper.js";
+
+const requireAuthForPrivateCategory = (req, res, next) => {
+    if (PRIVATE_CATEGORIES.has(String(req.params?.category || "").trim())) {
+        return authenticateUser(req, res, next);
+    }
+    return next();
+};
 
 
 const router = express.Router();
@@ -168,6 +177,100 @@ router.post(
     uploadSingle.single("file"), // FE gửi field = file
     uploadFile
 );
+
+/**
+ * @swagger
+ * /upload/{category}:
+ *   post:
+ *     summary: Upload file vào thư mục phân loại (brands, congvan, autofill, tailieu, uyquyen)
+ *     tags: [Upload]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: category
+ *         required: true
+ *         schema:
+ *           type: string
+ *           enum: [brands, congvan, autofill, tailieu, uyquyen]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         multipart/form-data:
+ *           schema:
+ *             type: object
+ *             required:
+ *               - file
+ *             properties:
+ *               file:
+ *                 type: string
+ *                 format: binary
+ *     responses:
+ *       200:
+ *         description: Upload thành công
+ *       400:
+ *         description: Category hoặc định dạng file không hợp lệ
+ */
+router.post(
+    "/upload/:category",
+    authenticateUser,
+    uploadMemorySingle.single("file"),
+    uploadFile
+);
+
+/**
+ * @swagger
+ * /files/view/{category}/{filename}:
+ *   get:
+ *     summary: Xem / hiển thị file theo danh mục (congvan/autofill/tailieu yêu cầu đăng nhập)
+ *     tags: [Upload]
+ *     parameters:
+ *       - in: path
+ *         name: category
+ *         required: true
+ *         schema:
+ *           type: string
+ *           enum: [brands, congvan, autofill, tailieu, uyquyen]
+ *       - in: path
+ *         name: filename
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Trả về nội dung file
+ *       400:
+ *         description: Đường dẫn hoặc danh mục không hợp lệ
+ *       401:
+ *         description: Chưa đăng nhập đối với tài liệu nội bộ
+ *       404:
+ *         description: Không tìm thấy file
+ */
+router.get("/files/view/:category/:filename", requireAuthForPrivateCategory, viewFile);
+
+/**
+ * @swagger
+ * /files/download/{category}/{filename}:
+ *   get:
+ *     summary: Tải xuống file theo danh mục (congvan/autofill/tailieu yêu cầu đăng nhập)
+ *     tags: [Upload]
+ *     parameters:
+ *       - in: path
+ *         name: category
+ *         required: true
+ *         schema:
+ *           type: string
+ *           enum: [brands, congvan, autofill, tailieu, uyquyen]
+ *       - in: path
+ *         name: filename
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Tải file thành công
+ */
+router.get("/files/download/:category/:filename", requireAuthForPrivateCategory, downloadFile);
 
 /**
  * @swagger

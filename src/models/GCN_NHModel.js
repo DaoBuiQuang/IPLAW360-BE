@@ -5,6 +5,7 @@ import { KhachHangCuoi } from "./khanhHangCuoiModel.js";
 import { DoiTac } from "./doiTacModel.js";
 import { NhanSu } from "./nhanSuModel.js";
 import { GiayUyQuyen } from "./GiayUyQuyenModel.js";
+import { DaiDienSHTT } from "./daiDienSHTTModel.js";
 
 export const GCN_NH = sequelize.define("GCN_NH", {
     id: {
@@ -51,6 +52,14 @@ export const GCN_NH = sequelize.define("GCN_NH", {
     daiDienSHTT: {
         type: DataTypes.STRING,
         allowNull: true,
+    },
+    idDaiDienSHTT: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        references: {
+            model: DaiDienSHTT,
+            key: "id",
+        },
     },
     trangThaiBang: {
         type: DataTypes.STRING,
@@ -106,10 +115,6 @@ export const GCN_NH = sequelize.define("GCN_NH", {
     dsNhomSPDV: {
         type: DataTypes.STRING,
         allowNull: true,
-    },
-    performedBy: {
-        type: DataTypes.INTEGER,
-        allowNull: true
     },
     daXoa: {
         type: DataTypes.BOOLEAN,
@@ -193,6 +198,49 @@ export const GCN_NH = sequelize.define("GCN_NH", {
         type: DataTypes.BOOLEAN,
         allowNull: false,
         defaultValue: false,
+    },
+    soCongBao: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        comment: "Số tập Công báo B (Công bố văn bằng)",
+    },
+    ngayCongBo: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+        comment: "Ngày Công báo B",
+    },
+    ngayQuyetDinhCapBang: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    kenhNopDon: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "QUOC_GIA",
+    },
+    soDangKyQuocTe: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
+    loaiNhanHieu: {
+        type: DataTypes.STRING(40),
+        allowNull: true,
+    },
+    moTaNhanHieu: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    tuyenBoLoaiTruBaoHo: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    maPhanLoaiVienna: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    thongTinQuyenUuTien: {
+        type: DataTypes.JSON,
+        allowNull: true,
     },
 }, {
     timestamps: true,

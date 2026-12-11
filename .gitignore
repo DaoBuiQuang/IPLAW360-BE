@@ -138,3 +138,4 @@ src/config/serviceAccountKey.js
  
 #local settings
 .vscode/
+.agents/
