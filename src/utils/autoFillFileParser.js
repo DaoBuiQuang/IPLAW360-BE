@@ -21,6 +21,32 @@ export const NGUON_TO_IMPORT_CODE = {
     TO_KHAI_CU: "IMP-04",
 };
 
+export const FIELD_LABELS_VI = {
+    soDon: "Số đơn",
+    soBang: "Số văn bằng",
+    soCongVan: "Số công văn",
+    maHoSoTTHC: "Mã hồ sơ TTHC",
+    maHoSoVuViec: "Mã hồ sơ",
+    maHoSo: "Mã hồ sơ",
+    ngayNopDon: "Ngày nộp đơn",
+    ngayCongBoDon: "Ngày công bố đơn",
+    ngayCapBang: "Ngày cấp bằng",
+    ngayCongBo: "Ngày công bố văn bằng",
+    ngayCongVan: "Ngày công văn",
+    hanTraLoi: "Hạn trả lời",
+    tongLePhiToKhai: "Tổng phí / lệ phí",
+    soLuongSPDV: "Số hàng hóa / dịch vụ",
+};
+
+export const formatFieldLabelVi = (key) => FIELD_LABELS_VI[key] || key;
+
+export const formatMissingColumnGroupVi = (groupStr) => {
+    const str = String(groupStr || "").trim();
+    if (!str) return str;
+    const labels = [...new Set(str.split(/\s*\/\s*/).map((part) => formatFieldLabelVi(part.trim())).filter(Boolean))];
+    return labels.join(" / ");
+};
+
 const normalizeHeaderKey = (raw) =>
     String(raw || "")
         .replace(/^\uFEFF/, "")
@@ -380,7 +406,7 @@ export const parseFlexibleDateValue = (raw, fieldName = "date") => {
 
     return {
         value: null,
-        error: `Sai định dạng ngày ở trường "${fieldName}": "${str}" (hỗ trợ YYYY-MM-DD hoặc DD/MM/YYYY)`,
+        error: `Sai định dạng ngày ở cột "${formatFieldLabelVi(fieldName)}": "${str}" (hỗ trợ dạng DD/MM/YYYY hoặc YYYY-MM-DD)`,
     };
 };
 
@@ -398,12 +424,14 @@ const parseFlexibleNumber = (raw, fieldName) => {
         return { value: null, error: null };
     }
     if (typeof raw === "number") {
-        return Number.isFinite(raw) ? { value: raw, error: null } : { value: null, error: `Số không hợp lệ ở "${fieldName}"` };
+        return Number.isFinite(raw)
+            ? { value: raw, error: null }
+            : { value: null, error: `Số không hợp lệ ở cột "${formatFieldLabelVi(fieldName)}"` };
     }
     const cleaned = String(raw).trim().replace(/[,\s]/g, "");
     const n = Number(cleaned);
     if (!Number.isFinite(n)) {
-        return { value: null, error: `Giá trị số không hợp lệ ở "${fieldName}": "${raw}"` };
+        return { value: null, error: `Giá trị số không hợp lệ ở cột "${formatFieldLabelVi(fieldName)}": "${raw}"` };
     }
     return { value: n, error: null };
 };
@@ -636,7 +664,7 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
                 headerRowNumber: null,
                 feeSheetName: null,
                 feeHeaderRowNumber: null,
-                missingRequiredColumns: ["File không có sheet dữ liệu"],
+                missingRequiredColumns: ["Tệp không có trang tính dữ liệu"],
                 unknownColumns: [],
                 mappedColumns: {},
             },
@@ -662,7 +690,7 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
                 headerRowNumber: null,
                 feeSheetName: null,
                 feeHeaderRowNumber: null,
-                missingRequiredColumns: ["File không có dòng tiêu đề/dữ liệu"],
+                missingRequiredColumns: ["Tệp không có dòng tiêu đề hoặc dữ liệu"],
                 unknownColumns: [],
                 mappedColumns: {},
             },
@@ -983,12 +1011,12 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
 
         // Validate tối thiểu theo loại import
         if (resolvedNguon === "CONG_BAO_A" && !normalized.soDon) {
-            rowErrors.push("Thiếu số đơn (soDon)");
+            rowErrors.push("Thiếu số đơn");
         } else if (resolvedNguon === "CONG_BAO_B" && !normalized.soBang) {
-            rowErrors.push("Thiếu số bằng (soBang)");
+            rowErrors.push("Thiếu số văn bằng");
         } else if (resolvedNguon === "CONG_VAN") {
-            if (!normalized.soDon) rowErrors.push("Thiếu số đơn (soDon)");
-            if (!normalized.soCongVan) rowErrors.push("Thiếu số công văn (soCongVan)");
+            if (!normalized.soDon) rowErrors.push("Thiếu số đơn");
+            if (!normalized.soCongVan) rowErrors.push("Thiếu số công văn");
         } else if (["EXCEL", "TO_KHAI_EFILING", "TO_KHAI_CU"].includes(resolvedNguon)) {
             if (!normalized.soDon && !normalized.maHoSoTTHC && !normalized.maHoSoVuViec && !normalized.maHoSo) {
                 rowErrors.push("Thiếu số đơn / mã TTHC / mã hồ sơ");

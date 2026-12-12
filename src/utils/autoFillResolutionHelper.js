@@ -523,8 +523,8 @@ export const analyzeCustomerResolution = async ({
                 matchedCustomer: null,
                 proposedCustomer: null,
                 hasConflict: true,
-                errorMessage: `Khách hàng/Chủ đơn tham chiếu (id=${incoming.idKhachHang}) không tồn tại hoặc đã bị xóa.`,
-                warnings: [`Khách hàng tham chiếu (id=${incoming.idKhachHang}) không tồn tại hoặc đã bị xóa.`],
+                errorMessage: "Khách hàng / Chủ đơn tham chiếu không tồn tại hoặc đã bị xóa.",
+                warnings: ["Khách hàng tham chiếu không tồn tại hoặc đã bị xóa."],
             };
         }
         return {
@@ -615,9 +615,9 @@ export const analyzeCustomerResolution = async ({
                 };
             }
 
-            const conflictMsg = `Tiền tố mã khách hàng '${codeCandidate}' đang thuộc về '${khByCode.tenKhachHang}' trên CRM nhưng chủ đơn trên tờ khai là '${
+            const conflictMsg = `Tiền tố mã khách hàng '${codeCandidate}' đang thuộc về '${khByCode.tenKhachHang}' trong danh mục khách hàng nhưng chủ đơn trên tờ khai là '${
                 incoming.tenKhachHang || "(trống)"
-            }' (MST: ${incoming.maSoThue || "trống"}). Vui lòng chọn đúng khách hàng CRM hoặc tắt dùng tiền tố để sinh mã mới.`;
+            }' (MST: ${incoming.maSoThue || "trống"}). Vui lòng chọn đúng khách hàng trong danh mục hoặc tắt dùng tiền tố để sinh mã mới.`;
             return {
                 customerStatus: "CONFLICT_PREFIX_MISMATCH",
                 customerMatchBy: null,
@@ -655,9 +655,9 @@ export const analyzeCustomerResolution = async ({
             };
         }
         if (nameMatches.length > 1) {
-            const multiMsg = `Tìm thấy ${nameMatches.length} khách hàng cùng tên "${incoming.tenKhachHang}" trong CRM (${nameMatches
+            const multiMsg = `Tìm thấy ${nameMatches.length} khách hàng cùng tên "${incoming.tenKhachHang}" trong danh mục khách hàng (${nameMatches
                 .map((m) => m.maKhachHang)
-                .join(", ")}). Vui lòng chọn chính xác idKhachHang ở bước Review.`;
+                .join(", ")}). Vui lòng chọn chính xác khách hàng ở bước hiệu chỉnh.`;
             return {
                 customerStatus: "CONFLICT_MULTIPLE_NAME",
                 customerMatchBy: null,
@@ -732,7 +732,7 @@ export const resolveOrCreateCustomerForApply = async ({
 
     if (analysis.hasConflict) {
         throw new BusinessValidationError(
-            analysis.errorMessage || "Phát hiện xung đột thông tin khách hàng, vui lòng xử lý ở bước Review trước khi áp dụng.",
+            analysis.errorMessage || "Phát hiện xung đột thông tin khách hàng, vui lòng xử lý ở bước hiệu chỉnh trước khi cập nhật.",
             400
         );
     }
@@ -788,9 +788,9 @@ export const resolveOrCreateCustomerForApply = async ({
         }
 
         const maKhachHang = analysis.proposedCustomer.maKhachHang;
-        const ghiChuParts = [`Tạo tự động từ Import đơn ${soDon || "(chưa có số đơn)"}`];
+        const ghiChuParts = [`Tạo tự động từ nhập liệu đơn ${soDon || "(chưa có số đơn)"}`];
         if (maBatch) ghiChuParts.push(`(lô ${maBatch})`);
-        ghiChuParts.push("— cần bổ sung thông tin CRM");
+        ghiChuParts.push("— cần bổ sung thông tin khách hàng");
 
         const createdKH = await KhachHangCuoi.create(
             {
@@ -1098,7 +1098,7 @@ export const analyzeGUQResolution = async ({
                 matchedGUQ: null,
                 proposedGUQ: null,
                 hasConflict: true,
-                errorMessage: `Giấy ủy quyền tham chiếu (id=${explicitIdGUQ}) không tồn tại trong hệ thống.`,
+                errorMessage: "Giấy ủy quyền tham chiếu không tồn tại trong hệ thống.",
             };
         }
         return {

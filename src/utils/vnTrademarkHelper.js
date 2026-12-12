@@ -91,7 +91,7 @@ export const resolveDaiDienSHTT = async ({
         }
         if (strictIdCheck) {
             throw new BusinessValidationError(
-                `Tổ chức đại diện SHCN (id=${cleanId}) không tồn tại hoặc đã bị xóa.`,
+                "Tổ chức đại diện SHCN tham chiếu không tồn tại hoặc đã bị xóa.",
                 400
             );
         }

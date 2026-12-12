@@ -15,6 +15,14 @@ import {
 
 const router = express.Router();
 
+const authorizeApplyRoles = (req, res, next) => {
+    const allowed = ["admin", "manager", "ceo"];
+    if (process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true") {
+        allowed.push("staff");
+    }
+    return authorizeRoles(...allowed)(req, res, next);
+};
+
 // Hỗ trợ cả JSON lẫn multipart/form-data (file Excel/CSV/PDF)
 const optionalMultipartFile = (req, res, next) => {
     const contentType = req.headers["content-type"] || "";
@@ -244,7 +252,7 @@ router.get(
 router.post(
     "/autofill/batches/:id/apply",
     authenticateUser,
-    authorizeRoles("admin", "manager", "ceo"),
+    authorizeApplyRoles,
     applyAutoFillBatch
 );
 

@@ -19,6 +19,8 @@ import { AUTOFILL_EXTENSIONS, ALLOWED_EXTENSIONS, saveBufferToCategory } from ".
 import {
     IMPORT_CODE_TO_NGUON,
     NGUON_TO_IMPORT_CODE,
+    formatFieldLabelVi,
+    formatMissingColumnGroupVi,
     parseAutoFillSpreadsheetBuffer,
     parseFlexibleDateValue,
 } from "../utils/autoFillFileParser.js";
@@ -84,6 +86,25 @@ const ACTIVE_DUPLICATE_CHECKSUM_STATUSES = [
 ];
 
 const SPREADSHEET_EXTS = new Set(["xlsx", "xls", "csv"]);
+
+const BATCH_STATUS_LABELS_VI = {
+    MOI_TAO: "Mới tạo",
+    CHO_DUYET: "Chờ đối soát / duyệt",
+    CHO_RA_SOAT: "Đang rà soát",
+    CHO_DOI_SOAT: "Đang hiệu chỉnh",
+    CHO_PHE_DUYET: "Chờ phê duyệt",
+    BI_TU_CHOI: "Bị từ chối",
+    DA_DUYET: "Đã duyệt sẵn sàng",
+    DA_AP_DUNG: "Đã cập nhật hệ thống",
+    HOAN_TAT: "Đã cập nhật hệ thống",
+    MOT_PHAN: "Đã cập nhật một phần",
+    DA_AP_DUNG_MOT_PHAN: "Đã cập nhật một phần",
+    AP_DUNG_MOT_PHAN: "Đã cập nhật một phần",
+    LOI: "Lỗi xử lý",
+};
+
+const formatBatchStatusVi = (status) =>
+    BATCH_STATUS_LABELS_VI[String(status || "").toUpperCase()] || "Đang xử lý";
 
 const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== "";
 const cleanStr = (v) => (hasVal(v) ? String(v).trim() : null);
@@ -393,11 +414,11 @@ const evaluateItemMatch = async ({
     }
 
     if ((nguonDuLieu === "CONG_BAO_A" || nguonDuLieu === "CONG_VAN") && !matchedDon) {
-        warnings.push("Chưa tìm thấy đơn đăng ký active khớp với số đơn/mã TTHC.");
+        warnings.push("Chưa tìm thấy đơn đăng ký đang theo dõi khớp với số đơn hoặc mã TTHC.");
         hasConflict = true;
     }
     if (nguonDuLieu === "CONG_BAO_B" && !matchedGCN && !matchedDon) {
-        warnings.push("Chưa tìm thấy văn bằng hoặc đơn đăng ký active khớp để cập nhật Công báo B.");
+        warnings.push("Chưa tìm thấy văn bằng hoặc đơn đăng ký đang theo dõi để cập nhật Công báo B.");
         hasConflict = true;
     }
 
@@ -407,19 +428,21 @@ const evaluateItemMatch = async ({
             transaction,
         });
         if (dupCV) {
-            warnings.push(`Công văn số "${soCongVan}" đã tồn tại trong lịch sử thẩm định của đơn ${matchedDon.maDonDangKy}.`);
+            warnings.push(
+                `Công văn số "${soCongVan}" đã có trong lịch sử thẩm định của đơn ${matchedDon.soDon || matchedDon.maDonDangKy}.`
+            );
             hasConflict = true;
         }
     }
 
-    // Kiểm tra lệch tên chủ đơn với CRM
+    // Kiểm tra lệch tên chủ đơn với danh mục khách hàng
     const incomingChuDonTen = cleanStr(
         normalized.chuDon?.tenKhachHang ?? normalized.tenChuDonTrenDon ?? normalized.tenKhachHang
     );
     if (matchedDon?.idKhachHang && incomingChuDonTen && snapshot?.tenKhachHang) {
         if (snapshot.tenKhachHang.trim().toLowerCase() !== incomingChuDonTen.toLowerCase()) {
             warnings.push(
-                `Tên chủ đơn trên tài liệu ("${incomingChuDonTen}") khác với CRM ("${snapshot.tenKhachHang}"). CRM sẽ được bảo vệ không ghi đè.`
+                `Tên chủ đơn trên tài liệu ("${incomingChuDonTen}") khác với danh mục khách hàng ("${snapshot.tenKhachHang}"). Thông tin khách hàng hiện có sẽ được giữ nguyên không ghi đè.`
             );
             hasConflict = true;
         }
@@ -581,7 +604,7 @@ export const createAutoFillBatch = async (req, res) => {
             } catch {
                 cleanupUploadedFiles();
                 await t.rollback();
-                return res.status(400).json({ message: "payload JSON không hợp lệ" });
+                return res.status(400).json({ message: "Dữ liệu gửi lên không đúng định dạng." });
             }
         }
 
@@ -596,7 +619,7 @@ export const createAutoFillBatch = async (req, res) => {
             cleanupUploadedFiles();
             await t.rollback();
             return res.status(400).json({
-                message: `nguonDuLieu không hợp lệ. Chỉ chấp nhận: ${[...VALID_NGUON_DU_LIEU].join(", ")}`,
+                message: "Loại nguồn nhập liệu không hợp lệ.",
             });
         }
 
@@ -633,7 +656,9 @@ export const createAutoFillBatch = async (req, res) => {
                         cleanupUploadedFiles();
                         await t.rollback();
                         return res.status(400).json({
-                            message: `Cấu trúc cột file không hợp lệ: thiếu cột bắt buộc (${headerValidationJson.missingRequiredColumns.join(", ")})`,
+                            message: `Tệp thiếu cột bắt buộc: ${headerValidationJson.missingRequiredColumns
+                                .map(formatMissingColumnGroupVi)
+                                .join(", ")}.`,
                             headerValidationJson,
                         });
                     }
@@ -656,7 +681,7 @@ export const createAutoFillBatch = async (req, res) => {
                 } catch {
                     cleanupUploadedFiles();
                     await t.rollback();
-                    return res.status(400).json({ message: "items JSON không hợp lệ" });
+                    return res.status(400).json({ message: "Danh sách dữ liệu đọc từ tệp không đúng định dạng." });
                 }
             }
         }
@@ -664,7 +689,7 @@ export const createAutoFillBatch = async (req, res) => {
         if (!Array.isArray(itemsInput) || itemsInput.length === 0) {
             cleanupUploadedFiles();
             await t.rollback();
-            return res.status(400).json({ message: "Danh sách items trích xuất không được để trống" });
+            return res.status(400).json({ message: "Tệp không có dòng dữ liệu nào để nhập." });
         }
 
         tenFileNguon = tenFileNguon || `manual_${nguonDuLieu}_${dayjs().format("YYYYMMDD_HHmmss")}.json`;
@@ -688,7 +713,7 @@ export const createAutoFillBatch = async (req, res) => {
                 cleanupUploadedFiles();
                 await t.rollback();
                 return res.status(409).json({
-                    message: `File/dữ liệu này đã được import ở batch "${existingBatch.maBatch}" (trạng thái: ${existingBatch.trangThaiBatch}). Truyền forceReimport=true nếu vẫn muốn tạo batch mới.`,
+                    message: `Tệp dữ liệu này đã được nhập trước đó ở lô "${existingBatch.maBatch}" (trạng thái: ${formatBatchStatusVi(existingBatch.trangThaiBatch)}).`,
                     existingBatch: {
                         id: existingBatch.id,
                         maBatch: existingBatch.maBatch,
@@ -772,7 +797,7 @@ export const createAutoFillBatch = async (req, res) => {
         });
 
         return res.status(201).json({
-            message: "Tạo batch AutoFill thành công",
+            message: "Đã tiếp nhận và đối chiếu lô dữ liệu thành công.",
             data: formatBatchResponse(createdBatch),
         });
     } catch (error) {
@@ -833,7 +858,7 @@ export const getAutoFillBatchDetail = async (req, res) => {
 
         const batch = await AutoFillImportBatch.findByPk(id);
         if (!batch) {
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
 
         const itemWhere = { idBatch: batch.id };
@@ -888,7 +913,7 @@ export const reviewAutoFillItem = async (req, res) => {
         const item = await AutoFillImportItem.findByPk(id, { transaction: t });
         if (!item) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy item AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy dòng dữ liệu này." });
         }
 
         const batch = await AutoFillImportBatch.findByPk(item.idBatch, {
@@ -897,19 +922,19 @@ export const reviewAutoFillItem = async (req, res) => {
         });
         if (!batch) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
 
         if (batch.snapshotLockedAt || LOCKED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
             await t.rollback();
             return res.status(409).json({
-                message: `Batch đang bị khóa (${batch.trangThaiBatch}), không thể chỉnh sửa item trước khi Revise.`,
+                message: `Lô đang bị khóa (${formatBatchStatusVi(batch.trangThaiBatch)}), cần mở hiệu chỉnh lại trước khi sửa dữ liệu.`,
             });
         }
 
         if (item.trangThaiDoiSoat === "DA_AP_DUNG") {
             await t.rollback();
-            return res.status(400).json({ message: "Item đã được áp dụng vào DB, không thể review lại" });
+            return res.status(400).json({ message: "Dòng dữ liệu này đã được cập nhật vào hệ thống, không thể sửa lại." });
         }
 
         const fieldChanges = {};
@@ -918,7 +943,7 @@ export const reviewAutoFillItem = async (req, res) => {
         if (normalizedPayloadJson !== undefined) {
             if (!normalizedPayloadJson || typeof normalizedPayloadJson !== "object" || Array.isArray(normalizedPayloadJson)) {
                 await t.rollback();
-                return res.status(400).json({ message: "normalizedPayloadJson phải là object hợp lệ" });
+                return res.status(400).json({ message: "Dữ liệu chỉnh sửa gửi lên không hợp lệ." });
             }
             const payloadDiff = computePayloadDiffSummary(item.normalizedPayloadJson || {}, normalizedPayloadJson);
             if (Object.keys(payloadDiff).length > 0) {
@@ -928,7 +953,7 @@ export const reviewAutoFillItem = async (req, res) => {
                 if (role === "staff" && !cleanStr(lyDoHieuChinh) && !cleanStr(item.lyDoHieuChinh)) {
                     await t.rollback();
                     return res.status(400).json({
-                        message: "Vui lòng nhập lý do hiệu chỉnh (lyDoHieuChinh) khi chỉnh sửa dữ liệu trích xuất.",
+                        message: "Vui lòng nhập lý do khi chỉnh sửa dữ liệu trích xuất.",
                     });
                 }
             }
@@ -958,7 +983,7 @@ export const reviewAutoFillItem = async (req, res) => {
         if (hanhDongDuKien !== undefined) {
             if (!VALID_HANH_DONG.has(hanhDongDuKien)) {
                 await t.rollback();
-                return res.status(400).json({ message: "hanhDongDuKien không hợp lệ" });
+                return res.status(400).json({ message: "Hướng xử lý được chọn không hợp lệ." });
             }
             if (hanhDongDuKien !== item.hanhDongDuKien) {
                 fieldChanges.hanhDongDuKien = { before: item.hanhDongDuKien, after: hanhDongDuKien };
@@ -1002,7 +1027,7 @@ export const reviewAutoFillItem = async (req, res) => {
         if (trangThaiDoiSoat !== undefined) {
             if (!VALID_ITEM_STATUS.has(trangThaiDoiSoat) || trangThaiDoiSoat === "DA_AP_DUNG") {
                 await t.rollback();
-                return res.status(400).json({ message: "trangThaiDoiSoat review không hợp lệ" });
+                return res.status(400).json({ message: "Trạng thái rà soát được chọn không hợp lệ." });
             }
             if (trangThaiDoiSoat !== item.trangThaiDoiSoat) {
                 fieldChanges.trangThaiDoiSoat = { before: item.trangThaiDoiSoat, after: trangThaiDoiSoat };
@@ -1032,7 +1057,7 @@ export const reviewAutoFillItem = async (req, res) => {
 
         await t.commit();
 
-        return res.status(200).json({ message: "Cập nhật review item thành công", data: item });
+        return res.status(200).json({ message: "Đã lưu thông tin hiệu chỉnh.", data: item });
     } catch (error) {
         if (t && !t.finished) await t.rollback();
         const safeErr = resolveSafeErrorResponse(error, "reviewAutoFillItem");
@@ -1050,16 +1075,16 @@ export const submitAutoFillBatch = async (req, res) => {
         });
         if (!batch) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
 
         if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
             await t.rollback();
-            return res.status(409).json({ message: "Batch đã được áp dụng hoàn tất, không thể trình duyệt lại" });
+            return res.status(409).json({ message: "Lô này đã cập nhật hoàn tất vào hệ thống, không thể trình duyệt lại." });
         }
         if (batch.trangThaiBatch === "CHO_PHE_DUYET") {
             await t.rollback();
-            return res.status(409).json({ message: "Batch đang ở trạng thái CHO_PHE_DUYET" });
+            return res.status(409).json({ message: "Lô này đang chờ Quản lý phê duyệt." });
         }
 
         const items = await AutoFillImportItem.findAll({
@@ -1073,7 +1098,7 @@ export const submitAutoFillBatch = async (req, res) => {
         );
         if (selectedItems.length === 0) {
             await t.rollback();
-            return res.status(400).json({ message: "Batch không có dòng hợp lệ nào được chọn để trình duyệt" });
+            return res.status(400).json({ message: "Chưa có dòng hợp lệ nào được chọn để trình phê duyệt." });
         }
 
         const blockingItems = selectedItems.filter(
@@ -1085,7 +1110,7 @@ export const submitAutoFillBatch = async (req, res) => {
         if (blockingItems.length > 0) {
             await t.rollback();
             return res.status(400).json({
-                message: `Còn ${blockingItems.length} dòng được chọn đang ở trạng thái lỗi (ROW_ERROR) hoặc chưa xác định hành động.`,
+                message: `Vẫn còn ${blockingItems.length} dòng đang chọn bị lỗi dữ liệu hoặc chưa chọn hướng xử lý.`,
                 blockingItems: blockingItems.map((i) => ({
                     id: i.id,
                     dongSo: i.dongSo,
@@ -1177,7 +1202,7 @@ export const submitAutoFillBatch = async (req, res) => {
             include: [{ model: AutoFillImportItem, as: "items" }],
         });
         return res.status(200).json({
-            message: "Trình duyệt và khóa snapshot batch thành công",
+            message: "Đã gửi lô dữ liệu chờ Quản lý phê duyệt.",
             data: formatBatchResponse(refreshed),
         });
     } catch (error) {
@@ -1194,7 +1219,7 @@ export const rejectAutoFillBatch = async (req, res) => {
         const cleanReason = cleanStr(req.body?.lyDoTuChoi);
         if (!cleanReason) {
             await t.rollback();
-            return res.status(400).json({ message: "Vui lòng nhập lý do từ chối (lyDoTuChoi)" });
+            return res.status(400).json({ message: "Vui lòng nhập lý do trả về để nhân viên kiểm tra lại." });
         }
 
         const batch = await AutoFillImportBatch.findByPk(id, {
@@ -1203,13 +1228,13 @@ export const rejectAutoFillBatch = async (req, res) => {
         });
         if (!batch) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
 
         if (batch.trangThaiBatch !== "CHO_PHE_DUYET") {
             await t.rollback();
             return res.status(409).json({
-                message: `Chỉ có thể từ chối batch đang CHO_PHE_DUYET (trạng thái hiện tại: ${batch.trangThaiBatch})`,
+                message: `Chỉ có thể từ chối lô đang chờ phê duyệt (trạng thái hiện tại: ${formatBatchStatusVi(batch.trangThaiBatch)}).`,
             });
         }
 
@@ -1233,7 +1258,7 @@ export const rejectAutoFillBatch = async (req, res) => {
 
         await t.commit();
         return res.status(200).json({
-            message: "Đã từ chối batch AutoFill",
+            message: "Đã trả về lô nhập liệu.",
             data: formatBatchResponse(batch),
         });
     } catch (error) {
@@ -1253,12 +1278,12 @@ export const reviseAutoFillBatch = async (req, res) => {
         });
         if (!batch) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
 
         if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
             await t.rollback();
-            return res.status(409).json({ message: "Batch đã áp dụng hoàn tất, không thể mở hiệu chỉnh lại" });
+            return res.status(409).json({ message: "Lô này đã cập nhật hoàn tất vào hệ thống, không thể mở hiệu chỉnh lại." });
         }
 
         if (batch.trangThaiBatch === "CHO_PHE_DUYET") {
@@ -1267,13 +1292,13 @@ export const reviseAutoFillBatch = async (req, res) => {
             if (!isSubmitter && role !== "admin" && role !== "ceo" && role !== "manager") {
                 await t.rollback();
                 return res.status(403).json({
-                    message: "Chỉ người đã trình duyệt hoặc Admin/Quản lý mới có quyền rút batch đang chờ duyệt về hiệu chỉnh",
+                    message: "Chỉ người đã trình hoặc Quản lý/Admin mới có quyền rút lô đang chờ duyệt về hiệu chỉnh.",
                 });
             }
         } else if (batch.trangThaiBatch !== "BI_TU_CHOI" && batch.trangThaiBatch !== "CHO_DOI_SOAT") {
             await t.rollback();
             return res.status(409).json({
-                message: `Không thể hiệu chỉnh từ trạng thái ${batch.trangThaiBatch}`,
+                message: `Không thể mở hiệu chỉnh từ trạng thái "${formatBatchStatusVi(batch.trangThaiBatch)}".`,
             });
         }
 
@@ -1302,7 +1327,7 @@ export const reviseAutoFillBatch = async (req, res) => {
 
         await t.commit();
         return res.status(200).json({
-            message: "Đã mở khóa batch để hiệu chỉnh lại",
+            message: "Đã mở lại lô để tiếp tục hiệu chỉnh.",
             data: formatBatchResponse(batch),
         });
     } catch (error) {
@@ -1317,7 +1342,7 @@ export const getAutoFillBatchAuditLogs = async (req, res) => {
         const { id } = req.params;
         const batch = await AutoFillImportBatch.findByPk(id, { attributes: ["id", "maBatch"] });
         if (!batch) {
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
 
         const logs = await AutoFillAuditLog.findAll({
@@ -1364,7 +1389,7 @@ const validateOptionalRefIds = async ({ idDoiTac, idGUQ, maNhanHieu, idDaiDienSH
     if (cleanDoiTac) {
         const dt = await DoiTac.findByPk(cleanDoiTac, { attributes: ["id"], transaction });
         if (!dt) {
-            throw new BusinessValidationError(`Đối tác tham chiếu (id=${cleanDoiTac}) không tồn tại trong hệ thống.`, 400);
+            throw new BusinessValidationError("Đối tác tham chiếu không tồn tại trong hệ thống.", 400);
         }
     }
 
@@ -1372,7 +1397,7 @@ const validateOptionalRefIds = async ({ idDoiTac, idGUQ, maNhanHieu, idDaiDienSH
     if (cleanGUQ) {
         const guq = await GiayUyQuyen.findByPk(cleanGUQ, { attributes: ["id"], transaction });
         if (!guq) {
-            throw new BusinessValidationError(`Giấy ủy quyền tham chiếu (id=${cleanGUQ}) không tồn tại trong hệ thống.`, 400);
+            throw new BusinessValidationError("Giấy ủy quyền tham chiếu không tồn tại trong hệ thống.", 400);
         }
     }
 
@@ -1380,7 +1405,7 @@ const validateOptionalRefIds = async ({ idDoiTac, idGUQ, maNhanHieu, idDaiDienSH
     if (cleanNH) {
         const nh = await NhanHieu.findByPk(cleanNH, { attributes: ["maNhanHieu"], transaction });
         if (!nh) {
-            throw new BusinessValidationError(`Nhãn hiệu tham chiếu (maNhanHieu=${cleanNH}) không tồn tại trong hệ thống.`, 400);
+            throw new BusinessValidationError("Nhãn hiệu tham chiếu không tồn tại trong hệ thống.", 400);
         }
     }
 
@@ -1388,7 +1413,7 @@ const validateOptionalRefIds = async ({ idDoiTac, idGUQ, maNhanHieu, idDaiDienSH
     if (cleanDD) {
         const dd = await DaiDienSHTT.findOne({ where: { id: cleanDD, daXoa: false }, attributes: ["id"], transaction });
         if (!dd) {
-            throw new BusinessValidationError(`Tổ chức đại diện SHCN (id=${cleanDD}) không tồn tại hoặc đã bị xóa.`, 400);
+            throw new BusinessValidationError("Tổ chức đại diện SHCN tham chiếu không tồn tại hoặc đã bị xóa.", 400);
         }
     }
 };
@@ -1408,44 +1433,48 @@ export const applyAutoFillBatch = async (req, res) => {
         });
         if (!batch) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy batch AutoFill" });
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
         batchSnapshotForLog = { id: batch.id, revision: batch.revision || 1 };
 
         if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
             await t.rollback();
             return res.status(409).json({
-                message: "Lô này đã được áp dụng trước đó",
+                message: "Lô này đã được cập nhật vào hệ thống trước đó.",
                 commitCode: batch.commitCode || null,
             });
         }
 
         if (batch.trangThaiBatch === "BI_TU_CHOI") {
             await t.rollback();
-            return res.status(409).json({ message: "Lô đang ở trạng thái BI_TU_CHOI, cần Revise và Submit lại trước khi Apply" });
-        }
-
-        // 2. Nguyên tắc 4 mắt (Maker–Checker)
-        const allowSelfApproveInDev =
-            process.env.ALLOW_SELF_APPROVE_IN_DEV === "true" && process.env.NODE_ENV !== "production";
-        if (
-            batch.maNhanSuTrinh &&
-            req.user?.maNhanSu &&
-            batch.maNhanSuTrinh === req.user.maNhanSu &&
-            !allowSelfApproveInDev
-        ) {
-            await t.rollback();
-            return res.status(403).json({
-                message: "Nguyên tắc 4 mắt: Người trình duyệt không được tự phê duyệt lô của chính mình",
+            return res.status(409).json({
+                message: "Lô đang bị từ chối, vui lòng mở hiệu chỉnh và trình phê duyệt lại trước khi cập nhật.",
             });
         }
 
-        // 3. Lấy danh sách items (hỗ trợ cả workflow CHO_PHE_DUYET lẫn Phase 1 legacy DA_DUYET)
+        // 2. Phân quyền phê duyệt theo vai trò (Admin / CEO / Manager được tự phê duyệt lô của chính mình)
+        const actorRole = String(req.user?.role || "").trim().toLowerCase();
+        const isManagerOrAbove = ["admin", "ceo", "manager"].includes(actorRole);
+        const allowStaffSelfApprove = process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true";
+        const canSelfApprove = isManagerOrAbove || allowStaffSelfApprove;
+        const isSelfApproved = Boolean(
+            batch.maNhanSuTrinh && req.user?.maNhanSu && batch.maNhanSuTrinh === req.user.maNhanSu
+        );
+
+        if (isSelfApproved && !canSelfApprove) {
+            await t.rollback();
+            return res.status(403).json({
+                message:
+                    "Tài khoản nhân viên chưa được tự phê duyệt lô do chính mình trình. Vui lòng chờ Quản lý hoặc Ban giám đốc phê duyệt.",
+            });
+        }
+
+        // 3. Lấy danh sách dòng dữ liệu (hỗ trợ cả luồng đã trình duyệt CHO_PHE_DUYET lẫn luồng DA_DUYET)
         const isWorkflowSubmitted = batch.trangThaiBatch === "CHO_PHE_DUYET";
         const itemWhere = { idBatch: batch.id };
         if (isWorkflowSubmitted) {
             itemWhere.selectedForApply = true;
-            itemWhere.trangThaiDoiSoat = { [Op.notIn]: ["TU_CHOI", "DA_AP_DUNG", "LOI"] };
+            itemWhere.trangThaiDoiSoat = { [Op.notIn]: ["TU_CHOI", "DA_AP_DUNG"] };
         } else {
             itemWhere.trangThaiDoiSoat = "DA_DUYET";
         }
@@ -1459,9 +1488,25 @@ export const applyAutoFillBatch = async (req, res) => {
             transaction: t,
         });
 
+        const blockingItems = items.filter(
+            (i) =>
+                Boolean(i.selectedForApply) &&
+                i.hanhDongDuKien !== "BO_QUA" &&
+                (i.hanhDongDuKien === "CHUA_XAC_DINH" ||
+                    i.trangThaiDoiSoat === "LOI" ||
+                    i.matchStatus === "ROW_ERROR")
+        );
+        if (blockingItems.length > 0) {
+            await t.rollback();
+            return res.status(400).json({
+                message:
+                    "Vẫn còn dòng dữ liệu đang lỗi hoặc chưa xác định hướng xử lý. Vui lòng hiệu chỉnh hoặc chọn Bỏ qua trước khi cập nhật.",
+            });
+        }
+
         if (items.length === 0) {
             await t.rollback();
-            return res.status(400).json({ message: "Không có item hợp lệ nào để áp dụng" });
+            return res.status(400).json({ message: "Không có dòng hợp lệ nào để cập nhật vào hệ thống." });
         }
 
         const actor = req.user?.maNhanSu || "SYSTEM";
@@ -1527,7 +1572,7 @@ export const applyAutoFillBatch = async (req, res) => {
             }).catch(() => {});
 
             return res.status(409).json({
-                message: `Phát hiện ${conflicts.length} bản ghi đã bị sửa đổi trong lúc chờ duyệt. Toàn bộ giao dịch đã được rollback để đảm bảo toàn vẹn dữ liệu.`,
+                message: `Phát hiện ${conflicts.length} hồ sơ vừa có người chỉnh sửa trong lúc chờ duyệt. Hệ thống đã dừng cập nhật để tránh ghi đè — vui lòng mở hiệu chỉnh lại.`,
                 conflicts,
             });
         }
@@ -1988,7 +2033,7 @@ export const applyAutoFillBatch = async (req, res) => {
             if (batch.nguonDuLieu === "CONG_BAO_A") {
                 if (!don) {
                     throw new BusinessValidationError(
-                        `Dòng #${item.dongSo || item.id}: Không tìm thấy đơn active để áp dụng Công báo A`,
+                        `Dòng #${item.dongSo || item.id}: Chưa tìm thấy đơn đăng ký đang theo dõi để cập nhật Công báo A.`,
                         400
                     );
                 }
@@ -2049,7 +2094,7 @@ export const applyAutoFillBatch = async (req, res) => {
 
                 if (!gcn && !soBang) {
                     throw new BusinessValidationError(
-                        `Dòng #${item.dongSo || item.id}: Thiếu số bằng hoặc văn bằng khớp để áp dụng Công báo B`,
+                        `Dòng #${item.dongSo || item.id}: Thiếu số văn bằng hoặc văn bằng khớp để cập nhật Công báo B.`,
                         400
                     );
                 }
@@ -2177,7 +2222,7 @@ export const applyAutoFillBatch = async (req, res) => {
             if (batch.nguonDuLieu === "CONG_VAN") {
                 if (!don) {
                     throw new BusinessValidationError(
-                        `Dòng #${item.dongSo || item.id}: Không tìm thấy đơn active để áp dụng Công văn`,
+                        `Dòng #${item.dongSo || item.id}: Chưa tìm thấy đơn đăng ký đang theo dõi để cập nhật Công văn.`,
                         400
                     );
                 }
@@ -2354,6 +2399,8 @@ export const applyAutoFillBatch = async (req, res) => {
             req,
             detailJson: {
                 commitCode,
+                selfApproved: isSelfApproved,
+                actorRole,
                 appliedCount: appliedResults.length,
                 autoCreatedCustomersCount,
                 autoCreatedGUQsCount,
@@ -2369,7 +2416,7 @@ export const applyAutoFillBatch = async (req, res) => {
         });
 
         return res.status(200).json({
-            message: `Áp dụng thành công ${appliedResults.length} bản ghi`,
+            message: `Đã cập nhật thành công ${appliedResults.length} hồ sơ vào hệ thống.`,
             commitCode,
             appliedAt: now,
             ngayApDung: now,
