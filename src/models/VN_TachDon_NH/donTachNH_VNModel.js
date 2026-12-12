@@ -30,6 +30,10 @@ export const DonTachNH_VN = sequelize.define("DonTachNH_VN", {
         type: DataTypes.STRING,
         allowNull: true,
     },
+    maHoSoTTHC: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
     dsNhomSPDV: {
         type: DataTypes.STRING,
         allowNull: true,

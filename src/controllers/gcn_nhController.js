@@ -20,6 +20,8 @@ import { DonSuaDoiGCN_NH_VN } from "../models/VN_SuaDoi_NH/donSuaDoiGCN_NH_VNMod
 import { DonGiaHan_NH_VN } from "../models/VN_GiaHan_NH/donGiaHanNH_VNModel.js";
 import { DonCQSH_GCN_VN } from "../models/VN_ChuyenQuyenSH/donCQSH_GCN_VNModel.js";
 import { DonCapLaiGCN_NH_VN } from "../models/VN_CapLai_NH/donCapLaiGCN_NH_VNModel.js";
+import { DaiDienSHTT } from "../models/daiDienSHTTModel.js";
+import { buildGCNInheritedPayloadFromDon, resolveDaiDienSHTT } from "../utils/vnTrademarkHelper.js";
 import {
     getGCNLineageGraph,
     expandGCNFamilyIds,
@@ -971,6 +973,7 @@ export const getGCN_NHDetail = async (req, res) => {
                 "idKhachHang",
                 "idDoiTac",
                 "idGUQ",
+                "idDaiDienSHTT",
                 "daiDienSHTT",
                 "maQuocGia",
                 "quyetDinhSo",
@@ -985,13 +988,23 @@ export const getGCN_NHDetail = async (req, res) => {
                 "tinhTrangPhapLy",
                 "laBangChiDinhNghiepVu",
                 "maNhanSuCapNhap",
+                "soCongBao",
+                "ngayCongBo",
+                "ngayQuyetDinhCapBang",
+                "kenhNopDon",
+                "soDangKyQuocTe",
+                "loaiNhanHieu",
+                "moTaNhanHieu",
+                "tuyenBoLoaiTruBaoHo",
+                "maPhanLoaiVienna",
+                "thongTinQuyenUuTien",
             ],
             include: [
                 {
                     model: NhanHieu,
                     as: "NhanHieu",
                     required: false,
-                    attributes: ["tenNhanHieu", "linkAnh"],
+                    attributes: ["tenNhanHieu", "phanChuNhanHieu", "laNhanHinhThuanTuy", "linkAnh"],
                 },
                 {
                     model: KhachHangCuoi,
@@ -1016,6 +1029,12 @@ export const getGCN_NHDetail = async (req, res) => {
                     as: "GiayUyQuyen",
                     required: false,
                     attributes: ["id", "soGUQ", "soDonGoc", "ngayUyQuyen", "ngayHetHan", "loaiGUQ"],
+                },
+                {
+                    model: DaiDienSHTT,
+                    as: "daiDienSHTTInfo",
+                    required: false,
+                    attributes: ["id", "maSoDaiDien", "tenDaiDien", "diaChi", "sdt", "email", "maQuocGia", "laMacDinh"],
                 },
             ],
         });
@@ -1182,10 +1201,22 @@ export const getGCN_NHDetail = async (req, res) => {
             idDoiTac: gcn_nh.idDoiTac,
             idGUQ: gcn_nh.idGUQ,
             giayUyQuyen: gcn_nh.GiayUyQuyen || null,
-            daiDienSHTT: gcn_nh.daiDienSHTT || null,
+            idDaiDienSHTT: gcn_nh.idDaiDienSHTT || null,
+            daiDienSHTTInfo: gcn_nh.daiDienSHTTInfo || null,
+            daiDienSHTT: gcn_nh.daiDienSHTTInfo?.tenDaiDien || gcn_nh.daiDienSHTT || null,
             maNhanHieu: gcn_nh.maNhanHieu,
             maQuocGia: gcn_nh.maQuocGia,
             quyetDinhSo: gcn_nh.quyetDinhSo,
+            soCongBao: gcn_nh.soCongBao || null,
+            ngayCongBo: gcn_nh.ngayCongBo || null,
+            ngayQuyetDinhCapBang: gcn_nh.ngayQuyetDinhCapBang || null,
+            kenhNopDon: gcn_nh.kenhNopDon || "QUOC_GIA",
+            soDangKyQuocTe: gcn_nh.soDangKyQuocTe || null,
+            loaiNhanHieu: gcn_nh.loaiNhanHieu || null,
+            moTaNhanHieu: gcn_nh.moTaNhanHieu || null,
+            tuyenBoLoaiTruBaoHo: gcn_nh.tuyenBoLoaiTruBaoHo || null,
+            maPhanLoaiVienna: gcn_nh.maPhanLoaiVienna || null,
+            thongTinQuyenUuTien: gcn_nh.thongTinQuyenUuTien || null,
             ngayHetHanBang: resolveNgayHetHanBangForRead(gcn_nh.ngayHetHanBang, gcn_nh.ngayNopDon),
             loaiBang: gcn_nh.loaiBang,
             bangGoc: gcn_nh.bangGoc ? 1 : 0,
@@ -1409,10 +1440,22 @@ export const getGCN_NH_CAMDetail = async (req, res) => {
             idDoiTac: gcn_nh.idDoiTac,
             idGUQ: gcn_nh.idGUQ,
             giayUyQuyen: gcn_nh.GiayUyQuyen || null,
-            daiDienSHTT: gcn_nh.daiDienSHTT || null,
+            idDaiDienSHTT: gcn_nh.idDaiDienSHTT || null,
+            daiDienSHTTInfo: gcn_nh.daiDienSHTTInfo || null,
+            daiDienSHTT: gcn_nh.daiDienSHTTInfo?.tenDaiDien || gcn_nh.daiDienSHTT || null,
             maNhanHieu: gcn_nh.maNhanHieu,
             maQuocGia: gcn_nh.maQuocGia,
             quyetDinhSo: gcn_nh.quyetDinhSo,
+            soCongBao: gcn_nh.soCongBao || null,
+            ngayCongBo: gcn_nh.ngayCongBo || null,
+            ngayQuyetDinhCapBang: gcn_nh.ngayQuyetDinhCapBang || null,
+            kenhNopDon: gcn_nh.kenhNopDon || "QUOC_GIA",
+            soDangKyQuocTe: gcn_nh.soDangKyQuocTe || null,
+            loaiNhanHieu: gcn_nh.loaiNhanHieu || null,
+            moTaNhanHieu: gcn_nh.moTaNhanHieu || null,
+            tuyenBoLoaiTruBaoHo: gcn_nh.tuyenBoLoaiTruBaoHo || null,
+            maPhanLoaiVienna: gcn_nh.maPhanLoaiVienna || null,
+            thongTinQuyenUuTien: gcn_nh.thongTinQuyenUuTien || null,
             ngayHetHanBang: resolveNgayHetHanBangForRead(gcn_nh.ngayHetHanBang, gcn_nh.ngayNopDon),
             affidavits: affidavits.map((a) => a.toJSON()),
             vuViecs: uniqueVuViecs,
@@ -1455,10 +1498,21 @@ export const addGCN_NH_VN = async (req, res) => {
             vuViecs,
             maNhanSuCapNhap,
             idGUQ,
+            idDaiDienSHTT,
             daiDienSHTT,
             maNguoiTiepNhan,
             tinhTrangPhapLy,
             laBangChiDinhNghiepVu,
+            soCongBao,
+            ngayCongBo,
+            ngayQuyetDinhCapBang,
+            kenhNopDon,
+            soDangKyQuocTe,
+            loaiNhanHieu,
+            moTaNhanHieu,
+            tuyenBoLoaiTruBaoHo,
+            maPhanLoaiVienna,
+            thongTinQuyenUuTien,
         } = req.body;
 
         // ✅ Kiểm tra đầu vào bắt buộc (chỉ bắt buộc số bằng; không bắt buộc maNhanHieu / idKhachHang)
@@ -1533,6 +1587,13 @@ export const addGCN_NH_VN = async (req, res) => {
             hanGiaHan: hanGiaHan ?? hanGiaHanBang,
         });
 
+        const resolvedDaiDien = await resolveDaiDienSHTT({
+            idDaiDienSHTT,
+            daiDienSHTT,
+            maQuocGia: "VN",
+            transaction,
+        });
+
         const newGCN = await GCN_NH.create(
             {
                 soBang: cleanSoBang,
@@ -1555,10 +1616,21 @@ export const addGCN_NH_VN = async (req, res) => {
                 anhBang: anhBang ?? anhBangBase64 ?? null,
                 mauSacNH: mauSacNH || null,
                 idGUQ: cleanIdGUQ,
-                daiDienSHTT: daiDienSHTT || null,
+                idDaiDienSHTT: resolvedDaiDien.idDaiDienSHTT ?? null,
+                daiDienSHTT: resolvedDaiDien.daiDienSHTT ?? (daiDienSHTT || null),
                 maNguoiTiepNhan: maNguoiTiepNhan ? String(maNguoiTiepNhan).trim() : null,
                 tinhTrangPhapLy: tinhTrangPhapLy ? String(tinhTrangPhapLy).trim() : "CON_HIEU_LUC",
                 laBangChiDinhNghiepVu: parseBoolFlag(laBangChiDinhNghiepVu, false),
+                soCongBao: soCongBao || null,
+                ngayCongBo: ngayCongBo || null,
+                ngayQuyetDinhCapBang: ngayQuyetDinhCapBang || null,
+                kenhNopDon: kenhNopDon || "QUOC_GIA",
+                soDangKyQuocTe: soDangKyQuocTe || null,
+                loaiNhanHieu: loaiNhanHieu || null,
+                moTaNhanHieu: moTaNhanHieu || null,
+                tuyenBoLoaiTruBaoHo: tuyenBoLoaiTruBaoHo || null,
+                maPhanLoaiVienna: maPhanLoaiVienna || null,
+                thongTinQuyenUuTien: thongTinQuyenUuTien ?? null,
                 maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || null,
             },
             { transaction }
@@ -2130,10 +2202,21 @@ export const editGCN_NH_VN = async (req, res) => {
             trangThaiBang,
             clientsRef,
             clientRef,
+            idDaiDienSHTT,
             daiDienSHTT,
             maNguoiTiepNhan,
             tinhTrangPhapLy,
             laBangChiDinhNghiepVu,
+            soCongBao,
+            ngayCongBo,
+            ngayQuyetDinhCapBang,
+            kenhNopDon,
+            soDangKyQuocTe,
+            loaiNhanHieu,
+            moTaNhanHieu,
+            tuyenBoLoaiTruBaoHo,
+            maPhanLoaiVienna,
+            thongTinQuyenUuTien,
             vuViecs,
             idGUQ,
             maNhanSuCapNhap, // nếu có truyền từ frontend
@@ -2210,6 +2293,10 @@ export const editGCN_NH_VN = async (req, res) => {
                 ? linkAnh
                 : record.anhBang;
 
+        const resolvedDaiDienEdit = (idDaiDienSHTT !== undefined || daiDienSHTT !== undefined)
+            ? await resolveDaiDienSHTT({ idDaiDienSHTT, daiDienSHTT, maQuocGia: "VN", transaction: t })
+            : null;
+
         await record.update(
             {
                 soBang: soBang !== undefined ? String(soBang).trim() : record.soBang,
@@ -2232,7 +2319,12 @@ export const editGCN_NH_VN = async (req, res) => {
                 ngayHetHanBang: resolvedDatesVNEdit.ngayHetHanBang,
                 idGUQ,
                 ...(incomingClientsRef !== undefined ? { clientsRef: incomingClientsRef } : {}),
-                ...(daiDienSHTT !== undefined ? { daiDienSHTT: daiDienSHTT || null } : {}),
+                ...(resolvedDaiDienEdit
+                    ? {
+                          ...(resolvedDaiDienEdit.idDaiDienSHTT !== undefined ? { idDaiDienSHTT: resolvedDaiDienEdit.idDaiDienSHTT } : {}),
+                          ...(resolvedDaiDienEdit.daiDienSHTT !== undefined ? { daiDienSHTT: resolvedDaiDienEdit.daiDienSHTT } : {}),
+                      }
+                    : {}),
                 ...(maNguoiTiepNhan !== undefined
                     ? { maNguoiTiepNhan: maNguoiTiepNhan ? String(maNguoiTiepNhan).trim() : null }
                     : {}),
@@ -2242,6 +2334,16 @@ export const editGCN_NH_VN = async (req, res) => {
                 ...(laBangChiDinhNghiepVu !== undefined
                     ? { laBangChiDinhNghiepVu: parseBoolFlag(laBangChiDinhNghiepVu) }
                     : {}),
+                ...(soCongBao !== undefined ? { soCongBao: soCongBao || null } : {}),
+                ...(ngayCongBo !== undefined ? { ngayCongBo: ngayCongBo || null } : {}),
+                ...(ngayQuyetDinhCapBang !== undefined ? { ngayQuyetDinhCapBang: ngayQuyetDinhCapBang || null } : {}),
+                ...(kenhNopDon !== undefined ? { kenhNopDon: kenhNopDon || "QUOC_GIA" } : {}),
+                ...(soDangKyQuocTe !== undefined ? { soDangKyQuocTe: soDangKyQuocTe || null } : {}),
+                ...(loaiNhanHieu !== undefined ? { loaiNhanHieu: loaiNhanHieu || null } : {}),
+                ...(moTaNhanHieu !== undefined ? { moTaNhanHieu: moTaNhanHieu || null } : {}),
+                ...(tuyenBoLoaiTruBaoHo !== undefined ? { tuyenBoLoaiTruBaoHo: tuyenBoLoaiTruBaoHo || null } : {}),
+                ...(maPhanLoaiVienna !== undefined ? { maPhanLoaiVienna: maPhanLoaiVienna || null } : {}),
+                ...(thongTinQuyenUuTien !== undefined ? { thongTinQuyenUuTien } : {}),
                 maNhanSuCapNhap: req.user?.maNhanSu || maNhanSuCapNhap || record.maNhanSuCapNhap,
             },
             { transaction: t }
@@ -2662,7 +2764,10 @@ const createGCNFromApplicationInternal = async (req, res, isCam = false) => {
             hanGiaHan: hanGiaHan ?? hanGiaHanBang,
         });
 
+        const inheritedVN = !isCam ? await buildGCNInheritedPayloadFromDon(don, { transaction }) : {};
+
         const basePayload = {
+            ...inheritedVN,
             soBang: cleanSoBang,
             maDonDangKy: don.maDonDangKy,
             soDon: don.soDon || null,
@@ -2670,7 +2775,8 @@ const createGCNFromApplicationInternal = async (req, res, isCam = false) => {
             idKhachHang: don.idKhachHang || null,
             idDoiTac: don.idDoiTac || null,
             idGUQ: don.idGUQ || null,
-            daiDienSHTT: don.daiDienSHTT || null,
+            idDaiDienSHTT: don.idDaiDienSHTT || inheritedVN.idDaiDienSHTT || null,
+            daiDienSHTT: don.daiDienSHTT || inheritedVN.daiDienSHTT || null,
             clientsRef: don.clientsRef || null,
             maNhanHieu: don.maNhanHieu || null,
             maQuocGia: isCam ? "KH" : "VN",
@@ -2681,9 +2787,9 @@ const createGCNFromApplicationInternal = async (req, res, isCam = false) => {
             hanGiaHan: resolvedDates.hanGiaHan,
             quyetDinhSo: quyetDinhSo ?? don.quyetDinhSo ?? null,
             ghiChu: ghiChu ?? don.ghiChu ?? null,
-            dsNhomSPDV: resolvedDsNhomSPDV,
-            chiTietNhomSPDV: chiTietNhomSPDV || null,
-            mauSacNH: mauSacNH || null,
+            dsNhomSPDV: resolvedDsNhomSPDV || inheritedVN.dsNhomSPDV || null,
+            chiTietNhomSPDV: chiTietNhomSPDV || inheritedVN.chiTietNhomSPDV || null,
+            mauSacNH: mauSacNH || inheritedVN.mauSacNH || null,
             anhBang: anhBang ?? anhBangBase64 ?? null,
             trangThaiBang: trangThaiBang || null,
             maNguoiXuLy1: don.maNguoiXuLy1 || null,

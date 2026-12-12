@@ -20,6 +20,19 @@ export const DonDK_SPDV = sequelize.define("DonDK_SPDV", {
             key: "maSPDV",
         },
     },
+    danhMucChiTietSPDV: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    danhMucSPDV_EN: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    soLuongSPDV: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        comment: "Số mặt hàng/dịch vụ khai theo nhóm (phục vụ đối soát phụ phí từ item thứ 7)",
+    },
     isAutoImport: {
         type: DataTypes.BOOLEAN,
         allowNull: false,

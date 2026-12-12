@@ -56,6 +56,8 @@ import phanDoiGCN_KHRouter from "./src/routers/phanDoiGCN_KHRouter.js";
 import donCQSH_GCN_KHRouter from "./src/routers/donCQSH_GCN_KHRouter.js";
 import hopDongLiXang_GCN_KHRouter from "./src/routers/hopDongLiXang_GCN_KHRouter.js";
 import traineeRequestRouter from "./src/routers/traineeRequestRouter.js";
+import daiDienSHTTRouter from "./src/routers/daiDienSHTTRouter.js";
+import autoFillRouter from "./src/routers/autoFillRouter.js";
 import { getCambodiaAlertsSummary, runCambodiaDeadlineMaintenance } from "./src/services/cambodiaDeadlineCron.js";
 import { swaggerUi, swaggerSpec } from "./src/config/swagger.js";
 
@@ -133,6 +135,8 @@ app.use("/api", hopDongLiXang_GCN_KHRouter);
 app.get("/api/kh/alerts/summary", authenticateUser, getCambodiaAlertsSummary);
 app.use("/api", donCapLai_GCN_NhanHieu_VNRouter);
 app.use("/api", traineeRequestRouter);
+app.use("/api", daiDienSHTTRouter);
+app.use("/api", autoFillRouter);
 connectDB();
 syncDatabase();
 

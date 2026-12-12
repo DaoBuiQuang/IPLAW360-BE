@@ -10,18 +10,27 @@ export const NhanHieu = sequelize.define("NhanHieu", {
     primaryKey: true,
   },
   tenNhanHieu: {
-    type: DataTypes.STRING,
-    allowNull: false,
+    type: DataTypes.STRING(500),
+    allowNull: true,
     get() {
       const rawValue = this.getDataValue("tenNhanHieu");
-      return fixMojibake(rawValue);
+      return rawValue == null ? rawValue : fixMojibake(rawValue);
     },
     set(val) {
-      this.setDataValue("tenNhanHieu", fixMojibake(val));
+      this.setDataValue("tenNhanHieu", val == null ? null : fixMojibake(val));
     },
   },
+  phanChuNhanHieu: {
+    type: DataTypes.STRING(500),
+    allowNull: true,
+  },
+  laNhanHinhThuanTuy: {
+    type: DataTypes.BOOLEAN,
+    allowNull: false,
+    defaultValue: false,
+  },
   moTa: {
-    type: DataTypes.STRING,
+    type: DataTypes.TEXT,
     allowNull: true,
   },
   linkAnh: {
@@ -31,7 +40,7 @@ export const NhanHieu = sequelize.define("NhanHieu", {
   isAutoImport: {
     type: DataTypes.BOOLEAN,
     allowNull: false,
-    defaultValue: false, 
+    defaultValue: false,
     comment: 'Phân biệt dữ liệu nhập tay hoặc nhập tự động'
   }
 }, {
@@ -51,4 +60,4 @@ export const NhanHieu = sequelize.define("NhanHieu", {
   },
 });
 
-addAuditHooks(NhanHieu);
+addAuditHooks(NhanHieu);

@@ -6,6 +6,7 @@ import { DoiTac } from "./doiTacModel.js";
 import { NhanSu } from "./nhanSuModel.js";
 import { GCN_NH } from "./GCN_NHModel.js";
 import { GiayUyQuyen } from "./GiayUyQuyenModel.js";
+import { DaiDienSHTT } from "./daiDienSHTTModel.js";
 
 export const DonDangKy = sequelize.define("DonDangKy", {
     maDonDangKy: {
@@ -59,6 +60,116 @@ export const DonDangKy = sequelize.define("DonDangKy", {
     daiDienSHTT: {
         type: DataTypes.STRING,
         allowNull: true,
+    },
+    idDaiDienSHTT: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        references: {
+            model: DaiDienSHTT,
+            key: "id",
+        },
+    },
+    maHoSoTTHC: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        comment: "Mã hồ sơ TTHC eFiling (VD: 000.00.19.G06-261105-0934)",
+    },
+    maThamChieuToKhai: {
+        type: DataTypes.STRING(150),
+        allowNull: true,
+        comment: "Mã tham chiếu in trên tờ khai (tách biệt với Matter No nội bộ)",
+    },
+    kenhNopDon: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: "QUOC_GIA",
+        comment: "QUOC_GIA | MADRID",
+    },
+    soDangKyQuocTe: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        comment: "Số đăng ký quốc tế nếu là đơn Madrid chỉ định VN",
+    },
+    loaiNhanHieu: {
+        type: DataTypes.STRING(40),
+        allowNull: false,
+        defaultValue: "THONG_THUONG",
+        comment: "THONG_THUONG | TAP_THE | CHUNG_NHAN | LIEN_KET | BA_CHIEU | AM_THANH",
+    },
+    loaiDauHieu: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        comment: "CHU | HINH | KET_HOP | MAU_SAC | BA_CHIEU | AM_THANH",
+    },
+    mauSacYeuCauBaoHo: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+    },
+    moTaNhanHieu: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        comment: "Mô tả nhãn hiệu riêng trên đơn (tránh xung đột khi dùng chung NhanHieu)",
+    },
+    tuyenBoLoaiTruBaoHo: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        comment: "Yếu tố loại trừ / Disclaimer",
+    },
+    phienAm: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    dichNghia: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    maPhanLoaiVienna: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+        comment: "Mã phân loại hình Vienna - INID (531)",
+    },
+    coQuyenUuTien: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
+    tongLePhiToKhai: {
+        type: DataTypes.DECIMAL(15, 2),
+        allowNull: true,
+        comment: "Tổng phí/lệ phí khai trên tờ khai (không thay biên lai)",
+    },
+    ngayKyToKhai: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+        comment: "Ngày ghi ở phần cam kết trên tờ khai (khác ngày nộp đơn)",
+    },
+    trangThaiBanGocGUQ: {
+        type: DataTypes.STRING(40),
+        allowNull: true,
+        comment: "BAN_GOC_KEM_THEO | BAN_SAO_NOP_GOC_SAU | BAN_GOC_THEO_DON_KHAC | DA_NOP_BO_SUNG_GOC | KHONG_CO",
+    },
+    hanNopBanGocGUQ: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    ngayNopBanGocGUQ: {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+    },
+    soQuyetDinhChapNhanHopLe: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        comment: "Số QĐ chấp nhận đơn hợp lệ",
+    },
+    soCongBaoDon: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        comment: "Số tập Công báo A (Công bố đơn)",
+    },
+    soThongBaoCapBang: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        comment: "Số thông báo dự định cấp văn bằng",
     },
     maHoSo: {
         type: DataTypes.STRING,
