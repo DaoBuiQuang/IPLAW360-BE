@@ -1,0 +1,2446 @@
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import dayjs from "dayjs";
+import { Op, Sequelize } from "sequelize";
+import { AutoFillImportBatch } from "../models/autoFillImportBatchModel.js";
+import { AutoFillImportItem } from "../models/autoFillImportItemModel.js";
+import { AutoFillAuditLog } from "../models/autoFillAuditLogModel.js";
+import { DonDangKy } from "../models/donDangKyModel.js";
+import { GCN_NH } from "../models/GCN_NHModel.js";
+import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
+import { DoiTac } from "../models/doiTacModel.js";
+import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
+import { DaiDienSHTT } from "../models/daiDienSHTTModel.js";
+import { NhanHieu } from "../models/nhanHieuModel.js";
+import { LichSuThamDinh } from "../models/lichSuThamDinhModel.js";
+import { AuditLog } from "../models/auditLogModel.js";
+import { AUTOFILL_EXTENSIONS, ALLOWED_EXTENSIONS, saveBufferToCategory } from "../utils/fileStorageHelper.js";
+import {
+    IMPORT_CODE_TO_NGUON,
+    NGUON_TO_IMPORT_CODE,
+    formatFieldLabelVi,
+    formatMissingColumnGroupVi,
+    parseAutoFillSpreadsheetBuffer,
+    parseFlexibleDateValue,
+} from "../utils/autoFillFileParser.js";
+import {
+    BusinessValidationError,
+    buildGCNInheritedPayloadFromDon,
+    normalizeGUQFields,
+    resolveDaiDienSHTT,
+    safeUpsertNhanHieuForDon,
+    syncDonDangKyChiTietPhi,
+    syncDonDangKyChuDon,
+    syncDonDangKyQuyenUuTien,
+    syncDonDKSPDV,
+} from "../utils/vnTrademarkHelper.js";
+import {
+    buildBatchResolutionContext,
+    buildResolutionPreview,
+    createApplyTxState,
+    isImp04Source,
+    resolveOrCreateCustomerForApply,
+    resolveOrCreateGUQForApply,
+    resolveOrGenerateCaseCode,
+} from "../utils/autoFillResolutionHelper.js";
+import { resolveGCNDatesForSave } from "../utils/gcnDateHelper.js";
+
+const VALID_NGUON_DU_LIEU = new Set([
+    "TO_KHAI_EFILING",
+    "TO_KHAI_CU",
+    "CONG_BAO_A",
+    "CONG_BAO_B",
+    "CONG_VAN",
+    "EXCEL",
+]);
+
+const VALID_HANH_DONG = new Set([
+    "CHUA_XAC_DINH",
+    "TAO_MOI",
+    "CAP_NHAT_BO_SUNG",
+    "GHI_DE_CO_CHON_LOC",
+    "BO_QUA",
+]);
+
+const VALID_ITEM_STATUS = new Set([
+    "CHO_DUYET",
+    "CAN_TRA_SOAT",
+    "DA_DUYET",
+    "DA_AP_DUNG",
+    "TU_CHOI",
+    "LOI",
+]);
+
+const LOCKED_BATCH_STATUSES = new Set(["CHO_PHE_DUYET", "DA_AP_DUNG", "HOAN_TAT"]);
+const FINALIZED_BATCH_STATUSES = new Set(["DA_AP_DUNG", "HOAN_TAT"]);
+const ACTIVE_DUPLICATE_CHECKSUM_STATUSES = [
+    "MOI_TAO",
+    "CHO_DOI_SOAT",
+    "CHO_PHE_DUYET",
+    "CHO_DUYET",
+    "DA_AP_DUNG",
+    "HOAN_TAT",
+    "DA_AP_DUNG_MOT_PHAN",
+    "AP_DUNG_MOT_PHAN",
+];
+
+const SPREADSHEET_EXTS = new Set(["xlsx", "xls", "csv"]);
+
+const BATCH_STATUS_LABELS_VI = {
+    MOI_TAO: "Mới tạo",
+    CHO_DUYET: "Chờ đối soát / duyệt",
+    CHO_RA_SOAT: "Đang rà soát",
+    CHO_DOI_SOAT: "Đang hiệu chỉnh",
+    CHO_PHE_DUYET: "Chờ phê duyệt",
+    BI_TU_CHOI: "Bị từ chối",
+    DA_DUYET: "Đã duyệt sẵn sàng",
+    DA_AP_DUNG: "Đã cập nhật hệ thống",
+    HOAN_TAT: "Đã cập nhật hệ thống",
+    MOT_PHAN: "Đã cập nhật một phần",
+    DA_AP_DUNG_MOT_PHAN: "Đã cập nhật một phần",
+    AP_DUNG_MOT_PHAN: "Đã cập nhật một phần",
+    LOI: "Lỗi xử lý",
+};
+
+const formatBatchStatusVi = (status) =>
+    BATCH_STATUS_LABELS_VI[String(status || "").toUpperCase()] || "Đang xử lý";
+
+const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== "";
+const cleanStr = (v) => (hasVal(v) ? String(v).trim() : null);
+const cleanDate = (v) => {
+    if (!hasVal(v)) return null;
+    const parsed = parseFlexibleDateValue(v);
+    if (!parsed.error && parsed.value) return parsed.value;
+    const d = dayjs(v);
+    return d.isValid() ? d.format("YYYY-MM-DD") : null;
+};
+const cleanInt = (v) => {
+    if (!hasVal(v)) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+};
+const cleanDecimal = (v) => {
+    if (!hasVal(v)) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+};
+const parseBool = (v, def = false) => {
+    if (v === undefined || v === null || v === "") return def;
+    return v === true || v === "true" || v === 1 || v === "1";
+};
+
+const normalizeSoDon = (val) => {
+    const s = cleanStr(val);
+    if (!s) return null;
+    return s.replace(/[\s-]+/g, "").toUpperCase() || null;
+};
+
+const toEpochSeconds = (dt) => {
+    if (!dt) return null;
+    const ms = new Date(dt).getTime();
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+};
+
+/**
+ * Chuẩn hóa phản hồi lỗi an toàn cho client:
+ * - Luôn log chi tiết lỗi ra server.
+ * - Tuyệt đối không trả trực tiếp thông báo Sequelize/SQL (tên DB, bảng, constraint) ra client.
+ */
+const resolveSafeErrorResponse = (error, context = "") => {
+    console.error(`[AutoFill]${context ? ` [${context}]` : ""} Error:`, error);
+
+    if (error instanceof BusinessValidationError || (Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode < 500)) {
+        return {
+            status: error.statusCode || 400,
+            message: error.message || "Dữ liệu không hợp lệ, vui lòng kiểm tra lại.",
+            errorType: error.name || "BusinessValidationError",
+        };
+    }
+
+    const errName = error?.name || "";
+    const errno = error?.parent?.errno ?? error?.original?.errno ?? null;
+
+    if (errName === "SequelizeForeignKeyConstraintError" || errno === 1452) {
+        return {
+            status: 400,
+            message:
+                "Dữ liệu tham chiếu không hợp lệ (ví dụ: nhóm sản phẩm/dịch vụ, quốc gia hoặc hồ sơ liên kết không tồn tại trong danh mục).",
+            errorType: "SequelizeForeignKeyConstraintError",
+        };
+    }
+
+    if (errName === "SequelizeUniqueConstraintError" || errno === 1062) {
+        return {
+            status: 409,
+            message: "Dữ liệu bị trùng lặp, vui lòng kiểm tra lại.",
+            errorType: "SequelizeUniqueConstraintError",
+        };
+    }
+
+    if (errName === "SequelizeValidationError") {
+        return {
+            status: 400,
+            message: "Dữ liệu không hợp lệ theo quy tắc kiểm tra. Vui lòng rà soát lại thông tin trước khi thực hiện.",
+            errorType: "SequelizeValidationError",
+        };
+    }
+
+    return {
+        status: 500,
+        message: "Không thể cập nhật dữ liệu do lỗi xử lý trên máy chủ. Vui lòng liên hệ quản trị viên.",
+        errorType: errName || "InternalServerError",
+    };
+};
+
+const normalizedSoDonSqlExpr = Sequelize.fn(
+    "REPLACE",
+    Sequelize.fn(
+        "REPLACE",
+        Sequelize.fn("UPPER", Sequelize.fn("TRIM", Sequelize.col("soDon"))),
+        "-",
+        ""
+    ),
+    " ",
+    ""
+);
+
+const writeAutoFillAuditLog = async ({ batchId, revision = 1, action, req, detailJson = null, transaction = null }) => {
+    return await AutoFillAuditLog.create(
+        {
+            batchId,
+            revision: revision || 1,
+            action,
+            actorMaNhanSu: req?.user?.maNhanSu || "SYSTEM",
+            actorRole: req?.user?.role || null,
+            detailJson,
+        },
+        { transaction }
+    );
+};
+
+const findActiveDonMatch = async ({ soDon, maHoSoTTHC, maDonDangKy }, transaction = null, lock = false) => {
+    const lockOpt = lock && transaction ? { lock: transaction.LOCK.UPDATE } : {};
+    if (cleanStr(maDonDangKy)) {
+        const byCode = await DonDangKy.findOne({
+            where: { maDonDangKy: cleanStr(maDonDangKy), daXoa: false, donGoc: 0 },
+            transaction,
+            ...lockOpt,
+        });
+        if (byCode) return byCode;
+    }
+
+    const norm = normalizeSoDon(soDon);
+    const cleanTTHC = cleanStr(maHoSoTTHC);
+
+    if (norm) {
+        const don = await DonDangKy.findOne({
+            where: {
+                daXoa: false,
+                donGoc: 0,
+                [Op.or]: [
+                    { soDon: cleanStr(soDon) },
+                    Sequelize.where(normalizedSoDonSqlExpr, norm),
+                ],
+            },
+            transaction,
+            ...lockOpt,
+        });
+        if (don) return don;
+    }
+
+    if (cleanTTHC) {
+        return await DonDangKy.findOne({
+            where: {
+                daXoa: false,
+                donGoc: 0,
+                maHoSoTTHC: cleanTTHC,
+            },
+            transaction,
+            ...lockOpt,
+        });
+    }
+
+    return null;
+};
+
+const findActiveGCNMatch = async ({ idGCN, soBang, soDon }, transaction = null, lock = false) => {
+    const lockOpt = lock && transaction ? { lock: transaction.LOCK.UPDATE } : {};
+    if (cleanInt(idGCN)) {
+        const byId = await GCN_NH.findOne({
+            where: { id: cleanInt(idGCN), daXoa: { [Op.ne]: true } },
+            transaction,
+            ...lockOpt,
+        });
+        if (byId) return byId;
+    }
+
+    const cleanBang = cleanStr(soBang);
+    if (cleanBang) {
+        const gcn = await GCN_NH.findOne({
+            where: {
+                soBang: cleanBang,
+                daXoa: { [Op.ne]: true },
+                [Op.or]: [{ bangGoc: null }, { bangGoc: 0 }, { bangGoc: false }],
+            },
+            transaction,
+            ...lockOpt,
+        });
+        if (gcn) return gcn;
+    }
+
+    const norm = normalizeSoDon(soDon);
+    if (norm) {
+        return await GCN_NH.findOne({
+            where: {
+                daXoa: { [Op.ne]: true },
+                [Op.or]: [{ bangGoc: null }, { bangGoc: 0 }, { bangGoc: false }],
+                [Op.and]: [
+                    {
+                        [Op.or]: [
+                            { soDon: cleanStr(soDon) },
+                            Sequelize.where(normalizedSoDonSqlExpr, norm),
+                        ],
+                    },
+                ],
+            },
+            transaction,
+            ...lockOpt,
+        });
+    }
+
+    return null;
+};
+
+const buildCurrentDbSnapshot = async ({ don, gcn, transaction = null }) => {
+    if (!don && !gcn) {
+        return { snapshot: null, expectedUpdatedAt: null };
+    }
+
+    let kh = null;
+    let nh = null;
+    const idKH = don?.idKhachHang ?? gcn?.idKhachHang;
+    const maNH = don?.maNhanHieu ?? gcn?.maNhanHieu;
+
+    if (idKH) {
+        kh = await KhachHangCuoi.findByPk(idKH, {
+            attributes: ["id", "maKhachHang", "tenKhachHang", "diaChi"],
+            transaction,
+        });
+    }
+    if (maNH) {
+        nh = await NhanHieu.findByPk(maNH, {
+            attributes: ["maNhanHieu", "tenNhanHieu"],
+            transaction,
+        });
+    }
+
+    const primaryRecord = don || gcn;
+    const snapshot = {
+        maDonDangKy: don?.maDonDangKy || null,
+        soDon: don?.soDon || gcn?.soDon || null,
+        maHoSo: don?.maHoSo || gcn?.maHoSo || null,
+        maHoSoTTHC: don?.maHoSoTTHC || null,
+        ngayNopDon: don?.ngayNopDon || gcn?.ngayNopDon || null,
+        trangThaiDon: don?.trangThaiDon || gcn?.trangThaiDon || null,
+        soCongBaoDon: don?.soCongBaoDon || null,
+        ngayCongBoDon: don?.ngayCongBoDon || null,
+        idGCN: gcn?.id || don?.idGCN_NH || null,
+        soBang: gcn?.soBang || don?.soBang || null,
+        ngayCapBang: gcn?.ngayCapBang || don?.ngayCapBang || null,
+        soCongBao: gcn?.soCongBao || null,
+        ngayCongBo: gcn?.ngayCongBo || null,
+        maNhanHieu: maNH || null,
+        tenNhanHieu: nh?.tenNhanHieu || null,
+        idKhachHang: idKH || null,
+        maKhachHang: kh?.maKhachHang || null,
+        tenKhachHang: kh?.tenKhachHang || null,
+        diaChiKhachHang: kh?.diaChi || null,
+        idDaiDienSHTT: don?.idDaiDienSHTT || gcn?.idDaiDienSHTT || null,
+        daiDienSHTT: don?.daiDienSHTT || gcn?.daiDienSHTT || null,
+        updatedAt: primaryRecord?.updatedAt || null,
+        gcnUpdatedAt: gcn?.updatedAt || null,
+    };
+
+    return {
+        snapshot,
+        expectedUpdatedAt: primaryRecord?.updatedAt || null,
+    };
+};
+
+const evaluateItemMatch = async ({
+    nguonDuLieu,
+    raw = {},
+    normalized = {},
+    rowErrors = [],
+    forcedMaDonDangKy = null,
+    forcedIdGCN = null,
+    context = null,
+    transaction = null,
+}) => {
+    const soDon = cleanStr(raw.soDon ?? normalized.soDon);
+    const soBang = cleanStr(raw.soBang ?? normalized.soBang);
+    const soCongVan = cleanStr(raw.soCongVan ?? normalized.soCongVan);
+    const maHoSoTTHC = cleanStr(raw.maHoSoTTHC ?? normalized.maHoSoTTHC);
+    const maThamChieuToKhai = cleanStr(raw.maThamChieuToKhai ?? normalized.maThamChieuToKhai);
+
+    const matchedDon = await findActiveDonMatch(
+        { soDon, maHoSoTTHC, maDonDangKy: forcedMaDonDangKy },
+        transaction
+    );
+    const matchedGCN = await findActiveGCNMatch(
+        { idGCN: forcedIdGCN, soBang, soDon },
+        transaction
+    );
+
+    const primaryForLock = nguonDuLieu === "CONG_BAO_B" ? (matchedGCN || matchedDon) : matchedDon;
+    const { snapshot, expectedUpdatedAt } = await buildCurrentDbSnapshot({
+        don: matchedDon,
+        gcn: matchedGCN,
+        transaction,
+    });
+
+    const warnings = [...rowErrors];
+    let hasHardError = rowErrors.length > 0;
+    let hasConflict = false;
+
+    const parserNote = cleanStr(raw.luuYTraSoat ?? normalized.luuYTraSoat);
+    if (parserNote) {
+        warnings.push(parserNote);
+    }
+
+    if (cleanStr(normalized.loaiThongBao) === "QUYET_DINH_CHAM_DUT") {
+        hasConflict = true;
+    }
+
+    if ((nguonDuLieu === "CONG_BAO_A" || nguonDuLieu === "CONG_VAN") && !matchedDon) {
+        warnings.push("Chưa tìm thấy đơn đăng ký đang theo dõi khớp với số đơn hoặc mã TTHC.");
+        hasConflict = true;
+    }
+    if (nguonDuLieu === "CONG_BAO_B" && !matchedGCN && !matchedDon) {
+        warnings.push("Chưa tìm thấy văn bằng hoặc đơn đăng ký đang theo dõi để cập nhật Công báo B.");
+        hasConflict = true;
+    }
+
+    if (nguonDuLieu === "CONG_VAN" && matchedDon && soCongVan) {
+        const dupCV = await LichSuThamDinh.findOne({
+            where: { maDonDangKy: matchedDon.maDonDangKy, soCongVan },
+            transaction,
+        });
+        if (dupCV) {
+            warnings.push(
+                `Công văn số "${soCongVan}" đã có trong lịch sử thẩm định của đơn ${matchedDon.soDon || matchedDon.maDonDangKy}.`
+            );
+            hasConflict = true;
+        }
+    }
+
+    // Kiểm tra lệch tên chủ đơn với danh mục khách hàng
+    const incomingChuDonTen = cleanStr(
+        normalized.chuDon?.tenKhachHang ?? normalized.tenChuDonTrenDon ?? normalized.tenKhachHang
+    );
+    if (matchedDon?.idKhachHang && incomingChuDonTen && snapshot?.tenKhachHang) {
+        if (snapshot.tenKhachHang.trim().toLowerCase() !== incomingChuDonTen.toLowerCase()) {
+            warnings.push(
+                `Tên chủ đơn trên tài liệu ("${incomingChuDonTen}") khác với danh mục khách hàng ("${snapshot.tenKhachHang}"). Thông tin khách hàng hiện có sẽ được giữ nguyên không ghi đè.`
+            );
+            hasConflict = true;
+        }
+    }
+
+    const guqNormPreview = normalizeGUQFields({
+        giayUyQuyenGoc: normalized.giayUyQuyenGoc,
+        maUyQuyen: normalized.maUyQuyen,
+        trangThaiBanGocGUQ: normalized.trangThaiBanGocGUQ,
+        hanNopBanGocGUQ: normalized.hanNopBanGocGUQ,
+        ngayNopBanGocGUQ: normalized.ngayNopBanGocGUQ,
+        ngayNopDon: normalized.ngayNopDon || matchedDon?.ngayNopDon,
+        isRelaxedIPACMode: true,
+    });
+    const resolutionPreview = await buildResolutionPreview({
+        nguonDuLieu,
+        payload: normalized,
+        matchedDon,
+        guqNorm: guqNormPreview,
+        context,
+        transaction,
+    });
+    if (resolutionPreview.hasConflict) {
+        hasConflict = true;
+    }
+    if (Array.isArray(resolutionPreview.warnings) && resolutionPreview.warnings.length > 0) {
+        warnings.push(...resolutionPreview.warnings);
+    }
+
+    let hanhDongDuKien = cleanStr(raw.hanhDongDuKien);
+    if (!hanhDongDuKien || !VALID_HANH_DONG.has(hanhDongDuKien)) {
+        if (nguonDuLieu === "CONG_BAO_A" || nguonDuLieu === "CONG_VAN") {
+            hanhDongDuKien = matchedDon ? "CAP_NHAT_BO_SUNG" : "CHUA_XAC_DINH";
+        } else if (nguonDuLieu === "CONG_BAO_B") {
+            hanhDongDuKien = matchedGCN || matchedDon ? "CAP_NHAT_BO_SUNG" : "CHUA_XAC_DINH";
+        } else {
+            hanhDongDuKien = matchedDon ? "CAP_NHAT_BO_SUNG" : "TAO_MOI";
+        }
+    }
+
+    let matchStatus = "CHUA_DOI_CHIEU";
+    if (hasHardError) {
+        matchStatus = "ROW_ERROR";
+    } else if (hasConflict) {
+        matchStatus = "MATCH_CONFLICT";
+    } else if (matchedDon || matchedGCN) {
+        matchStatus = "MATCH_EXACT";
+    } else if (hanhDongDuKien === "TAO_MOI") {
+        matchStatus = "MATCH_NEW";
+    }
+
+    const trangThaiDoiSoat = hasHardError ? "LOI" : hasConflict ? "CAN_TRA_SOAT" : "CHO_DUYET";
+    const selectedForApply = hasHardError ? false : (raw.selectedForApply !== undefined ? parseBool(raw.selectedForApply, true) : true);
+
+    const dedupedWarnings = [...new Set(warnings.filter(Boolean))];
+    const snapshotWithPreview = {
+        ...(snapshot || {}),
+        resolutionPreview,
+    };
+
+    return {
+        soDon,
+        soBang,
+        soCongVan,
+        maHoSoTTHC,
+        maThamChieuToKhai,
+        maDonDangKyMatched: matchedDon?.maDonDangKy || null,
+        idGCNMatched: matchedGCN?.id || null,
+        hanhDongDuKien,
+        trangThaiDoiSoat,
+        matchStatus,
+        selectedForApply,
+        luuYTraSoat: dedupedWarnings.length > 0 ? dedupedWarnings.join(" | ") : null,
+        loiChiTiet: hasHardError ? rowErrors.join(" | ") : null,
+        expectedUpdatedAt: primaryForLock ? expectedUpdatedAt : null,
+        currentDbSnapshotJson: snapshotWithPreview,
+    };
+};
+
+const recomputeBatchStats = async (batchId, { keepStatus = false, transaction = null } = {}) => {
+    const batch = await AutoFillImportBatch.findByPk(batchId, { transaction });
+    if (!batch) return;
+
+    const items = await AutoFillImportItem.findAll({
+        where: { idBatch: batchId },
+        attributes: ["trangThaiDoiSoat", "matchStatus", "selectedForApply"],
+        raw: true,
+        transaction,
+    });
+
+    const tongSoBanGhi = items.length;
+    const soBanGhiCanTraSoat = items.filter(
+        (i) => i.trangThaiDoiSoat === "CAN_TRA_SOAT" || i.matchStatus === "MATCH_CONFLICT"
+    ).length;
+    const soBanGhiDaApDung = items.filter((i) => i.trangThaiDoiSoat === "DA_AP_DUNG").length;
+    const soBanGhiLoi = items.filter(
+        (i) => i.trangThaiDoiSoat === "LOI" || i.matchStatus === "ROW_ERROR"
+    ).length;
+    const soBanGhiHopLe = items.filter(
+        (i) => i.matchStatus !== "ROW_ERROR" && i.trangThaiDoiSoat !== "LOI"
+    ).length;
+
+    const updateFields = {
+        tongSoBanGhi,
+        soBanGhiHopLe,
+        soBanGhiCanTraSoat,
+        soBanGhiDaApDung,
+        soBanGhiLoi,
+    };
+
+    if (!keepStatus && !LOCKED_BATCH_STATUSES.has(batch.trangThaiBatch) && batch.trangThaiBatch !== "BI_TU_CHOI") {
+        if (tongSoBanGhi > 0 && soBanGhiDaApDung === tongSoBanGhi) {
+            updateFields.trangThaiBatch = "HOAN_TAT";
+        } else if (soBanGhiDaApDung > 0) {
+            const remainingPending = items.some((i) => ["CHO_DUYET", "CAN_TRA_SOAT", "DA_DUYET"].includes(i.trangThaiDoiSoat));
+            updateFields.trangThaiBatch = remainingPending ? "DA_AP_DUNG_MOT_PHAN" : "HOAN_TAT";
+        } else if (!batch.trangThaiBatch || batch.trangThaiBatch === "NHAP") {
+            updateFields.trangThaiBatch = "CHO_DOI_SOAT";
+        }
+    }
+
+    await batch.update(updateFields, { transaction });
+};
+
+const generateMaBatch = () =>
+    `AF_${dayjs().format("YYYYMMDD_HHmmss")}_${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+
+const generateCommitCode = (batchId) =>
+    `AUTOFILL-${dayjs().format("YYYYMMDD")}-${String(batchId).padStart(4, "0")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+
+const formatBatchResponse = (batchInstance) => {
+    const plain = typeof batchInstance?.toJSON === "function" ? batchInstance.toJSON() : { ...batchInstance };
+    plain.ngayApDung = plain.appliedAt || null;
+    return plain;
+};
+
+export const createAutoFillBatch = async (req, res) => {
+    const t = await AutoFillImportBatch.sequelize.transaction();
+    let savedFileFullPath = null;
+    const cleanupUploadedFiles = () => {
+        if (savedFileFullPath && fs.existsSync(savedFileFullPath)) {
+            try {
+                fs.unlinkSync(savedFileFullPath);
+            } catch {}
+            savedFileFullPath = null;
+        }
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+            try {
+                fs.unlinkSync(req.file.path);
+            } catch {}
+        }
+    };
+
+    try {
+        let body = req.body || {};
+        if (typeof body.payload === "string") {
+            try {
+                body = { ...body, ...JSON.parse(body.payload) };
+            } catch {
+                cleanupUploadedFiles();
+                await t.rollback();
+                return res.status(400).json({ message: "Dữ liệu gửi lên không đúng định dạng." });
+            }
+        }
+
+        const rawImportCode = cleanStr(body.loaiImportCode)?.toUpperCase() || null;
+        let nguonDuLieu = cleanStr(body.nguonDuLieu)?.toUpperCase() || null;
+        if (!nguonDuLieu && rawImportCode && IMPORT_CODE_TO_NGUON[rawImportCode]) {
+            nguonDuLieu = IMPORT_CODE_TO_NGUON[rawImportCode];
+        }
+        const loaiImportCode = rawImportCode || (nguonDuLieu ? NGUON_TO_IMPORT_CODE[nguonDuLieu] || null : null);
+
+        if (!nguonDuLieu || !VALID_NGUON_DU_LIEU.has(nguonDuLieu)) {
+            cleanupUploadedFiles();
+            await t.rollback();
+            return res.status(400).json({
+                message: "Loại nguồn nhập liệu không hợp lệ.",
+            });
+        }
+
+        let duongDanFileNguon = cleanStr(body.duongDanFileNguon);
+        let tenFileNguon = cleanStr(body.tenFileNguon);
+        let checksumSha256 = cleanStr(body.checksumSha256);
+        let headerValidationJson = body.headerValidationJson || null;
+        let parsedSpreadsheetItems = null;
+
+        if (req.file) {
+            const buffer = req.file.buffer || fs.readFileSync(req.file.path);
+            checksumSha256 = checksumSha256 || crypto.createHash("sha256").update(buffer).digest("hex");
+            tenFileNguon = tenFileNguon || req.file.originalname;
+            const fileExt = path.extname(req.file.originalname || "").toLowerCase().replace(/^\./, "");
+
+            try {
+                const saved = saveBufferToCategory(buffer, {
+                    category: "autofill",
+                    mimeType: req.file.mimetype,
+                    originalName: req.file.originalname,
+                    allowedExts: new Set([...ALLOWED_EXTENSIONS, ...AUTOFILL_EXTENSIONS]),
+                });
+                savedFileFullPath = saved.fullPath;
+                duongDanFileNguon = saved.relativePath;
+
+                if (SPREADSHEET_EXTS.has(saved.ext) || SPREADSHEET_EXTS.has(fileExt)) {
+                    const parsedResult = parseAutoFillSpreadsheetBuffer(buffer, {
+                        originalName: req.file.originalname,
+                        nguonDuLieu,
+                        loaiImportCode,
+                    });
+                    headerValidationJson = parsedResult.headerValidationJson;
+                    if (!headerValidationJson.valid) {
+                        cleanupUploadedFiles();
+                        await t.rollback();
+                        return res.status(400).json({
+                            message: `Tệp thiếu cột bắt buộc: ${headerValidationJson.missingRequiredColumns
+                                .map(formatMissingColumnGroupVi)
+                                .join(", ")}.`,
+                            headerValidationJson,
+                        });
+                    }
+                    parsedSpreadsheetItems = parsedResult.parsedItems;
+                }
+            } catch (err) {
+                cleanupUploadedFiles();
+                await t.rollback();
+                return res.status(400).json({ message: err.message });
+            }
+            if (req.file.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        }
+
+        let itemsInput = parsedSpreadsheetItems;
+        if (!itemsInput) {
+            itemsInput = body.items;
+            if (typeof itemsInput === "string") {
+                try {
+                    itemsInput = JSON.parse(itemsInput);
+                } catch {
+                    cleanupUploadedFiles();
+                    await t.rollback();
+                    return res.status(400).json({ message: "Danh sách dữ liệu đọc từ tệp không đúng định dạng." });
+                }
+            }
+        }
+
+        if (!Array.isArray(itemsInput) || itemsInput.length === 0) {
+            cleanupUploadedFiles();
+            await t.rollback();
+            return res.status(400).json({ message: "Tệp không có dòng dữ liệu nào để nhập." });
+        }
+
+        tenFileNguon = tenFileNguon || `manual_${nguonDuLieu}_${dayjs().format("YYYYMMDD_HHmmss")}.json`;
+        if (!checksumSha256) {
+            checksumSha256 = crypto
+                .createHash("sha256")
+                .update(JSON.stringify({ nguonDuLieu, loaiImportCode, items: itemsInput }))
+                .digest("hex");
+        }
+
+        const forceReimport = parseBool(body.forceReimport, false);
+        if (!forceReimport) {
+            const existingBatch = await AutoFillImportBatch.findOne({
+                where: {
+                    checksumSha256,
+                    trangThaiBatch: { [Op.in]: ACTIVE_DUPLICATE_CHECKSUM_STATUSES },
+                },
+                transaction: t,
+            });
+            if (existingBatch) {
+                cleanupUploadedFiles();
+                await t.rollback();
+                return res.status(409).json({
+                    message: `Tệp dữ liệu này đã được nhập trước đó ở lô "${existingBatch.maBatch}" (trạng thái: ${formatBatchStatusVi(existingBatch.trangThaiBatch)}).`,
+                    existingBatch: {
+                        id: existingBatch.id,
+                        maBatch: existingBatch.maBatch,
+                        trangThaiBatch: existingBatch.trangThaiBatch,
+                        commitCode: existingBatch.commitCode || null,
+                    },
+                });
+            }
+        }
+
+        const batch = await AutoFillImportBatch.create(
+            {
+                maBatch: generateMaBatch(),
+                loaiImportCode,
+                revision: 1,
+                maQuocGia: cleanStr(body.maQuocGia)?.toUpperCase() || "VN",
+                loaiDoiTuong: cleanStr(body.loaiDoiTuong)?.toUpperCase() || "NHAN_HIEU",
+                nguonDuLieu,
+                tenFileNguon,
+                duongDanFileNguon,
+                checksumSha256,
+                soCongBao: cleanStr(body.soCongBao),
+                ngayCongBao: cleanDate(body.ngayCongBao),
+                trangThaiBatch: "CHO_DOI_SOAT",
+                maNhanSuTao: req.user?.maNhanSu || null,
+                ghiChu: cleanStr(body.ghiChu),
+                headerValidationJson,
+            },
+            { transaction: t }
+        );
+
+        const resolutionContext = await buildBatchResolutionContext(itemsInput, { transaction: t });
+        const itemsToCreate = [];
+        for (let idx = 0; idx < itemsInput.length; idx++) {
+            const raw = itemsInput[idx] && typeof itemsInput[idx] === "object" ? itemsInput[idx] : {};
+            const normalized =
+                raw.normalizedPayloadJson && typeof raw.normalizedPayloadJson === "object"
+                    ? { ...raw.normalizedPayloadJson }
+                    : { ...raw };
+            const rowErrors = Array.isArray(raw.rowErrors) ? [...raw.rowErrors] : [];
+
+            const evaluated = await evaluateItemMatch({
+                nguonDuLieu,
+                raw,
+                normalized,
+                rowErrors,
+                context: resolutionContext,
+                transaction: t,
+            });
+
+            itemsToCreate.push({
+                idBatch: batch.id,
+                dongSo: cleanInt(raw.dongSo) ?? idx + 1,
+                ...evaluated,
+                rawExtractedJson: raw.rawExtractedJson ?? raw,
+                normalizedPayloadJson: normalized,
+            });
+        }
+
+        await AutoFillImportItem.bulkCreate(itemsToCreate, { transaction: t });
+        await recomputeBatchStats(batch.id, { keepStatus: true, transaction: t });
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: 1,
+            action: "UPLOAD_PARSED",
+            req,
+            detailJson: {
+                nguonDuLieu,
+                loaiImportCode,
+                tenFileNguon,
+                checksumSha256,
+                tongSoBanGhi: itemsToCreate.length,
+                headerValidationJson,
+            },
+            transaction: t,
+        });
+        await t.commit();
+
+        const createdBatch = await AutoFillImportBatch.findByPk(batch.id, {
+            include: [{ model: AutoFillImportItem, as: "items" }],
+        });
+
+        return res.status(201).json({
+            message: "Đã tiếp nhận và đối chiếu lô dữ liệu thành công.",
+            data: formatBatchResponse(createdBatch),
+        });
+    } catch (error) {
+        cleanupUploadedFiles();
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "createAutoFillBatch");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const getAutoFillBatches = async (req, res) => {
+    try {
+        const { nguonDuLieu, loaiImportCode, trangThaiBatch, searchText, pageIndex = 1, pageSize = 20 } = req.query || {};
+        const page = Math.max(1, parseInt(pageIndex, 10) || 1);
+        const size = Math.min(Math.max(1, parseInt(pageSize, 10) || 20), 100);
+        const offset = (page - 1) * size;
+
+        const where = {};
+        if (cleanStr(nguonDuLieu)) where.nguonDuLieu = cleanStr(nguonDuLieu).toUpperCase();
+        if (cleanStr(loaiImportCode)) where.loaiImportCode = cleanStr(loaiImportCode).toUpperCase();
+        if (cleanStr(trangThaiBatch)) where.trangThaiBatch = cleanStr(trangThaiBatch).toUpperCase();
+        if (cleanStr(searchText)) {
+            const q = cleanStr(searchText);
+            where[Op.or] = [
+                { maBatch: { [Op.like]: `%${q}%` } },
+                { tenFileNguon: { [Op.like]: `%${q}%` } },
+                { soCongBao: { [Op.like]: `%${q}%` } },
+                { commitCode: { [Op.like]: `%${q}%` } },
+            ];
+        }
+
+        const { count: totalItems, rows } = await AutoFillImportBatch.findAndCountAll({
+            where,
+            order: [["createdAt", "DESC"], ["id", "DESC"]],
+            limit: size,
+            offset,
+        });
+
+        return res.status(200).json({
+            data: rows.map(formatBatchResponse),
+            pagination: {
+                totalItems,
+                totalPages: Math.ceil(totalItems / size),
+                pageIndex: page,
+                pageSize: size,
+            },
+        });
+    } catch (error) {
+        const safeErr = resolveSafeErrorResponse(error, "getAutoFillBatches");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const getAutoFillBatchDetail = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { trangThaiDoiSoat, matchStatus } = req.query || {};
+
+        const batch = await AutoFillImportBatch.findByPk(id);
+        if (!batch) {
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+
+        const itemWhere = { idBatch: batch.id };
+        if (cleanStr(trangThaiDoiSoat)) {
+            itemWhere.trangThaiDoiSoat = cleanStr(trangThaiDoiSoat).toUpperCase();
+        }
+        if (cleanStr(matchStatus)) {
+            itemWhere.matchStatus = cleanStr(matchStatus).toUpperCase();
+        }
+
+        const items = await AutoFillImportItem.findAll({
+            where: itemWhere,
+            order: [["dongSo", "ASC"], ["id", "ASC"]],
+        });
+
+        return res.status(200).json({
+            ...formatBatchResponse(batch),
+            items,
+        });
+    } catch (error) {
+        const safeErr = resolveSafeErrorResponse(error, "getAutoFillBatchDetail");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+const computePayloadDiffSummary = (oldObj = {}, newObj = {}) => {
+    const changes = {};
+    const keys = new Set([...Object.keys(oldObj || {}), ...Object.keys(newObj || {})]);
+    for (const k of keys) {
+        if (JSON.stringify(oldObj?.[k] ?? null) !== JSON.stringify(newObj?.[k] ?? null)) {
+            changes[k] = { before: oldObj?.[k] ?? null, after: newObj?.[k] ?? null };
+        }
+    }
+    return changes;
+};
+
+export const reviewAutoFillItem = async (req, res) => {
+    const t = await AutoFillImportItem.sequelize.transaction();
+    try {
+        const { id } = req.params;
+        const {
+            normalizedPayloadJson,
+            hanhDongDuKien,
+            trangThaiDoiSoat,
+            selectedForApply,
+            lyDoHieuChinh,
+            luuYTraSoat,
+            maDonDangKyMatched,
+            idGCNMatched,
+        } = req.body || {};
+
+        const item = await AutoFillImportItem.findByPk(id, { transaction: t });
+        if (!item) {
+            await t.rollback();
+            return res.status(404).json({ message: "Không tìm thấy dòng dữ liệu này." });
+        }
+
+        const batch = await AutoFillImportBatch.findByPk(item.idBatch, {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        if (!batch) {
+            await t.rollback();
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+
+        if (batch.snapshotLockedAt || LOCKED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
+            await t.rollback();
+            return res.status(409).json({
+                message: `Lô đang bị khóa (${formatBatchStatusVi(batch.trangThaiBatch)}), cần mở hiệu chỉnh lại trước khi sửa dữ liệu.`,
+            });
+        }
+
+        if (item.trangThaiDoiSoat === "DA_AP_DUNG") {
+            await t.rollback();
+            return res.status(400).json({ message: "Dòng dữ liệu này đã được cập nhật vào hệ thống, không thể sửa lại." });
+        }
+
+        const fieldChanges = {};
+        let payloadEdited = false;
+
+        if (normalizedPayloadJson !== undefined) {
+            if (!normalizedPayloadJson || typeof normalizedPayloadJson !== "object" || Array.isArray(normalizedPayloadJson)) {
+                await t.rollback();
+                return res.status(400).json({ message: "Dữ liệu chỉnh sửa gửi lên không hợp lệ." });
+            }
+            const payloadDiff = computePayloadDiffSummary(item.normalizedPayloadJson || {}, normalizedPayloadJson);
+            if (Object.keys(payloadDiff).length > 0) {
+                payloadEdited = true;
+                fieldChanges.normalizedPayloadJson = payloadDiff;
+                const role = String(req.user?.role || "").toLowerCase().trim();
+                if (role === "staff" && !cleanStr(lyDoHieuChinh) && !cleanStr(item.lyDoHieuChinh)) {
+                    await t.rollback();
+                    return res.status(400).json({
+                        message: "Vui lòng nhập lý do khi chỉnh sửa dữ liệu trích xuất.",
+                    });
+                }
+            }
+            item.normalizedPayloadJson = normalizedPayloadJson;
+            if (normalizedPayloadJson.soDon !== undefined) item.soDon = cleanStr(normalizedPayloadJson.soDon);
+            if (normalizedPayloadJson.soBang !== undefined) item.soBang = cleanStr(normalizedPayloadJson.soBang);
+            if (normalizedPayloadJson.soCongVan !== undefined) item.soCongVan = cleanStr(normalizedPayloadJson.soCongVan);
+            if (normalizedPayloadJson.maHoSoTTHC !== undefined) item.maHoSoTTHC = cleanStr(normalizedPayloadJson.maHoSoTTHC);
+            if (normalizedPayloadJson.maThamChieuToKhai !== undefined) {
+                item.maThamChieuToKhai = cleanStr(normalizedPayloadJson.maThamChieuToKhai);
+            }
+        }
+
+        if (lyDoHieuChinh !== undefined) {
+            fieldChanges.lyDoHieuChinh = { before: item.lyDoHieuChinh, after: cleanStr(lyDoHieuChinh) };
+            item.lyDoHieuChinh = cleanStr(lyDoHieuChinh);
+        }
+
+        if (selectedForApply !== undefined) {
+            const nextSel = parseBool(selectedForApply, true);
+            if (nextSel !== Boolean(item.selectedForApply)) {
+                fieldChanges.selectedForApply = { before: Boolean(item.selectedForApply), after: nextSel };
+            }
+            item.selectedForApply = nextSel;
+        }
+
+        if (hanhDongDuKien !== undefined) {
+            if (!VALID_HANH_DONG.has(hanhDongDuKien)) {
+                await t.rollback();
+                return res.status(400).json({ message: "Hướng xử lý được chọn không hợp lệ." });
+            }
+            if (hanhDongDuKien !== item.hanhDongDuKien) {
+                fieldChanges.hanhDongDuKien = { before: item.hanhDongDuKien, after: hanhDongDuKien };
+            }
+            item.hanhDongDuKien = hanhDongDuKien;
+        }
+
+        if (maDonDangKyMatched !== undefined) item.maDonDangKyMatched = cleanStr(maDonDangKyMatched);
+        if (idGCNMatched !== undefined) item.idGCNMatched = cleanInt(idGCNMatched);
+
+        // Nếu payload hoặc matched target thay đổi, re-evaluate lại matchStatus, resolutionPreview & snapshot DB
+        if (payloadEdited || maDonDangKyMatched !== undefined || idGCNMatched !== undefined) {
+            const payloadObj = item.normalizedPayloadJson || {};
+            const reEval = await evaluateItemMatch({
+                nguonDuLieu: batch.nguonDuLieu,
+                raw: {
+                    hanhDongDuKien: item.hanhDongDuKien,
+                    selectedForApply: item.selectedForApply,
+                    luuYTraSoat: luuYTraSoat !== undefined ? luuYTraSoat : cleanStr(payloadObj.luuYTraSoat),
+                },
+                normalized: payloadObj,
+                rowErrors: [],
+                forcedMaDonDangKy: item.maDonDangKyMatched,
+                forcedIdGCN: item.idGCNMatched,
+                transaction: t,
+            });
+            item.maDonDangKyMatched = reEval.maDonDangKyMatched;
+            item.idGCNMatched = reEval.idGCNMatched;
+            item.matchStatus = reEval.matchStatus;
+            item.expectedUpdatedAt = reEval.expectedUpdatedAt;
+            item.currentDbSnapshotJson = reEval.currentDbSnapshotJson;
+            item.loiChiTiet = reEval.loiChiTiet;
+            if (trangThaiDoiSoat === undefined) {
+                item.trangThaiDoiSoat = reEval.trangThaiDoiSoat;
+            }
+            if (luuYTraSoat === undefined) {
+                item.luuYTraSoat = reEval.luuYTraSoat;
+            }
+        }
+
+        if (trangThaiDoiSoat !== undefined) {
+            if (!VALID_ITEM_STATUS.has(trangThaiDoiSoat) || trangThaiDoiSoat === "DA_AP_DUNG") {
+                await t.rollback();
+                return res.status(400).json({ message: "Trạng thái rà soát được chọn không hợp lệ." });
+            }
+            if (trangThaiDoiSoat !== item.trangThaiDoiSoat) {
+                fieldChanges.trangThaiDoiSoat = { before: item.trangThaiDoiSoat, after: trangThaiDoiSoat };
+            }
+            item.trangThaiDoiSoat = trangThaiDoiSoat;
+        }
+        if (luuYTraSoat !== undefined) {
+            item.luuYTraSoat = cleanStr(luuYTraSoat);
+        }
+
+        await item.save({ transaction: t });
+        await recomputeBatchStats(item.idBatch, { keepStatus: true, transaction: t });
+
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: batch.revision || 1,
+            action: "ITEM_REVIEWED",
+            req,
+            detailJson: {
+                itemId: item.id,
+                dongSo: item.dongSo,
+                soDon: item.soDon,
+                changes: fieldChanges,
+            },
+            transaction: t,
+        });
+
+        await t.commit();
+
+        return res.status(200).json({ message: "Đã lưu thông tin hiệu chỉnh.", data: item });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "reviewAutoFillItem");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const submitAutoFillBatch = async (req, res) => {
+    const t = await AutoFillImportBatch.sequelize.transaction();
+    try {
+        const { id } = req.params;
+        const batch = await AutoFillImportBatch.findByPk(id, {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        if (!batch) {
+            await t.rollback();
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+
+        if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
+            await t.rollback();
+            return res.status(409).json({ message: "Lô này đã cập nhật hoàn tất vào hệ thống, không thể trình duyệt lại." });
+        }
+        if (batch.trangThaiBatch === "CHO_PHE_DUYET") {
+            await t.rollback();
+            return res.status(409).json({ message: "Lô này đang chờ Quản lý phê duyệt." });
+        }
+
+        const items = await AutoFillImportItem.findAll({
+            where: { idBatch: batch.id },
+            order: [["dongSo", "ASC"], ["id", "ASC"]],
+            transaction: t,
+        });
+
+        const selectedItems = items.filter(
+            (i) => i.selectedForApply && i.hanhDongDuKien !== "BO_QUA" && i.trangThaiDoiSoat !== "TU_CHOI"
+        );
+        if (selectedItems.length === 0) {
+            await t.rollback();
+            return res.status(400).json({ message: "Chưa có dòng hợp lệ nào được chọn để trình phê duyệt." });
+        }
+
+        const blockingItems = selectedItems.filter(
+            (i) =>
+                i.matchStatus === "ROW_ERROR" ||
+                i.trangThaiDoiSoat === "LOI" ||
+                i.hanhDongDuKien === "CHUA_XAC_DINH"
+        );
+        if (blockingItems.length > 0) {
+            await t.rollback();
+            return res.status(400).json({
+                message: `Vẫn còn ${blockingItems.length} dòng đang chọn bị lỗi dữ liệu hoặc chưa chọn hướng xử lý.`,
+                blockingItems: blockingItems.map((i) => ({
+                    id: i.id,
+                    dongSo: i.dongSo,
+                    soDon: i.soDon,
+                    matchStatus: i.matchStatus,
+                    hanhDongDuKien: i.hanhDongDuKien,
+                    luuYTraSoat: i.luuYTraSoat,
+                })),
+            });
+        }
+
+        // Refresh nhẹ expectedUpdatedAt & snapshot DB tại thời điểm khóa snapshot
+        const submitContext = await buildBatchResolutionContext(selectedItems, { transaction: t });
+        for (const item of selectedItems) {
+            const matchedDon = item.maDonDangKyMatched
+                ? await findActiveDonMatch({ maDonDangKy: item.maDonDangKyMatched }, t)
+                : await findActiveDonMatch({ soDon: item.soDon, maHoSoTTHC: item.maHoSoTTHC }, t);
+            const matchedGCN = item.idGCNMatched
+                ? await findActiveGCNMatch({ idGCN: item.idGCNMatched }, t)
+                : await findActiveGCNMatch({ soBang: item.soBang, soDon: item.soDon }, t);
+            const { snapshot, expectedUpdatedAt } = await buildCurrentDbSnapshot({
+                don: matchedDon,
+                gcn: matchedGCN,
+                transaction: t,
+            });
+            const payload =
+                item.normalizedPayloadJson && typeof item.normalizedPayloadJson === "object"
+                    ? item.normalizedPayloadJson
+                    : {};
+            const guqNormSubmit = normalizeGUQFields({
+                giayUyQuyenGoc: payload.giayUyQuyenGoc,
+                maUyQuyen: payload.maUyQuyen,
+                trangThaiBanGocGUQ: payload.trangThaiBanGocGUQ,
+                hanNopBanGocGUQ: payload.hanNopBanGocGUQ,
+                ngayNopBanGocGUQ: payload.ngayNopBanGocGUQ,
+                ngayNopDon: payload.ngayNopDon || matchedDon?.ngayNopDon,
+                isRelaxedIPACMode: true,
+            });
+            const resolutionPreview = await buildResolutionPreview({
+                nguonDuLieu: batch.nguonDuLieu,
+                payload,
+                matchedDon,
+                guqNorm: guqNormSubmit,
+                context: submitContext,
+                transaction: t,
+            });
+            await item.update(
+                {
+                    maDonDangKyMatched: matchedDon?.maDonDangKy || item.maDonDangKyMatched,
+                    idGCNMatched: matchedGCN?.id || item.idGCNMatched,
+                    expectedUpdatedAt: batch.nguonDuLieu === "CONG_BAO_B"
+                        ? (matchedGCN?.updatedAt || matchedDon?.updatedAt || expectedUpdatedAt)
+                        : (matchedDon?.updatedAt || expectedUpdatedAt),
+                    currentDbSnapshotJson: {
+                        ...(snapshot || {}),
+                        resolutionPreview,
+                    },
+                },
+                { transaction: t }
+            );
+        }
+
+        const now = new Date();
+        await batch.update(
+            {
+                trangThaiBatch: "CHO_PHE_DUYET",
+                maNhanSuTrinh: req.user?.maNhanSu || null,
+                submittedAt: now,
+                snapshotLockedAt: now,
+                lyDoTuChoi: null,
+            },
+            { transaction: t }
+        );
+
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: batch.revision || 1,
+            action: "SUBMITTED",
+            req,
+            detailJson: {
+                selectedCount: selectedItems.length,
+                snapshotLockedAt: now.toISOString(),
+            },
+            transaction: t,
+        });
+
+        await t.commit();
+        const refreshed = await AutoFillImportBatch.findByPk(batch.id, {
+            include: [{ model: AutoFillImportItem, as: "items" }],
+        });
+        return res.status(200).json({
+            message: "Đã gửi lô dữ liệu chờ Quản lý phê duyệt.",
+            data: formatBatchResponse(refreshed),
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "submitAutoFillBatch");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const rejectAutoFillBatch = async (req, res) => {
+    const t = await AutoFillImportBatch.sequelize.transaction();
+    try {
+        const { id } = req.params;
+        const cleanReason = cleanStr(req.body?.lyDoTuChoi);
+        if (!cleanReason) {
+            await t.rollback();
+            return res.status(400).json({ message: "Vui lòng nhập lý do trả về để nhân viên kiểm tra lại." });
+        }
+
+        const batch = await AutoFillImportBatch.findByPk(id, {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        if (!batch) {
+            await t.rollback();
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+
+        if (batch.trangThaiBatch !== "CHO_PHE_DUYET") {
+            await t.rollback();
+            return res.status(409).json({
+                message: `Chỉ có thể từ chối lô đang chờ phê duyệt (trạng thái hiện tại: ${formatBatchStatusVi(batch.trangThaiBatch)}).`,
+            });
+        }
+
+        await batch.update(
+            {
+                trangThaiBatch: "BI_TU_CHOI",
+                lyDoTuChoi: cleanReason,
+                maNhanSuDuyet: req.user?.maNhanSu || null,
+            },
+            { transaction: t }
+        );
+
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: batch.revision || 1,
+            action: "REJECTED",
+            req,
+            detailJson: { lyDoTuChoi: cleanReason },
+            transaction: t,
+        });
+
+        await t.commit();
+        return res.status(200).json({
+            message: "Đã trả về lô nhập liệu.",
+            data: formatBatchResponse(batch),
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "rejectAutoFillBatch");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const reviseAutoFillBatch = async (req, res) => {
+    const t = await AutoFillImportBatch.sequelize.transaction();
+    try {
+        const { id } = req.params;
+        const batch = await AutoFillImportBatch.findByPk(id, {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        if (!batch) {
+            await t.rollback();
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+
+        if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
+            await t.rollback();
+            return res.status(409).json({ message: "Lô này đã cập nhật hoàn tất vào hệ thống, không thể mở hiệu chỉnh lại." });
+        }
+
+        if (batch.trangThaiBatch === "CHO_PHE_DUYET") {
+            const role = String(req.user?.role || "").toLowerCase().trim();
+            const isSubmitter = batch.maNhanSuTrinh && batch.maNhanSuTrinh === req.user?.maNhanSu;
+            if (!isSubmitter && role !== "admin" && role !== "ceo" && role !== "manager") {
+                await t.rollback();
+                return res.status(403).json({
+                    message: "Chỉ người đã trình hoặc Quản lý/Admin mới có quyền rút lô đang chờ duyệt về hiệu chỉnh.",
+                });
+            }
+        } else if (batch.trangThaiBatch !== "BI_TU_CHOI" && batch.trangThaiBatch !== "CHO_DOI_SOAT") {
+            await t.rollback();
+            return res.status(409).json({
+                message: `Không thể mở hiệu chỉnh từ trạng thái "${formatBatchStatusVi(batch.trangThaiBatch)}".`,
+            });
+        }
+
+        const nextRevision = (Number(batch.revision) || 1) + 1;
+        await batch.update(
+            {
+                revision: nextRevision,
+                trangThaiBatch: "CHO_DOI_SOAT",
+                snapshotLockedAt: null,
+            },
+            { transaction: t }
+        );
+
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: nextRevision,
+            action: "REVISED",
+            req,
+            detailJson: {
+                previousStatus: batch.trangThaiBatch,
+                newRevision: nextRevision,
+                ghiChu: cleanStr(req.body?.ghiChu),
+            },
+            transaction: t,
+        });
+
+        await t.commit();
+        return res.status(200).json({
+            message: "Đã mở lại lô để tiếp tục hiệu chỉnh.",
+            data: formatBatchResponse(batch),
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "reviseAutoFillBatch");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const getAutoFillBatchAuditLogs = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const batch = await AutoFillImportBatch.findByPk(id, { attributes: ["id", "maBatch"] });
+        if (!batch) {
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+
+        const logs = await AutoFillAuditLog.findAll({
+            where: { batchId: batch.id },
+            order: [["createdAt", "DESC"], ["id", "DESC"]],
+        });
+
+        return res.status(200).json({
+            batchId: batch.id,
+            maBatch: batch.maBatch,
+            data: logs,
+        });
+    } catch (error) {
+        const safeErr = resolveSafeErrorResponse(error, "getAutoFillBatchAuditLogs");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+const pickApplyValue = (currentVal, nextVal, overrideMode = false) => {
+    if (nextVal === undefined || nextVal === null || String(nextVal).trim() === "") return currentVal;
+    if (overrideMode) return nextVal;
+    if (currentVal === undefined || currentVal === null || String(currentVal).trim() === "") return nextVal;
+    return currentVal;
+};
+
+const buildDiffObject = (beforeObj, afterObj) => {
+    const diff = {};
+    const keys = new Set([...Object.keys(beforeObj || {}), ...Object.keys(afterObj || {})]);
+    for (const k of keys) {
+        const b = beforeObj?.[k] ?? null;
+        const a = afterObj?.[k] ?? null;
+        if (JSON.stringify(b) !== JSON.stringify(a)) {
+            diff[k] = { before: b, after: a };
+        }
+    }
+    return diff;
+};
+
+/**
+ * Kiểm tra trước các khóa ngoại tùy chọn để trả lỗi nghiệp vụ rõ ràng (HTTP 400) thay vì lỗi SQL thô.
+ */
+const validateOptionalRefIds = async ({ idDoiTac, idGUQ, maNhanHieu, idDaiDienSHTT } = {}, transaction = null) => {
+    const cleanDoiTac = cleanInt(idDoiTac);
+    if (cleanDoiTac) {
+        const dt = await DoiTac.findByPk(cleanDoiTac, { attributes: ["id"], transaction });
+        if (!dt) {
+            throw new BusinessValidationError("Đối tác tham chiếu không tồn tại trong hệ thống.", 400);
+        }
+    }
+
+    const cleanGUQ = cleanInt(idGUQ);
+    if (cleanGUQ) {
+        const guq = await GiayUyQuyen.findByPk(cleanGUQ, { attributes: ["id"], transaction });
+        if (!guq) {
+            throw new BusinessValidationError("Giấy ủy quyền tham chiếu không tồn tại trong hệ thống.", 400);
+        }
+    }
+
+    const cleanNH = cleanInt(maNhanHieu);
+    if (cleanNH) {
+        const nh = await NhanHieu.findByPk(cleanNH, { attributes: ["maNhanHieu"], transaction });
+        if (!nh) {
+            throw new BusinessValidationError("Nhãn hiệu tham chiếu không tồn tại trong hệ thống.", 400);
+        }
+    }
+
+    const cleanDD = cleanInt(idDaiDienSHTT);
+    if (cleanDD) {
+        const dd = await DaiDienSHTT.findOne({ where: { id: cleanDD, daXoa: false }, attributes: ["id"], transaction });
+        if (!dd) {
+            throw new BusinessValidationError("Tổ chức đại diện SHCN tham chiếu không tồn tại hoặc đã bị xóa.", 400);
+        }
+    }
+};
+
+export const applyAutoFillBatch = async (req, res) => {
+    const { id } = req.params;
+    const { itemIds } = req.body || {};
+
+    let batchSnapshotForLog = { id: Number(id), revision: 1 };
+    const t = await AutoFillImportBatch.sequelize.transaction();
+
+    try {
+        // 1. Pessimistic lock dòng Batch (SELECT ... FOR UPDATE)
+        const batch = await AutoFillImportBatch.findByPk(id, {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        if (!batch) {
+            await t.rollback();
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        batchSnapshotForLog = { id: batch.id, revision: batch.revision || 1 };
+
+        if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
+            await t.rollback();
+            return res.status(409).json({
+                message: "Lô này đã được cập nhật vào hệ thống trước đó.",
+                commitCode: batch.commitCode || null,
+            });
+        }
+
+        if (batch.trangThaiBatch === "BI_TU_CHOI") {
+            await t.rollback();
+            return res.status(409).json({
+                message: "Lô đang bị từ chối, vui lòng mở hiệu chỉnh và trình phê duyệt lại trước khi cập nhật.",
+            });
+        }
+
+        // 2. Phân quyền phê duyệt theo vai trò (Admin / CEO / Manager được tự phê duyệt lô của chính mình)
+        const actorRole = String(req.user?.role || "").trim().toLowerCase();
+        const isManagerOrAbove = ["admin", "ceo", "manager"].includes(actorRole);
+        const allowStaffSelfApprove = process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true";
+        const canSelfApprove = isManagerOrAbove || allowStaffSelfApprove;
+        const isSelfApproved = Boolean(
+            batch.maNhanSuTrinh && req.user?.maNhanSu && batch.maNhanSuTrinh === req.user.maNhanSu
+        );
+
+        if (isSelfApproved && !canSelfApprove) {
+            await t.rollback();
+            return res.status(403).json({
+                message:
+                    "Tài khoản nhân viên chưa được tự phê duyệt lô do chính mình trình. Vui lòng chờ Quản lý hoặc Ban giám đốc phê duyệt.",
+            });
+        }
+
+        // 3. Lấy danh sách dòng dữ liệu (hỗ trợ cả luồng đã trình duyệt CHO_PHE_DUYET lẫn luồng DA_DUYET)
+        const isWorkflowSubmitted = batch.trangThaiBatch === "CHO_PHE_DUYET";
+        const itemWhere = { idBatch: batch.id };
+        if (isWorkflowSubmitted) {
+            itemWhere.selectedForApply = true;
+            itemWhere.trangThaiDoiSoat = { [Op.notIn]: ["TU_CHOI", "DA_AP_DUNG"] };
+        } else {
+            itemWhere.trangThaiDoiSoat = "DA_DUYET";
+        }
+        if (Array.isArray(itemIds) && itemIds.length > 0) {
+            itemWhere.id = { [Op.in]: itemIds.map(Number).filter(Boolean) };
+        }
+
+        const items = await AutoFillImportItem.findAll({
+            where: itemWhere,
+            order: [["dongSo", "ASC"], ["id", "ASC"]],
+            transaction: t,
+        });
+
+        const blockingItems = items.filter(
+            (i) =>
+                Boolean(i.selectedForApply) &&
+                i.hanhDongDuKien !== "BO_QUA" &&
+                (i.hanhDongDuKien === "CHUA_XAC_DINH" ||
+                    i.trangThaiDoiSoat === "LOI" ||
+                    i.matchStatus === "ROW_ERROR")
+        );
+        if (blockingItems.length > 0) {
+            await t.rollback();
+            return res.status(400).json({
+                message:
+                    "Vẫn còn dòng dữ liệu đang lỗi hoặc chưa xác định hướng xử lý. Vui lòng hiệu chỉnh hoặc chọn Bỏ qua trước khi cập nhật.",
+            });
+        }
+
+        if (items.length === 0) {
+            await t.rollback();
+            return res.status(400).json({ message: "Không có dòng hợp lệ nào để cập nhật vào hệ thống." });
+        }
+
+        const actor = req.user?.maNhanSu || "SYSTEM";
+        const appliedResults = [];
+        const conflicts = [];
+
+        // 4. Pre-lock & Optimistic Locking check trên toàn bộ bản ghi đích trước khi ghi
+        const lockedTargets = new Map();
+        for (const item of items) {
+            if (item.hanhDongDuKien === "BO_QUA") continue;
+            const payload =
+                item.normalizedPayloadJson && typeof item.normalizedPayloadJson === "object"
+                    ? item.normalizedPayloadJson
+                    : {};
+
+            const don = await findActiveDonMatch(
+                {
+                    maDonDangKy: item.maDonDangKyMatched,
+                    soDon: item.soDon || payload.soDon,
+                    maHoSoTTHC: item.maHoSoTTHC || payload.maHoSoTTHC,
+                },
+                t,
+                true
+            );
+            const gcn = await findActiveGCNMatch(
+                {
+                    idGCN: item.idGCNMatched,
+                    soBang: item.soBang || payload.soBang,
+                    soDon: item.soDon || payload.soDon,
+                },
+                t,
+                true
+            );
+
+            const targetRecord = batch.nguonDuLieu === "CONG_BAO_B" ? (gcn || don) : don;
+            if (targetRecord && item.expectedUpdatedAt) {
+                const expectedSec = toEpochSeconds(item.expectedUpdatedAt);
+                const actualSec = toEpochSeconds(targetRecord.updatedAt);
+                if (expectedSec !== null && actualSec !== null && expectedSec !== actualSec) {
+                    conflicts.push({
+                        itemId: item.id,
+                        dongSo: item.dongSo,
+                        maDonDangKy: don?.maDonDangKy || item.maDonDangKyMatched || null,
+                        soDon: don?.soDon || item.soDon || null,
+                        soBang: gcn?.soBang || item.soBang || null,
+                        expectedUpdatedAt: item.expectedUpdatedAt,
+                        actualUpdatedAt: targetRecord.updatedAt,
+                    });
+                }
+            }
+
+            lockedTargets.set(item.id, { don, gcn });
+        }
+
+        if (conflicts.length > 0) {
+            await t.rollback();
+            await writeAutoFillAuditLog({
+                batchId: batch.id,
+                revision: batch.revision || 1,
+                action: "APPLY_CONFLICT",
+                req,
+                detailJson: { conflicts },
+            }).catch(() => {});
+
+            return res.status(409).json({
+                message: `Phát hiện ${conflicts.length} hồ sơ vừa có người chỉnh sửa trong lúc chờ duyệt. Hệ thống đã dừng cập nhật để tránh ghi đè — vui lòng mở hiệu chỉnh lại.`,
+                conflicts,
+            });
+        }
+
+        // 5. Thực thi All-or-Nothing transaction
+        const txState = createApplyTxState();
+        let autoCreatedCustomersCount = 0;
+        let autoCreatedGUQsCount = 0;
+
+        for (const item of items) {
+            const payload =
+                item.normalizedPayloadJson && typeof item.normalizedPayloadJson === "object"
+                    ? item.normalizedPayloadJson
+                    : {};
+            const overrideMode = item.hanhDongDuKien === "GHI_DE_CO_CHON_LOC";
+
+            if (item.hanhDongDuKien === "BO_QUA") {
+                await item.update(
+                    {
+                        trangThaiDoiSoat: "TU_CHOI",
+                        appliedAt: new Date(),
+                        appliedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                continue;
+            }
+
+            let { don, gcn } = lockedTargets.get(item.id) || {};
+
+            // =========================================================================
+            // NGUỒN 1: TỜ KHAI EFILING / ĐƠN CŨ / EXCEL (IMP-04)
+            // =========================================================================
+            if (isImp04Source(batch.nguonDuLieu)) {
+                const resolvedDD = await resolveDaiDienSHTT({
+                    idDaiDienSHTT: payload.idDaiDienSHTT,
+                    daiDienSHTT: payload.daiDienSHTT,
+                    maQuocGia: batch.maQuocGia || "VN",
+                    strictIdCheck: true,
+                    transaction: t,
+                });
+
+                await validateOptionalRefIds(
+                    {
+                        idDoiTac: payload.idDoiTac,
+                        idGUQ: payload.idGUQ,
+                        maNhanHieu: !don ? payload.maNhanHieu : null,
+                        idDaiDienSHTT: resolvedDD.idDaiDienSHTT,
+                    },
+                    t
+                );
+
+                const guqNorm = normalizeGUQFields({
+                    giayUyQuyenGoc: payload.giayUyQuyenGoc,
+                    maUyQuyen: payload.maUyQuyen,
+                    trangThaiBanGocGUQ: payload.trangThaiBanGocGUQ,
+                    hanNopBanGocGUQ: payload.hanNopBanGocGUQ,
+                    ngayNopBanGocGUQ: payload.ngayNopBanGocGUQ,
+                    ngayNopDon: payload.ngayNopDon || don?.ngayNopDon,
+                    isRelaxedIPACMode: true,
+                });
+
+                const cleanSoDon = cleanStr(item.soDon || payload.soDon);
+
+                // Trụ cột 1: Đối chiếu chặt hoặc tự tạo KhachHangCuoi (chỉ cho IMP-04)
+                let resolvedKhId = don?.idKhachHang || null;
+                let resolvedMaKhachHang = null;
+                let customerAction = null;
+
+                if (resolvedKhId) {
+                    const existingKh = await KhachHangCuoi.findByPk(resolvedKhId, {
+                        attributes: ["id", "maKhachHang"],
+                        raw: true,
+                        transaction: t,
+                    });
+                    resolvedMaKhachHang = existingKh?.maKhachHang || null;
+                    customerAction = existingKh ? "MATCHED_EXISTING" : null;
+                } else {
+                    const custRes = await resolveOrCreateCustomerForApply({
+                        nguonDuLieu: batch.nguonDuLieu,
+                        payload,
+                        soDon: cleanSoDon,
+                        maBatch: batch.maBatch,
+                        actor,
+                        txState,
+                        transaction: t,
+                    });
+                    resolvedKhId = custRes.idKhachHang;
+                    resolvedMaKhachHang = custRes.maKhachHang;
+                    customerAction = custRes.customerAction;
+                    if (customerAction === "CREATED_NEW") autoCreatedCustomersCount += 1;
+                }
+
+                // Trụ cột 2: Điền hoặc sinh mã hồ sơ vụ việc (<maKhachHang>-0000x)
+                const caseRes = await resolveOrGenerateCaseCode({
+                    maKhachHang: resolvedMaKhachHang,
+                    idKhachHang: resolvedKhId,
+                    explicitMaHoSo: payload.maHoSoVuViec || payload.maHoSo,
+                    maThamChieuToKhai: item.maThamChieuToKhai || payload.maThamChieuToKhai,
+                    existingDon: don,
+                    txState,
+                    reserve: true,
+                    transaction: t,
+                });
+                const resolvedMaHoSoVuViec = caseRes.maHoSoVuViec;
+
+                // Trụ cột 3: Tự động liên kết hoặc tạo Giấy ủy quyền theo vụ việc (loaiGUQ = 2)
+                let resolvedIdGUQ = don?.idGUQ || null;
+                let resolvedSoGUQ = null;
+                let guqAction = null;
+                if (resolvedIdGUQ) {
+                    const existingGuq = await GiayUyQuyen.findByPk(resolvedIdGUQ, {
+                        attributes: ["id", "soGUQ"],
+                        raw: true,
+                        transaction: t,
+                    });
+                    resolvedSoGUQ = existingGuq?.soGUQ || null;
+                    guqAction = existingGuq ? "LINKED_EXISTING" : null;
+                } else {
+                    const guqRes = await resolveOrCreateGUQForApply({
+                        nguonDuLieu: batch.nguonDuLieu,
+                        payload,
+                        soDon: cleanSoDon,
+                        resolvedKh: resolvedKhId
+                            ? { id: resolvedKhId, maKhachHang: resolvedMaKhachHang }
+                            : null,
+                        guqNorm,
+                        actor,
+                        txState,
+                        transaction: t,
+                    });
+                    resolvedIdGUQ = guqRes.idGUQ;
+                    resolvedSoGUQ = guqRes.soGUQ;
+                    guqAction = guqRes.guqAction;
+                    if (guqAction === "CREATED_NEW") autoCreatedGUQsCount += 1;
+                }
+
+                const brandInput =
+                    payload.nhanHieu ||
+                    (payload.tenNhanHieu !== undefined ||
+                    payload.linkAnh !== undefined ||
+                    payload.laNhanHinhThuanTuy !== undefined
+                        ? {
+                              tenNhanHieu: payload.tenNhanHieu,
+                              phanChuNhanHieu: payload.phanChuNhanHieu,
+                              laNhanHinhThuanTuy: payload.laNhanHinhThuanTuy,
+                              moTa: payload.moTaNhanHieu,
+                              linkAnh: payload.linkAnh,
+                          }
+                        : null);
+
+                if (!don) {
+                    const prefix =
+                        resolvedMaHoSoVuViec ||
+                        (cleanSoDon ? `AF_${cleanSoDon.replace(/[^a-zA-Z0-9]/g, "")}` : "AF");
+                    const maDonDangKy = `${prefix}_${crypto.randomBytes(3).toString("hex")}`;
+
+                    const brandRes = await safeUpsertNhanHieuForDon({
+                        existingMaNhanHieu: cleanInt(payload.maNhanHieu),
+                        nhanHieuInput: brandInput,
+                        isUpdate: false,
+                        isRelaxedIPACMode: true,
+                        transaction: t,
+                    });
+
+                    const newDonPayload = {
+                        maDonDangKy,
+                        loaiDon: cleanInt(payload.loaiDon) ?? 1,
+                        donGoc: 0,
+                        idKhachHang: resolvedKhId,
+                        idDoiTac: cleanInt(payload.idDoiTac),
+                        idGUQ: resolvedIdGUQ,
+                        idDaiDienSHTT: resolvedDD.idDaiDienSHTT ?? null,
+                        daiDienSHTT: resolvedDD.daiDienSHTT ?? null,
+                        maHoSo: resolvedMaHoSoVuViec,
+                        maHoSoVuViec: resolvedMaHoSoVuViec,
+                        soDon: cleanSoDon,
+                        maHoSoTTHC: cleanStr(item.maHoSoTTHC || payload.maHoSoTTHC),
+                        maThamChieuToKhai: cleanStr(item.maThamChieuToKhai || payload.maThamChieuToKhai),
+                        kenhNopDon: cleanStr(payload.kenhNopDon) || "QUOC_GIA",
+                        soDangKyQuocTe: cleanStr(payload.soDangKyQuocTe),
+                        loaiNhanHieu: cleanStr(payload.loaiNhanHieu) || "THONG_THUONG",
+                        loaiDauHieu: cleanStr(payload.loaiDauHieu),
+                        mauSacYeuCauBaoHo: cleanStr(payload.mauSacYeuCauBaoHo),
+                        moTaNhanHieu: cleanStr(payload.moTaNhanHieu),
+                        tuyenBoLoaiTruBaoHo: cleanStr(payload.tuyenBoLoaiTruBaoHo),
+                        phienAm: cleanStr(payload.phienAm),
+                        dichNghia: cleanStr(payload.dichNghia),
+                        maPhanLoaiVienna: cleanStr(payload.maPhanLoaiVienna),
+                        coQuyenUuTien: Array.isArray(payload.quyenUuTiens) && payload.quyenUuTiens.length > 0,
+                        tongLePhiToKhai: cleanDecimal(payload.tongLePhiToKhai),
+                        ngayKyToKhai: cleanDate(payload.ngayKyToKhai),
+                        ngayNopDon: cleanDate(payload.ngayNopDon),
+                        trangThaiDon: cleanStr(payload.trangThaiDon) || "Nộp đơn",
+                        trangThaiVuViec: cleanStr(payload.trangThaiVuViec) || "1",
+                        maNhanHieu: brandRes.maNhanHieu ?? null,
+                        giayUyQuyenGoc: guqNorm.giayUyQuyenGoc ?? null,
+                        maUyQuyen: guqNorm.maUyQuyen ?? null,
+                        trangThaiBanGocGUQ: guqNorm.trangThaiBanGocGUQ ?? null,
+                        hanNopBanGocGUQ: guqNorm.hanNopBanGocGUQ ?? null,
+                        ngayNopBanGocGUQ: guqNorm.ngayNopBanGocGUQ ?? null,
+                        soQuyetDinhChapNhanHopLe: cleanStr(payload.soQuyetDinhChapNhanHopLe),
+                        soCongBaoDon: cleanStr(payload.soCongBaoDon),
+                        ngayCongBoDon: cleanDate(payload.ngayCongBoDon),
+                        soThongBaoCapBang: cleanStr(payload.soThongBaoCapBang),
+                        ngayThongBaoCapBang: cleanDate(payload.ngayThongBaoCapBang),
+                        ghiChu: cleanStr(payload.ghiChu),
+                        isAutoImport: true,
+                        maNhanSuCapNhap: actor,
+                    };
+
+                    don = await DonDangKy.create(newDonPayload, { transaction: t });
+                    const chuDonArr = Array.isArray(payload.dongChuDon)
+                        ? payload.dongChuDon
+                        : payload.chuDon || payload.tenChuDonTrenDon
+                        ? [
+                              {
+                                  idKhachHang: resolvedKhId,
+                                  thuTu: 1,
+                                  laChuDonChinh: true,
+                                  tenChuDonTrenDon: payload.chuDon?.tenKhachHang ?? payload.tenChuDonTrenDon,
+                                  diaChiTrenDon: payload.chuDon?.diaChi ?? payload.diaChiTrenDon,
+                                  maQuocGiaTrenDon:
+                                      payload.chuDon?.maQuocGia ?? payload.maQuocGiaTrenDon ?? payload.maQuocGia,
+                                  maQuocTichTrenDon:
+                                      payload.chuDon?.maQuocTich ?? payload.maQuocTichTrenDon ?? payload.maQuocTich,
+                                  loaiChuDon: payload.chuDon?.loaiKhachHang ?? payload.loaiChuDon,
+                                  maSoThueTrenDon:
+                                      payload.chuDon?.maSoThue ?? payload.maSoThueTrenDon ?? payload.maSoThue,
+                              },
+                          ]
+                        : undefined;
+                    if (chuDonArr || resolvedKhId) {
+                        await syncDonDangKyChuDon({
+                            maDonDangKy: don.maDonDangKy,
+                            idKhachHang: resolvedKhId,
+                            dongChuDon: chuDonArr,
+                            transaction: t,
+                        });
+                    }
+                    await syncDonDKSPDV({
+                        maDonDangKy: don.maDonDangKy,
+                        maSPDVList: payload.maSPDVList,
+                        spdvDetails: payload.spdvDetails,
+                        isAutoImport: true,
+                        replaceAll: true,
+                        transaction: t,
+                    });
+                    if (Array.isArray(payload.quyenUuTiens)) {
+                        await syncDonDangKyQuyenUuTien({
+                            maDonDangKy: don.maDonDangKy,
+                            quyenUuTiens: payload.quyenUuTiens,
+                            transaction: t,
+                        });
+                    }
+                    if (Array.isArray(payload.chiTietPhis)) {
+                        await syncDonDangKyChiTietPhi({
+                            maDonDangKy: don.maDonDangKy,
+                            chiTietPhis: payload.chiTietPhis,
+                            transaction: t,
+                        });
+                    }
+
+                    const diff = buildDiffObject({}, newDonPayload);
+                    await item.update(
+                        {
+                            maDonDangKyMatched: don.maDonDangKy,
+                            trangThaiDoiSoat: "DA_AP_DUNG",
+                            diffJson: diff,
+                            appliedAt: new Date(),
+                            appliedBy: actor,
+                        },
+                        { transaction: t }
+                    );
+                    await AuditLog.create(
+                        {
+                            tableName: "DonDangKy",
+                            recordId: don.maDonDangKy,
+                            action: "CREATE",
+                            oldData: null,
+                            newData: newDonPayload,
+                            changedBy: actor,
+                        },
+                        { transaction: t }
+                    );
+                    appliedResults.push({
+                        itemId: item.id,
+                        action: "TAO_MOI",
+                        maDonDangKy: don.maDonDangKy,
+                        maKhachHang: resolvedMaKhachHang,
+                        customerAction,
+                        maHoSoVuViec: resolvedMaHoSoVuViec,
+                        soGUQ: resolvedSoGUQ,
+                        guqAction,
+                    });
+                    continue;
+                }
+
+                // Cập nhật đơn đã tồn tại (bổ sung idKhachHang, maHoSoVuViec, idGUQ nếu đang trống)
+                const beforeSnap = don.toJSON();
+                let nextMaNhanHieu = don.maNhanHieu;
+                if (brandInput) {
+                    const brandRes = await safeUpsertNhanHieuForDon({
+                        existingMaNhanHieu: don.maNhanHieu,
+                        nhanHieuInput: brandInput,
+                        isUpdate: true,
+                        isRelaxedIPACMode: true,
+                        transaction: t,
+                    });
+                    if (brandRes.ok && brandRes.maNhanHieu) nextMaNhanHieu = brandRes.maNhanHieu;
+                }
+
+                const patch = {
+                    soDon: pickApplyValue(don.soDon, cleanStr(item.soDon || payload.soDon), overrideMode),
+                    maHoSoTTHC: pickApplyValue(don.maHoSoTTHC, cleanStr(item.maHoSoTTHC || payload.maHoSoTTHC), overrideMode),
+                    maThamChieuToKhai: pickApplyValue(
+                        don.maThamChieuToKhai,
+                        cleanStr(item.maThamChieuToKhai || payload.maThamChieuToKhai),
+                        overrideMode
+                    ),
+                    kenhNopDon: pickApplyValue(don.kenhNopDon, cleanStr(payload.kenhNopDon), overrideMode),
+                    soDangKyQuocTe: pickApplyValue(don.soDangKyQuocTe, cleanStr(payload.soDangKyQuocTe), overrideMode),
+                    loaiNhanHieu: pickApplyValue(don.loaiNhanHieu, cleanStr(payload.loaiNhanHieu), overrideMode),
+                    loaiDauHieu: pickApplyValue(don.loaiDauHieu, cleanStr(payload.loaiDauHieu), overrideMode),
+                    mauSacYeuCauBaoHo: pickApplyValue(don.mauSacYeuCauBaoHo, cleanStr(payload.mauSacYeuCauBaoHo), overrideMode),
+                    moTaNhanHieu: pickApplyValue(don.moTaNhanHieu, cleanStr(payload.moTaNhanHieu), overrideMode),
+                    tuyenBoLoaiTruBaoHo: pickApplyValue(don.tuyenBoLoaiTruBaoHo, cleanStr(payload.tuyenBoLoaiTruBaoHo), overrideMode),
+                    phienAm: pickApplyValue(don.phienAm, cleanStr(payload.phienAm), overrideMode),
+                    dichNghia: pickApplyValue(don.dichNghia, cleanStr(payload.dichNghia), overrideMode),
+                    maPhanLoaiVienna: pickApplyValue(don.maPhanLoaiVienna, cleanStr(payload.maPhanLoaiVienna), overrideMode),
+                    tongLePhiToKhai: pickApplyValue(don.tongLePhiToKhai, cleanDecimal(payload.tongLePhiToKhai), overrideMode),
+                    ngayKyToKhai: pickApplyValue(don.ngayKyToKhai, cleanDate(payload.ngayKyToKhai), overrideMode),
+                    ngayNopDon: pickApplyValue(don.ngayNopDon, cleanDate(payload.ngayNopDon), overrideMode),
+                    idDaiDienSHTT: pickApplyValue(don.idDaiDienSHTT, resolvedDD.idDaiDienSHTT, overrideMode),
+                    daiDienSHTT: pickApplyValue(don.daiDienSHTT, resolvedDD.daiDienSHTT, overrideMode),
+                    trangThaiBanGocGUQ: pickApplyValue(don.trangThaiBanGocGUQ, guqNorm.trangThaiBanGocGUQ, overrideMode),
+                    hanNopBanGocGUQ: pickApplyValue(don.hanNopBanGocGUQ, guqNorm.hanNopBanGocGUQ, overrideMode),
+                    ngayNopBanGocGUQ: pickApplyValue(don.ngayNopBanGocGUQ, guqNorm.ngayNopBanGocGUQ, overrideMode),
+                    soQuyetDinhChapNhanHopLe: pickApplyValue(don.soQuyetDinhChapNhanHopLe, cleanStr(payload.soQuyetDinhChapNhanHopLe), overrideMode),
+                    soCongBaoDon: pickApplyValue(don.soCongBaoDon, cleanStr(payload.soCongBaoDon), overrideMode),
+                    ngayCongBoDon: pickApplyValue(don.ngayCongBoDon, cleanDate(payload.ngayCongBoDon), overrideMode),
+                    soThongBaoCapBang: pickApplyValue(don.soThongBaoCapBang, cleanStr(payload.soThongBaoCapBang), overrideMode),
+                    ngayThongBaoCapBang: pickApplyValue(don.ngayThongBaoCapBang, cleanDate(payload.ngayThongBaoCapBang), overrideMode),
+                    ghiChu: pickApplyValue(don.ghiChu, cleanStr(payload.ghiChu), overrideMode),
+                    maNhanHieu: nextMaNhanHieu,
+                    maNhanSuCapNhap: actor,
+                };
+
+                if (!don.idKhachHang && resolvedKhId) {
+                    patch.idKhachHang = resolvedKhId;
+                }
+                if (!cleanStr(don.maHoSoVuViec) && resolvedMaHoSoVuViec) {
+                    patch.maHoSoVuViec = resolvedMaHoSoVuViec;
+                }
+                if (!cleanStr(don.maHoSo) && resolvedMaHoSoVuViec) {
+                    patch.maHoSo = resolvedMaHoSoVuViec;
+                }
+                if (!don.idGUQ && resolvedIdGUQ) {
+                    patch.idGUQ = resolvedIdGUQ;
+                }
+                if (Array.isArray(payload.quyenUuTiens) && payload.quyenUuTiens.length > 0) {
+                    patch.coQuyenUuTien = true;
+                }
+
+                await don.update(patch, { transaction: t });
+
+                const finalKhId = patch.idKhachHang ?? don.idKhachHang ?? null;
+                const chuDonArr = Array.isArray(payload.dongChuDon)
+                    ? payload.dongChuDon
+                    : payload.chuDon || payload.tenChuDonTrenDon || finalKhId
+                    ? [
+                          {
+                              idKhachHang: finalKhId,
+                              thuTu: 1,
+                              laChuDonChinh: true,
+                              tenChuDonTrenDon: payload.chuDon?.tenKhachHang ?? payload.tenChuDonTrenDon,
+                              diaChiTrenDon: payload.chuDon?.diaChi ?? payload.diaChiTrenDon,
+                              maQuocGiaTrenDon:
+                                  payload.chuDon?.maQuocGia ?? payload.maQuocGiaTrenDon ?? payload.maQuocGia,
+                              maQuocTichTrenDon:
+                                  payload.chuDon?.maQuocTich ?? payload.maQuocTichTrenDon ?? payload.maQuocTich,
+                              loaiChuDon: payload.chuDon?.loaiKhachHang ?? payload.loaiChuDon,
+                              maSoThueTrenDon:
+                                  payload.chuDon?.maSoThue ?? payload.maSoThueTrenDon ?? payload.maSoThue,
+                          },
+                      ]
+                    : undefined;
+                if (chuDonArr || finalKhId) {
+                    await syncDonDangKyChuDon({
+                        maDonDangKy: don.maDonDangKy,
+                        idKhachHang: finalKhId,
+                        dongChuDon: chuDonArr,
+                        transaction: t,
+                    });
+                }
+
+                await syncDonDKSPDV({
+                    maDonDangKy: don.maDonDangKy,
+                    maSPDVList: payload.maSPDVList,
+                    spdvDetails: payload.spdvDetails,
+                    isAutoImport: true,
+                    replaceAll: overrideMode,
+                    transaction: t,
+                });
+                if (Array.isArray(payload.quyenUuTiens)) {
+                    await syncDonDangKyQuyenUuTien({
+                        maDonDangKy: don.maDonDangKy,
+                        quyenUuTiens: payload.quyenUuTiens,
+                        transaction: t,
+                    });
+                }
+                if (Array.isArray(payload.chiTietPhis)) {
+                    await syncDonDangKyChiTietPhi({
+                        maDonDangKy: don.maDonDangKy,
+                        chiTietPhis: payload.chiTietPhis,
+                        transaction: t,
+                    });
+                }
+
+                const diff = buildDiffObject(beforeSnap, don.toJSON());
+                await item.update(
+                    {
+                        maDonDangKyMatched: don.maDonDangKy,
+                        trangThaiDoiSoat: "DA_AP_DUNG",
+                        diffJson: diff,
+                        appliedAt: new Date(),
+                        appliedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                await AuditLog.create(
+                    {
+                        tableName: "DonDangKy",
+                        recordId: don.maDonDangKy,
+                        action: "UPDATE",
+                        oldData: beforeSnap,
+                        newData: don.toJSON(),
+                        changedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                appliedResults.push({
+                    itemId: item.id,
+                    action: "CAP_NHAT",
+                    maDonDangKy: don.maDonDangKy,
+                    maKhachHang: resolvedMaKhachHang,
+                    customerAction,
+                    maHoSoVuViec: don.maHoSoVuViec || don.maHoSo || resolvedMaHoSoVuViec,
+                    soGUQ: resolvedSoGUQ,
+                    guqAction,
+                });
+                continue;
+            }
+
+            // =========================================================================
+            // NGUỒN 2A: CÔNG BÁO A (CÔNG BỐ ĐƠN)
+            // =========================================================================
+            if (batch.nguonDuLieu === "CONG_BAO_A") {
+                if (!don) {
+                    throw new BusinessValidationError(
+                        `Dòng #${item.dongSo || item.id}: Chưa tìm thấy đơn đăng ký đang theo dõi để cập nhật Công báo A.`,
+                        400
+                    );
+                }
+                const beforeSnap = don.toJSON();
+                const soCongBaoDon = cleanStr(payload.soCongBaoDon ?? batch.soCongBao);
+                const ngayCongBoDon = cleanDate(payload.ngayCongBoDon ?? batch.ngayCongBao);
+
+                await don.update(
+                    {
+                        soCongBaoDon: pickApplyValue(don.soCongBaoDon, soCongBaoDon, overrideMode),
+                        ngayCongBoDon: pickApplyValue(don.ngayCongBoDon, ngayCongBoDon, overrideMode),
+                        maPhanLoaiVienna: pickApplyValue(don.maPhanLoaiVienna, cleanStr(payload.maPhanLoaiVienna), overrideMode),
+                        trangThaiDon:
+                            don.trangThaiDon === "Nộp đơn" || don.trangThaiDon === "Thẩm định hình thức"
+                                ? "Công bố đơn"
+                                : don.trangThaiDon,
+                        maNhanSuCapNhap: actor,
+                    },
+                    { transaction: t }
+                );
+
+                const diff = buildDiffObject(beforeSnap, don.toJSON());
+                await item.update(
+                    {
+                        maDonDangKyMatched: don.maDonDangKy,
+                        trangThaiDoiSoat: "DA_AP_DUNG",
+                        diffJson: diff,
+                        appliedAt: new Date(),
+                        appliedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                await AuditLog.create(
+                    {
+                        tableName: "DonDangKy",
+                        recordId: don.maDonDangKy,
+                        action: "UPDATE",
+                        oldData: beforeSnap,
+                        newData: don.toJSON(),
+                        changedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                appliedResults.push({ itemId: item.id, action: "CONG_BAO_A", maDonDangKy: don.maDonDangKy });
+                continue;
+            }
+
+            // =========================================================================
+            // NGUỒN 2B: CÔNG BÁO B (CÔNG BỐ VĂN BẰNG)
+            // =========================================================================
+            if (batch.nguonDuLieu === "CONG_BAO_B") {
+                const soBang = cleanStr(item.soBang || payload.soBang || gcn?.soBang || don?.soBang);
+                const soCongBao = cleanStr(payload.soCongBao ?? batch.soCongBao);
+                const ngayCongBo = cleanDate(payload.ngayCongBo ?? batch.ngayCongBao);
+                const ngayCapBang = cleanDate(payload.ngayCapBang ?? don?.ngayCapBang);
+                const ngayQuyetDinhCapBang = cleanDate(payload.ngayQuyetDinhCapBang);
+                const quyetDinhSo = cleanStr(payload.quyetDinhSo);
+
+                if (!gcn && !soBang) {
+                    throw new BusinessValidationError(
+                        `Dòng #${item.dongSo || item.id}: Thiếu số văn bằng hoặc văn bằng khớp để cập nhật Công báo B.`,
+                        400
+                    );
+                }
+
+                if (gcn) {
+                    const beforeSnap = gcn.toJSON();
+                    const resolvedDates = resolveGCNDatesForSave({
+                        ngayNopDon: cleanDate(payload.ngayNopDon) || gcn.ngayNopDon || don?.ngayNopDon,
+                        ngayHetHanBang: cleanDate(payload.ngayHetHanBang) || gcn.ngayHetHanBang,
+                        hanGiaHan: cleanDate(payload.hanGiaHan) || gcn.hanGiaHan,
+                    });
+                    await gcn.update(
+                        {
+                            soCongBao: pickApplyValue(gcn.soCongBao, soCongBao, overrideMode),
+                            ngayCongBo: pickApplyValue(gcn.ngayCongBo, ngayCongBo, overrideMode),
+                            ngayCapBang: pickApplyValue(gcn.ngayCapBang, ngayCapBang, overrideMode),
+                            ngayQuyetDinhCapBang: pickApplyValue(gcn.ngayQuyetDinhCapBang, ngayQuyetDinhCapBang, overrideMode),
+                            quyetDinhSo: pickApplyValue(gcn.quyetDinhSo, quyetDinhSo, overrideMode),
+                            ngayHetHanBang: resolvedDates.ngayHetHanBang,
+                            hanGiaHan: resolvedDates.hanGiaHan,
+                            maNhanSuCapNhap: actor,
+                        },
+                        { transaction: t }
+                    );
+                    if (don) {
+                        await don.update(
+                            {
+                                soBang: pickApplyValue(don.soBang, gcn.soBang, overrideMode),
+                                ngayCapBang: pickApplyValue(don.ngayCapBang, gcn.ngayCapBang, overrideMode),
+                                idGCN_NH: don.idGCN_NH || gcn.id,
+                            },
+                            { transaction: t }
+                        );
+                    }
+                    const diff = buildDiffObject(beforeSnap, gcn.toJSON());
+                    await item.update(
+                        {
+                            idGCNMatched: gcn.id,
+                            maDonDangKyMatched: don?.maDonDangKy || item.maDonDangKyMatched,
+                            trangThaiDoiSoat: "DA_AP_DUNG",
+                            diffJson: diff,
+                            appliedAt: new Date(),
+                            appliedBy: actor,
+                        },
+                        { transaction: t }
+                    );
+                    await AuditLog.create(
+                        {
+                            tableName: "GCN_NH",
+                            recordId: String(gcn.id),
+                            action: "UPDATE",
+                            oldData: beforeSnap,
+                            newData: gcn.toJSON(),
+                            changedBy: actor,
+                        },
+                        { transaction: t }
+                    );
+                } else {
+                    const inherited = don ? await buildGCNInheritedPayloadFromDon(don, { transaction: t }) : {};
+                    const resolvedDates = resolveGCNDatesForSave({
+                        ngayNopDon: cleanDate(payload.ngayNopDon) || don?.ngayNopDon,
+                        ngayHetHanBang: cleanDate(payload.ngayHetHanBang),
+                        hanGiaHan: cleanDate(payload.hanGiaHan),
+                    });
+                    const newGCN = await GCN_NH.create(
+                        {
+                            ...inherited,
+                            soBang,
+                            maDonDangKy: don?.maDonDangKy || null,
+                            soDon: cleanStr(item.soDon || payload.soDon || don?.soDon),
+                            maHoSo: don?.maHoSo || don?.maHoSoVuViec || null,
+                            idKhachHang: don?.idKhachHang || null,
+                            idDoiTac: don?.idDoiTac || null,
+                            idGUQ: don?.idGUQ || null,
+                            maNhanHieu: don?.maNhanHieu || null,
+                            maQuocGia: "VN",
+                            ngayNopDon: cleanDate(payload.ngayNopDon) || don?.ngayNopDon || null,
+                            ngayCapBang,
+                            ngayHetHanBang: resolvedDates.ngayHetHanBang,
+                            hanGiaHan: resolvedDates.hanGiaHan,
+                            quyetDinhSo,
+                            soCongBao,
+                            ngayCongBo,
+                            ngayQuyetDinhCapBang,
+                            isAutoImport: true,
+                            maNhanSuCapNhap: actor,
+                        },
+                        { transaction: t }
+                    );
+                    if (don) {
+                        await don.update({ idGCN_NH: newGCN.id, soBang, ngayCapBang }, { transaction: t });
+                    }
+                    const diff = buildDiffObject({}, newGCN.toJSON());
+                    await item.update(
+                        {
+                            idGCNMatched: newGCN.id,
+                            maDonDangKyMatched: don?.maDonDangKy || null,
+                            trangThaiDoiSoat: "DA_AP_DUNG",
+                            diffJson: diff,
+                            appliedAt: new Date(),
+                            appliedBy: actor,
+                        },
+                        { transaction: t }
+                    );
+                    await AuditLog.create(
+                        {
+                            tableName: "GCN_NH",
+                            recordId: String(newGCN.id),
+                            action: "CREATE",
+                            oldData: null,
+                            newData: newGCN.toJSON(),
+                            changedBy: actor,
+                        },
+                        { transaction: t }
+                    );
+                }
+
+                appliedResults.push({ itemId: item.id, action: "CONG_BAO_B", soBang });
+                continue;
+            }
+
+            // =========================================================================
+            // NGUỒN 3: CÔNG VĂN CỤC SHTT
+            // =========================================================================
+            if (batch.nguonDuLieu === "CONG_VAN") {
+                if (!don) {
+                    throw new BusinessValidationError(
+                        `Dòng #${item.dongSo || item.id}: Chưa tìm thấy đơn đăng ký đang theo dõi để cập nhật Công văn.`,
+                        400
+                    );
+                }
+
+                const soCongVan = cleanStr(item.soCongVan || payload.soCongVan);
+                const loaiThongBao = cleanStr(payload.loaiThongBao) || "KHAC";
+                const loaiThamDinh =
+                    cleanStr(payload.loaiThamDinh) === "HinhThuc" || loaiThongBao === "THONG_BAO_HINH_THUC"
+                        ? "HinhThuc"
+                        : "NoiDung";
+
+                let existingLS = null;
+                if (soCongVan) {
+                    existingLS = await LichSuThamDinh.findOne({
+                        where: { maDonDangKy: don.maDonDangKy, soCongVan },
+                        transaction: t,
+                    });
+                }
+
+                const lsPayload = {
+                    maDonDangKy: don.maDonDangKy,
+                    loaiThamDinh,
+                    ngayNhanThongBaoTuChoiTD:
+                        cleanDate(payload.ngayNhanThongBaoTuChoiTD || payload.ngayCongVan) || dayjs().format("YYYY-MM-DD"),
+                    ketQuaThamDinh: cleanStr(payload.ketQuaThamDinh) === "Dat" ? "Dat" : "KhongDat",
+                    hanTraLoi: cleanDate(payload.hanTraLoi),
+                    ghiChu: cleanStr(payload.ghiChu),
+                    soCongVan,
+                    ngayCongVan: cleanDate(payload.ngayCongVan),
+                    soQuyetDinhTuChoi: cleanStr(payload.soQuyetDinhTuChoi),
+                    ngayQuyetDinhTuChoi: cleanDate(payload.ngayQuyetDinhTuChoi),
+                    loaiThongBao,
+                    lyDoTuChoi: cleanStr(payload.lyDoTuChoi),
+                    noiDungTomTat: cleanStr(payload.noiDungTomTat),
+                    tenFileCongVan: cleanStr(payload.tenFileCongVan) || batch.tenFileNguon,
+                    linkFileCongVan: cleanStr(payload.linkFileCongVan) || batch.duongDanFileNguon,
+                    soCongVanTraLoi: cleanStr(payload.soCongVanTraLoi),
+                    tenFileTraLoi: cleanStr(payload.tenFileTraLoi),
+                    linkFileTraLoi: cleanStr(payload.linkFileTraLoi),
+                };
+
+                let lsRecord;
+                let lsAction;
+                let beforeLS = null;
+                if (existingLS) {
+                    beforeLS = existingLS.toJSON();
+                    await existingLS.update(
+                        {
+                            ngayCongVan: pickApplyValue(existingLS.ngayCongVan, lsPayload.ngayCongVan, overrideMode),
+                            hanTraLoi: pickApplyValue(existingLS.hanTraLoi, lsPayload.hanTraLoi, overrideMode),
+                            soQuyetDinhTuChoi: pickApplyValue(
+                                existingLS.soQuyetDinhTuChoi,
+                                lsPayload.soQuyetDinhTuChoi,
+                                overrideMode
+                            ),
+                            ngayQuyetDinhTuChoi: pickApplyValue(
+                                existingLS.ngayQuyetDinhTuChoi,
+                                lsPayload.ngayQuyetDinhTuChoi,
+                                overrideMode
+                            ),
+                            loaiThongBao: pickApplyValue(existingLS.loaiThongBao, lsPayload.loaiThongBao, overrideMode),
+                            lyDoTuChoi: pickApplyValue(existingLS.lyDoTuChoi, lsPayload.lyDoTuChoi, overrideMode),
+                            noiDungTomTat: pickApplyValue(existingLS.noiDungTomTat, lsPayload.noiDungTomTat, overrideMode),
+                            tenFileCongVan: pickApplyValue(existingLS.tenFileCongVan, lsPayload.tenFileCongVan, overrideMode),
+                            linkFileCongVan: pickApplyValue(existingLS.linkFileCongVan, lsPayload.linkFileCongVan, overrideMode),
+                        },
+                        { transaction: t }
+                    );
+                    lsRecord = existingLS;
+                    lsAction = "UPDATE";
+                } else {
+                    const maxLan = await LichSuThamDinh.max("lanThamDinh", {
+                        where: { maDonDangKy: don.maDonDangKy, loaiThamDinh },
+                        transaction: t,
+                    });
+                    lsRecord = await LichSuThamDinh.create(
+                        {
+                            ...lsPayload,
+                            lanThamDinh: (Number(maxLan) || 0) + 1,
+                        },
+                        { transaction: t }
+                    );
+                    lsAction = "CREATE";
+                }
+
+                const donBefore = don.toJSON();
+                const donPatch = {};
+                if (payload.soQuyetDinhChapNhanHopLe) {
+                    donPatch.soQuyetDinhChapNhanHopLe = pickApplyValue(
+                        don.soQuyetDinhChapNhanHopLe,
+                        cleanStr(payload.soQuyetDinhChapNhanHopLe),
+                        overrideMode
+                    );
+                }
+                if (payload.soThongBaoCapBang) {
+                    donPatch.soThongBaoCapBang = pickApplyValue(
+                        don.soThongBaoCapBang,
+                        cleanStr(payload.soThongBaoCapBang),
+                        overrideMode
+                    );
+                }
+                if (payload.ngayThongBaoCapBang) {
+                    donPatch.ngayThongBaoCapBang = pickApplyValue(
+                        don.ngayThongBaoCapBang,
+                        cleanDate(payload.ngayThongBaoCapBang),
+                        overrideMode
+                    );
+                }
+                if (payload.hanNopPhiCapBang) {
+                    donPatch.hanNopPhiCapBang = pickApplyValue(
+                        don.hanNopPhiCapBang,
+                        cleanDate(payload.hanNopPhiCapBang),
+                        overrideMode
+                    );
+                }
+                if (lsPayload.hanTraLoi && !don.hanTraLoi) {
+                    donPatch.hanTraLoi = lsPayload.hanTraLoi;
+                }
+                if (Object.keys(donPatch).length > 0) {
+                    await don.update({ ...donPatch, maNhanSuCapNhap: actor }, { transaction: t });
+                }
+
+                const diff = {
+                    lichSuThamDinh: buildDiffObject(beforeLS || {}, lsRecord.toJSON()),
+                    donDangKy: buildDiffObject(donBefore, don.toJSON()),
+                };
+                await item.update(
+                    {
+                        maDonDangKyMatched: don.maDonDangKy,
+                        trangThaiDoiSoat: "DA_AP_DUNG",
+                        diffJson: diff,
+                        appliedAt: new Date(),
+                        appliedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                await AuditLog.create(
+                    {
+                        tableName: "LichSuThamDinh",
+                        recordId: String(lsRecord.id),
+                        action: lsAction,
+                        oldData: beforeLS,
+                        newData: lsRecord.toJSON(),
+                        changedBy: actor,
+                    },
+                    { transaction: t }
+                );
+                appliedResults.push({
+                    itemId: item.id,
+                    action: "CONG_VAN",
+                    maDonDangKy: don.maDonDangKy,
+                    idLichSu: lsRecord.id,
+                });
+            }
+        }
+
+        const commitCode = generateCommitCode(batch.id);
+        const now = new Date();
+        await recomputeBatchStats(batch.id, { keepStatus: true, transaction: t });
+        await batch.update(
+            {
+                trangThaiBatch: "DA_AP_DUNG",
+                maNhanSuDuyet: actor,
+                appliedAt: now,
+                commitCode,
+            },
+            { transaction: t }
+        );
+
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: batch.revision || 1,
+            action: "APPROVED_AND_APPLIED",
+            req,
+            detailJson: {
+                commitCode,
+                selfApproved: isSelfApproved,
+                actorRole,
+                appliedCount: appliedResults.length,
+                autoCreatedCustomersCount,
+                autoCreatedGUQsCount,
+                appliedResults,
+            },
+            transaction: t,
+        });
+
+        await t.commit();
+
+        const updatedBatch = await AutoFillImportBatch.findByPk(batch.id, {
+            include: [{ model: AutoFillImportItem, as: "items" }],
+        });
+
+        return res.status(200).json({
+            message: `Đã cập nhật thành công ${appliedResults.length} hồ sơ vào hệ thống.`,
+            commitCode,
+            appliedAt: now,
+            ngayApDung: now,
+            autoCreatedCustomersCount,
+            autoCreatedGUQsCount,
+            results: appliedResults,
+            appliedResults,
+            batch: formatBatchResponse(updatedBatch),
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "applyAutoFillBatch");
+        await writeAutoFillAuditLog({
+            batchId: batchSnapshotForLog.id,
+            revision: batchSnapshotForLog.revision,
+            action: "APPLY_FAILED",
+            req,
+            detailJson: {
+                statusCode: safeErr.status,
+                errorType: safeErr.errorType,
+                error: safeErr.message,
+            },
+        }).catch(() => {});
+
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};

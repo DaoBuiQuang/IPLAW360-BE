@@ -4,6 +4,15 @@ import { sequelize } from "../config/db.js";
 import fs from "fs";
 import path from "path";
 import { fixMojibake } from "../utils/fixEncoding.js";
+import {
+    ALLOWED_CATEGORIES,
+    ALLOWED_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    getMimeTypeForFilename,
+    isValidCategory,
+    resolveSafeUploadPath,
+    saveBufferToCategory,
+} from "../utils/fileStorageHelper.js";
 // Cấu hình multer để nhận file excel từ client
 const storage = multer.memoryStorage();
 const upload = multer({ storage });
@@ -826,6 +835,25 @@ export const importHSVVCamFromDB = async (req, res) => {
 };
 const uploadDir = process.env.UPLOAD_DIR || "uploads";
 
+const sendSecureFile = (res, { filePath, filename, download = false, imagesOnly = false }) => {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        return res.status(404).json({ message: "File không tồn tại" });
+    }
+
+    const ext = path.extname(filename).toLowerCase().replace(/^\./, "");
+    if (imagesOnly && !IMAGE_EXTENSIONS.has(ext)) {
+        return res.status(403).json({ message: "Chỉ cho phép phục vụ file ảnh hợp lệ trong danh mục brands" });
+    }
+
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Type", getMimeTypeForFilename(filename));
+
+    if (download) {
+        return res.download(filePath, path.basename(filename));
+    }
+    return res.sendFile(path.resolve(filePath));
+};
+
 export const uploadFile = async (req, res) => {
     try {
         if (!req.file) {
@@ -834,9 +862,54 @@ export const uploadFile = async (req, res) => {
             });
         }
 
+        const requestedCategory = req.params?.category || req.body?.category || req.query?.category;
+        if (requestedCategory) {
+            if (!isValidCategory(requestedCategory)) {
+                return res.status(400).json({
+                    message: `Category không hợp lệ. Chỉ chấp nhận: ${[...ALLOWED_CATEGORIES].join(", ")}`,
+                });
+            }
+
+            const cleanCategory = String(requestedCategory).trim();
+            const allowedExts = cleanCategory === "brands" ? IMAGE_EXTENSIONS : ALLOWED_EXTENSIONS;
+            const buffer = req.file.buffer || fs.readFileSync(req.file.path);
+
+            try {
+                const saved = saveBufferToCategory(buffer, {
+                    category: cleanCategory,
+                    mimeType: req.file.mimetype,
+                    originalName: req.file.originalname,
+                    allowedExts,
+                });
+
+                // Nếu multer đã ghi file tạm vào root uploads/ thì xóa bản tạm đi
+                if (req.file.path && fs.existsSync(req.file.path)) {
+                    fs.unlinkSync(req.file.path);
+                }
+
+                return res.status(200).json({
+                    message: "Upload thành công",
+                    category: cleanCategory,
+                    fileName: saved.relativePath,
+                    storedName: saved.fileName,
+                    originalName: req.file.originalname,
+                    size: saved.size,
+                    mimeType: saved.mimeType,
+                    url: `/api/files/view/${cleanCategory}/${saved.fileName}`,
+                });
+            } catch (err) {
+                if (req.file.path && fs.existsSync(req.file.path)) {
+                    fs.unlinkSync(req.file.path);
+                }
+                return res.status(400).json({
+                    message: err.message || "File không hợp lệ",
+                });
+            }
+        }
+
         return res.status(200).json({
             message: "Upload thành công",
-            fileName: req.file.filename,        // 👉 lưu DB
+            fileName: req.file.filename, // 👉 lưu DB
             originalName: req.file.originalname,
             size: req.file.size,
             mimeType: req.file.mimetype,
@@ -852,20 +925,23 @@ export const uploadFile = async (req, res) => {
 
 export const viewFile = (req, res) => {
     try {
-        const { filename } = req.params;
+        const { category, filename } = req.params;
 
         if (!filename) {
             return res.status(400).json({ message: "Thiếu tên file" });
         }
 
-        const filePath = path.join(uploadDir, filename);
-
-        if (!fs.existsSync(filePath)) {
-            return res.status(404).json({ message: "File không tồn tại" });
+        const resolved = resolveSafeUploadPath({ category: category || null, filename });
+        if (!resolved.ok) {
+            return res.status(resolved.status).json({ message: resolved.message });
         }
 
-        // Trình duyệt tự quyết định view hay download
-        return res.sendFile(path.resolve(filePath));
+        return sendSecureFile(res, {
+            filePath: resolved.filePath,
+            filename,
+            download: false,
+            imagesOnly: category === "brands",
+        });
     } catch (error) {
         return res.status(500).json({
             message: "Không thể xem file",
@@ -874,26 +950,29 @@ export const viewFile = (req, res) => {
     }
 };
 
-
 /**
  * DOWNLOAD file
- * GET /api/files/download/:filename
+ * GET /api/files/download/:filename | GET /api/files/download/:category/:filename
  */
 export const downloadFile = (req, res) => {
     try {
-        const { filename } = req.params;
+        const { category, filename } = req.params;
 
         if (!filename) {
             return res.status(400).json({ message: "Thiếu tên file" });
         }
 
-        const filePath = path.join(uploadDir, filename);
-
-        if (!fs.existsSync(filePath)) {
-            return res.status(404).json({ message: "File không tồn tại" });
+        const resolved = resolveSafeUploadPath({ category: category || null, filename });
+        if (!resolved.ok) {
+            return res.status(resolved.status).json({ message: resolved.message });
         }
 
-        return res.download(filePath, filename);
+        return sendSecureFile(res, {
+            filePath: resolved.filePath,
+            filename,
+            download: true,
+            imagesOnly: category === "brands",
+        });
     } catch (error) {
         return res.status(500).json({
             message: "Không thể tải file",

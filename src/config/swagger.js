@@ -56,7 +56,9 @@ const options = {
       { name: 'Rollback', description: 'Xem lịch sử và hoàn tác thay đổi' },
       { name: 'Dashboard', description: 'Thống kê tổng quan hạn xử lý' },
       { name: 'Notification', description: 'Thông báo Firebase Cloud Messaging' },
-      { name: 'Document', description: 'Quản lý tệp và tài liệu' }
+      { name: 'Document', description: 'Quản lý tệp và tài liệu' },
+      { name: 'Đại diện SHTT', description: 'Danh mục tổ chức đại diện sở hữu công nghiệp' },
+      { name: 'AutoFill', description: 'Staging đối soát và áp dụng tự động điền đơn (Tờ khai / Công báo / Công văn)' }
     ],
     components: {
       securitySchemes: {

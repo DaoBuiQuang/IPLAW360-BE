@@ -15,6 +15,10 @@ export const DonCQSH_VN = sequelize.define("DonCQSH_VN", {
         type: DataTypes.STRING,
         allowNull: true,
     },
+    maHoSoTTHC: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
     maDonDangKy: {
         type: DataTypes.STRING,
         allowNull: true,

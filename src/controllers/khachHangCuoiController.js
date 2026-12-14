@@ -168,6 +168,10 @@ export const getCustomers = async (req, res) => {
       trangThai: cus => cus.trangThai,
       ngayCapNhap: cus => cus.ngayCapNhap,
       maKhachHangCu: cus => cus.maKhachHangCu,
+      maQuocTich: cus => cus.maQuocTich,
+      loaiKhachHang: cus => cus.loaiKhachHang,
+      maSoThue: cus => cus.maSoThue,
+      email: cus => cus.email,
       tenDoiTac: cus => cus.doiTac?.tenDoiTac || null,
       tenQuocGia: cus => cus.quocGia?.tenQuocGia || null,
       tenNganhNghe: cus => cus.nganhNghe?.tenNganhNghe || null,
@@ -233,22 +237,18 @@ export const addCustomer = async (req, res) => {
     const {
       maKhachHang, tenKhachHang, maDoiTac, moTa, nguoiLienHe,
       diaChi, sdt, ghiChu, maQuocGia, trangThai,
-      maKhachHangCu, maNganhNghe, tenVietTatKH, idNhomKhachHang, maNhanSu
+      maKhachHangCu, maNganhNghe, tenVietTatKH, idNhomKhachHang, maNhanSu,
+      maQuocTich, loaiKhachHang, maSoThue, email
     } = req.body;
 
     if (!maKhachHang || !tenKhachHang || !tenVietTatKH) {
       return res.status(400).json({ message: "Vui lòng nhập đầy đủ mã và tên khách hàng" });
     }
-    //  const existingCustomer = await KhachHangCuoi.findOne({
-    //     where: { tenKhachHang: tenKhachHang }
-    // });
-    // if (existingCustomer) {
-    //     return res.status(409).json({ message: "Tên khách hàng đã tồn tại" });
-    // }
     const newCustomer = await KhachHangCuoi.create({
       maKhachHang, tenKhachHang, maDoiTac, moTa, nguoiLienHe,
       diaChi, sdt, ghiChu, maQuocGia, trangThai,
-      maKhachHangCu, maNganhNghe, tenVietTatKH, idNhomKhachHang, maNhanSu
+      maKhachHangCu, maNganhNghe, tenVietTatKH, idNhomKhachHang, maNhanSu,
+      maQuocTich, loaiKhachHang, maSoThue, email
     });
 
     res.status(201).json(newCustomer);
@@ -286,6 +286,10 @@ export const updateCustomer = async (req, res) => {
       idNhomKhachHang,
       maNhanSu,
       maNhanSuCapNhap,
+      maQuocTich,
+      loaiKhachHang,
+      maSoThue,
+      email,
     } = req.body;
 
     const customer = await KhachHangCuoi.findByPk(id);
@@ -310,7 +314,11 @@ export const updateCustomer = async (req, res) => {
       idNhomKhachHang,
       maNganhNghe,
       maNhanSuCapNhap,
-      maNhanSu
+      maNhanSu,
+      maQuocTich,
+      loaiKhachHang,
+      maSoThue,
+      email,
     };
 
     for (const key in updates) {

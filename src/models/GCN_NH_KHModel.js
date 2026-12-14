@@ -107,10 +107,6 @@ export const GCN_NH_KH = sequelize.define("GCN_NH_KH", {
         type: DataTypes.STRING,
         allowNull: true,
     },
-    performedBy: {
-        type: DataTypes.INTEGER,
-        allowNull: true
-    },
     daXoa: {
         type: DataTypes.BOOLEAN,
         allowNull: false,

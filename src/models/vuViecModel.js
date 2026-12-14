@@ -113,10 +113,6 @@ export const VuViec = sequelize.define("VuViec", {
         type: DataTypes.DATEONLY,
         allowNull: true,
     },
-    maDebitNote: {
-        type: DataTypes.DATEONLY,
-        allowNull: true,
-    },
     maLoaiVuViec: {
         type: DataTypes.STRING,
         allowNull: true,

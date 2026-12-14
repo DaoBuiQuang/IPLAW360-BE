@@ -24,7 +24,7 @@ export const KhachHangCuoi = sequelize.define("KhachHangCuoi", {
         
     },
     tenKhachHang: {
-        type: DataTypes.STRING,
+        type: DataTypes.STRING(500),
         allowNull: false,
         get() {
             const rawValue = this.getDataValue("tenKhachHang");
@@ -47,7 +47,24 @@ export const KhachHangCuoi = sequelize.define("KhachHangCuoi", {
         allowNull: true,
     },
     diaChi: {
-        type: DataTypes.STRING,
+        type: DataTypes.TEXT,
+        allowNull: true,
+    },
+    maQuocTich: {
+        type: DataTypes.STRING(20),
+        allowNull: true,
+    },
+    loaiKhachHang: {
+        type: DataTypes.STRING(30),
+        allowNull: true,
+        comment: "TO_CHUC | CA_NHAN",
+    },
+    maSoThue: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+    },
+    email: {
+        type: DataTypes.STRING(255),
         allowNull: true,
     },
     sdt: {
