@@ -916,6 +916,7 @@ const buildTimeSheetFilterWhere = async (reqUser, body = {}) => {
         customerName,
         partnerCode,
         partnerName,
+        onlyWithCaseCode,
     } = body || {};
 
     const where = {};
@@ -925,6 +926,11 @@ const buildTimeSheetFilterWhere = async (reqUser, body = {}) => {
     const empCondition = await resolveEmployeeCodeCondition(reqUser, targetEmployee, teamManagerCode);
     if (empCondition) {
         where.employeeCode = empCondition;
+    }
+
+    if (onlyWithCaseCode === true || String(onlyWithCaseCode || "").trim().toLowerCase() === "true") {
+        andClauses.push({ caseCode: { [Op.ne]: null } });
+        andClauses.push(sequelize.literal("TRIM(caseCode) != ''"));
     }
 
     const targetCaseCode = caseCode || maVuViec;
@@ -1541,14 +1547,16 @@ export const getMatterList = async (req, res) => {
         const {
             caseCode,
             customerCode,
+            customerName,
             partnerCode,
+            partnerName,
             fromDate,
             toDate,
             employeeCode: reqEmployee,
             teamManagerCode,
             pageIndex = 1,
             pageSize = 20,
-        } = req.body;
+        } = req.body || {};
 
         const page = Math.max(Number(pageIndex) || 1, 1);
         const size = Math.min(Math.max(Number(pageSize) || 20, 1), 100);
@@ -1600,14 +1608,16 @@ export const getMatterList = async (req, res) => {
             replacements.caseCodePattern = `%${String(targetCaseCode).trim()}%`;
         }
 
-        if (customerCode && String(customerCode).trim()) {
-            filterSql += " AND ts.customerCode = :customerCode";
-            replacements.customerCode = String(customerCode).trim();
+        const targetCustomer = customerCode || customerName;
+        if (targetCustomer && String(targetCustomer).trim()) {
+            filterSql += " AND (ts.customerCode LIKE :customerPattern OR kh.tenKhachHang LIKE :customerPattern)";
+            replacements.customerPattern = `%${String(targetCustomer).trim()}%`;
         }
 
-        if (partnerCode && String(partnerCode).trim()) {
-            filterSql += " AND ts.partnerCode = :partnerCode";
-            replacements.partnerCode = String(partnerCode).trim();
+        const targetPartner = partnerCode || partnerName;
+        if (targetPartner && String(targetPartner).trim()) {
+            filterSql += " AND (ts.partnerCode LIKE :partnerPattern OR dt.tenDoiTac LIKE :partnerPattern)";
+            replacements.partnerPattern = `%${String(targetPartner).trim()}%`;
         }
 
         if (fromDate && String(fromDate).trim()) {
@@ -1623,7 +1633,9 @@ export const getMatterList = async (req, res) => {
         const countSql = `
             SELECT COUNT(DISTINCT ts.caseCode) AS totalItems
             FROM timesheets ts
-            WHERE ts.caseCode IS NOT NULL AND ts.caseCode != ''
+            LEFT JOIN khachhangcuoi kh ON ts.customerCode = kh.maKhachHang
+            LEFT JOIN doitac dt ON ts.partnerCode = dt.maDoiTac
+            WHERE ts.caseCode IS NOT NULL AND TRIM(ts.caseCode) != ''
             ${filterSql}
         `;
 
@@ -1646,7 +1658,7 @@ export const getMatterList = async (req, res) => {
             LEFT JOIN khachhangcuoi kh ON ts.customerCode = kh.maKhachHang
             LEFT JOIN doitac dt ON ts.partnerCode = dt.maDoiTac
             LEFT JOIN quocgia qg ON ts.countryCode = qg.maQuocGia
-            WHERE ts.caseCode IS NOT NULL AND ts.caseCode != ''
+            WHERE ts.caseCode IS NOT NULL AND TRIM(ts.caseCode) != ''
             ${filterSql}
             GROUP BY ts.caseCode
             ORDER BY latestWorkDate DESC
@@ -1987,6 +1999,9 @@ const formatFilterSummary = (body = {}) => {
     if (body.employeeCode || body.maNhanSu) parts.push(`Nhân sự=${body.employeeCode || body.maNhanSu}`);
     if (body.teamManagerCode) parts.push(`Team=${body.teamManagerCode}`);
     if (body.caseCode || body.maVuViec) parts.push(`Matter=${body.caseCode || body.maVuViec}`);
+    if (body.onlyWithCaseCode === true || String(body.onlyWithCaseCode || "").trim().toLowerCase() === "true") {
+        parts.push("Chỉ bản ghi gắn Matter");
+    }
     if (body.activity || body.hoatDong) parts.push(`Loại việc=${body.activity || body.hoatDong}`);
     if (Array.isArray(body.activities) && body.activities.length > 0) parts.push(`Loại việc=[${body.activities.join(", ")}]`);
     if (body.customerCode || body.customerName) parts.push(`KH=${body.customerCode || body.customerName}`);

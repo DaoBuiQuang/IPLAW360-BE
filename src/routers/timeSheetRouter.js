@@ -134,6 +134,10 @@ router.post("/timesheet/case-info", authenticateUser, getCaseInfo);
  *                 description: "Lọc theo toàn bộ team của một Manager (Chỉ Admin/CEO)"
  *               caseCode:
  *                 type: string
+ *               onlyWithCaseCode:
+ *                 type: boolean
+ *                 default: false
+ *                 description: "Chỉ lấy các bản ghi có gắn Matter (caseCode khác rỗng)"
  *               status:
  *                 type: string
  *               activity:
@@ -533,7 +537,11 @@ router.post("/timesheet/office-summary", authenticateUser, authorizeRoles("admin
  *                 type: string
  *               customerCode:
  *                 type: string
+ *               customerName:
+ *                 type: string
  *               partnerCode:
+ *                 type: string
+ *               partnerName:
  *                 type: string
  *               fromDate:
  *                 type: string
@@ -978,6 +986,10 @@ router.post("/timesheet/activity-options", authenticateUser, getActivityOptions)
  *                 type: string
  *               caseCode:
  *                 type: string
+ *               onlyWithCaseCode:
+ *                 type: boolean
+ *                 default: false
+ *                 description: "Chỉ xuất các bản ghi có gắn Matter (caseCode khác rỗng)"
  *               activity:
  *                 type: string
  *               activities:
@@ -986,7 +998,11 @@ router.post("/timesheet/activity-options", authenticateUser, getActivityOptions)
  *                   type: string
  *               customerCode:
  *                 type: string
+ *               customerName:
+ *                 type: string
  *               partnerCode:
+ *                 type: string
+ *               partnerName:
  *                 type: string
  *               searchText:
  *                 type: string
