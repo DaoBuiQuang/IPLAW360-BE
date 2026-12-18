@@ -18,6 +18,8 @@ import {
     updateMatterActivity,
     deleteMatterActivity,
     checkMatterCanEdit,
+    getActivityOptions,
+    exportTimeSheetExcel,
 } from "../controllers/timeSheetController.js";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 
@@ -132,6 +134,10 @@ router.post("/timesheet/case-info", authenticateUser, getCaseInfo);
  *                 description: "Lọc theo toàn bộ team của một Manager (Chỉ Admin/CEO)"
  *               caseCode:
  *                 type: string
+ *               onlyWithCaseCode:
+ *                 type: boolean
+ *                 default: false
+ *                 description: "Chỉ lấy các bản ghi có gắn Matter (caseCode khác rỗng)"
  *               status:
  *                 type: string
  *               activity:
@@ -531,7 +537,11 @@ router.post("/timesheet/office-summary", authenticateUser, authorizeRoles("admin
  *                 type: string
  *               customerCode:
  *                 type: string
+ *               customerName:
+ *                 type: string
  *               partnerCode:
+ *                 type: string
+ *               partnerName:
  *                 type: string
  *               fromDate:
  *                 type: string
@@ -898,5 +908,114 @@ router.delete("/timesheet/matter/activity-delete", authenticateUser, deleteMatte
  *         description: Khong co quyen truy cap
  */
 router.post("/timesheet/matter/check-can-edit-matter", authenticateUser, checkMatterCanEdit);
+
+// ============================================================
+// REPORT, ACTIVITY OPTIONS & BILLING AUDIT routes
+// ============================================================
+
+/**
+ * @swagger
+ * /timesheet/activity-options:
+ *   post:
+ *     summary: Lấy danh sách DISTINCT activity thực tế đã ghi nhận trong bảng TimeSheets
+ *     tags: [TimeSheet]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: false
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               employeeCode:
+ *                 type: string
+ *               teamManagerCode:
+ *                 type: string
+ *               caseCode:
+ *                 type: string
+ *               searchText:
+ *                 type: string
+ *               limit:
+ *                 type: integer
+ *                 default: 100
+ *                 maximum: 200
+ *     responses:
+ *       200:
+ *         description: Lấy danh sách loại việc thành công
+ *       401:
+ *         description: Không có quyền truy cập
+ */
+router.post("/timesheet/activity-options", authenticateUser, getActivityOptions);
+
+/**
+ * @swagger
+ * /timesheet/export-excel:
+ *   post:
+ *     summary: Xuất báo cáo Excel Timesheet (.xlsx) gồm 3 sheet (Chi tiết, Theo Matter, Theo Loại việc)
+ *     tags: [TimeSheet]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: false
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               period:
+ *                 type: string
+ *                 enum: [week, month, quarter, year]
+ *               year:
+ *                 type: integer
+ *               month:
+ *                 type: integer
+ *               week:
+ *                 type: integer
+ *               quarter:
+ *                 type: integer
+ *               fromDate:
+ *                 type: string
+ *                 format: date
+ *               toDate:
+ *                 type: string
+ *                 format: date
+ *               employeeCode:
+ *                 type: string
+ *               teamManagerCode:
+ *                 type: string
+ *               caseCode:
+ *                 type: string
+ *               onlyWithCaseCode:
+ *                 type: boolean
+ *                 default: false
+ *                 description: "Chỉ xuất các bản ghi có gắn Matter (caseCode khác rỗng)"
+ *               activity:
+ *                 type: string
+ *               activities:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ *               customerCode:
+ *                 type: string
+ *               customerName:
+ *                 type: string
+ *               partnerCode:
+ *                 type: string
+ *               partnerName:
+ *                 type: string
+ *               searchText:
+ *                 type: string
+ *               status:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: File Excel (.xlsx)
+ *       400:
+ *         description: Vượt quá giới hạn 50.000 dòng hoặc tham số không hợp lệ
+ *       404:
+ *         description: Không có dữ liệu phù hợp
+ */
+router.post("/timesheet/export-excel", authenticateUser, exportTimeSheetExcel);
 
 export default router;

@@ -1,6 +1,14 @@
 import express from "express";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
-import { addDeNghiThanhToan, editDeNghiThanhToan, getDeNghiThanhToanDetail, getDeNghiThanhToans, getDeNghiThanhToansKH, getDeNghiThanhToansVN } from "../controllers/deNghiThanhToanController.js";
+import {
+  addDeNghiThanhToan,
+  deleteDeNghiThanhToan,
+  editDeNghiThanhToan,
+  getDeNghiThanhToanDetail,
+  getDeNghiThanhToans,
+  getDeNghiThanhToansKH,
+  getDeNghiThanhToansVN,
+} from "../controllers/deNghiThanhToanController.js";
 
 
 const router = express.Router();
@@ -44,7 +52,7 @@ const router = express.Router();
  *       400:
  *         description: Dữ liệu không hợp lệ
  */
-router.post("/denghithanhtoan/add", authenticateUser, addDeNghiThanhToan);
+router.post("/denghithanhtoan/add", authenticateUser, authorizeRoles("admin", "staff"), addDeNghiThanhToan);
 
 /**
  * @swagger
@@ -161,7 +169,39 @@ router.post("/denghithanhtoan/detail", authenticateUser, authorizeRoles("admin",
  *       404:
  *         description: Không tìm thấy đề nghị thanh toán
  */
-router.post("/denghithanhtoan/edit", authenticateUser, editDeNghiThanhToan);
+router.post("/denghithanhtoan/edit", authenticateUser, authorizeRoles("admin", "staff"), editDeNghiThanhToan);
+
+/**
+ * @swagger
+ * /denghithanhtoan/delete:
+ *   post:
+ *     summary: Xóa đề nghị thanh toán (chỉ khi chưa gửi hóa đơn và chưa thanh toán)
+ *     tags: [Đề nghị thanh toán]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required:
+ *               - id
+ *             properties:
+ *               id:
+ *                 type: integer
+ *                 example: 1
+ *     responses:
+ *       200:
+ *         description: Xóa thành công
+ *       400:
+ *         description: Không thể xóa đề nghị thanh toán đã gửi hóa đơn hoặc đã thanh toán
+ *       403:
+ *         description: Không có quyền truy cập
+ *       404:
+ *         description: Không tìm thấy đề nghị thanh toán
+ */
+router.post("/denghithanhtoan/delete", authenticateUser, authorizeRoles("admin", "staff"), deleteDeNghiThanhToan);
 
 /**
  * @swagger

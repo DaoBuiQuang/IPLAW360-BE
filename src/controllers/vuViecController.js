@@ -4,6 +4,7 @@ import { QuocGia } from "../models/quocGiaModel.js";
 import { VuViec } from "../models/vuViecModel.js";
 import { NhanSu } from "../models/nhanSuModel.js";
 import { DoiTac } from "../models/doiTacModel.js";
+import { DeNghiThanhToan_VuViec } from "../models/DeNghiThanhToan_VuViecModel.js";
 
 /**
  * VIỆT NAM (giữ nguyên, chỉ bổ sung if cần)
@@ -209,6 +210,9 @@ const fieldMap = {
   ngayXuatBill: (vv) => vv.ngayXuatBill,
   nguoiXuatBill: (vv) => vv.NhanSu?.hoTen,
   maDon: (vv) => vv.maDon,
+  maQuocGia: (vv) => vv.maQuocGiaVuViec,
+  trangThaiDebitNote: (vv) => Boolean(vv.trangThaiDebitNote),
+  ngayDebitNote: (vv) => vv.ngayDebitNote,
   trangThaiYCTT: (vv) => vv.trangThaiYCTT,
   ghiChuTuChoi: (vv) => vv.ghiChuTuChoi,
 };
@@ -233,15 +237,20 @@ function buildGetVuViecsDaXuatBill({
 
       const offset = (pageIndex - 1) * pageSize;
 
+      const resolvedCountry = countryFixed
+        ? countryFixed
+        : (maQuocGia || defaultCountryIfMissing || null);
+
       const whereCondition = {
         xuatBill: true, // luôn true
-        maQuocGiaVuViec: countryFixed
-          ? countryFixed
-          : maQuocGia || defaultCountryIfMissing || "VN",
         trangThaiYCTT: Array.isArray(statusFilter)
           ? { [Op.in]: statusFilter }
           : statusFilter, // cho phép truyền trực tiếp 1 số (vd: 3)
       };
+
+      if (resolvedCountry) {
+        whereCondition.maQuocGiaVuViec = resolvedCountry;
+      }
 
       if (idDoiTac) whereCondition.idDoiTac = idDoiTac;
       if (idKhachHang) whereCondition.idKhachHang = idKhachHang;
@@ -288,6 +297,9 @@ function buildGetVuViecsDaXuatBill({
         row.trangThaiYCTT = vv.trangThaiYCTT;
         row.ngayXuatBill = vv.ngayXuatBill;
         row.maDon = vv.maDon;
+        row.maQuocGia = vv.maQuocGiaVuViec;
+        row.trangThaiDebitNote = Boolean(vv.trangThaiDebitNote);
+        row.ngayDebitNote = vv.ngayDebitNote;
         return row;
       });
 
@@ -391,32 +403,78 @@ export const getCaseById = async (req, res) => {
 
 export const getCasesByMaHoSo = async (req, res) => {
   try {
-    const { maHoSo, idKhachHang, idDoiTac } = req.body;
+    const { maHoSo, idKhachHang, idDoiTac, excludeDebitNoteId } = req.body || {};
 
     if (!maHoSo && !idKhachHang && !idDoiTac) {
       return res.status(400).json({ message: "Thiếu dữ liệu lọc" });
     }
 
-    const cases = await VuViec.findAll({
-      where: {
-        [Op.or]: [
-          maHoSo ? { maHoSo } : null,
-          idKhachHang ? { idKhachHang } : null,
-          idDoiTac ? { idDoiTac } : null,
-        ].filter(Boolean),
-      },
-      attributes: ["id", "maHoSo", "tenVuViec", "moTa", "soTien"],
-    });
+    const where = {
+      xuatBill: true,
+      trangThaiYCTT: 3,
+    };
 
-    if (!cases || cases.length === 0) {
-      return res
-        .status(404)
-        .json({ message: "Không tìm thấy vụ việc phù hợp" });
+    if (maHoSo && String(maHoSo).trim()) {
+      where.maHoSo = String(maHoSo).trim();
+    }
+    if (idKhachHang) {
+      where.idKhachHang = idKhachHang;
+    }
+    if (idDoiTac) {
+      where.idDoiTac = idDoiTac;
     }
 
-    res.status(200).json(cases);
+    const numericExcludeDnId = excludeDebitNoteId ? Number(excludeDebitNoteId) : null;
+    const otherLinkWhere = Number.isInteger(numericExcludeDnId) && numericExcludeDnId > 0
+      ? { idDeNghiThanhToan: { [Op.ne]: numericExcludeDnId } }
+      : {};
+
+    const otherLinks = await DeNghiThanhToan_VuViec.findAll({
+      where: otherLinkWhere,
+      attributes: ["idVuViec"],
+      raw: true,
+    });
+    const otherLinkedIds = [...new Set(otherLinks.map((l) => l.idVuViec).filter(Boolean))];
+
+    const andConditions = [];
+    if (otherLinkedIds.length > 0) {
+      andConditions.push({ id: { [Op.notIn]: otherLinkedIds } });
+    }
+
+    if (Number.isInteger(numericExcludeDnId) && numericExcludeDnId > 0) {
+      const ownLinks = await DeNghiThanhToan_VuViec.findAll({
+        where: { idDeNghiThanhToan: numericExcludeDnId },
+        attributes: ["idVuViec"],
+        raw: true,
+      });
+      const ownLinkedIds = [...new Set(ownLinks.map((l) => l.idVuViec).filter(Boolean))];
+      if (ownLinkedIds.length > 0) {
+        andConditions.push({
+          [Op.or]: [
+            { trangThaiDebitNote: { [Op.or]: [false, null] } },
+            { id: { [Op.in]: ownLinkedIds } },
+          ],
+        });
+      } else {
+        andConditions.push({ trangThaiDebitNote: { [Op.or]: [false, null] } });
+      }
+    } else {
+      andConditions.push({ trangThaiDebitNote: { [Op.or]: [false, null] } });
+    }
+
+    if (andConditions.length > 0) {
+      where[Op.and] = andConditions;
+    }
+
+    const cases = await VuViec.findAll({
+      where,
+      attributes: ["id", "maHoSo", "tenVuViec", "moTa", "soTien", "loaiTienTe", "clientsRef"],
+      order: [["id", "ASC"]],
+    });
+
+    return res.status(200).json(cases || []);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 

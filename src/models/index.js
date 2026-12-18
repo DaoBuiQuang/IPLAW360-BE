@@ -241,6 +241,7 @@ export const syncDatabase = async () => {
         console.log("✅ Database synchronized with all models");
     } catch (err) {
         console.error("Database sync error:", err);
+        throw err;
     }
 };
 DonDangKyNhanHieu_KH.belongsTo(NhanHieu, {

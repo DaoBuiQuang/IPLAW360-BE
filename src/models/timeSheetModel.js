@@ -102,5 +102,6 @@ export const TimeSheet = sequelize.define("TimeSheet", {
         { fields: ["customerCode"] },
         { fields: ["workDate"] },
         { fields: ["status"] },
+        { name: "idx_ts_workDate_caseCode", fields: ["workDate", "caseCode"] },
     ],
 });

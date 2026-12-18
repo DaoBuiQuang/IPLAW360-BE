@@ -11,7 +11,8 @@ export const isPersonalTimesheetRole = (role) =>
 // Include only the lookup APIs needed by the Timesheet forms, not their management APIs.
 const timesheetRequests = new Set([
     ...["case-options", "case-info", "list", "detail", "by-case", "summary", "contribution-check", "add", "edit", "delete", "kpi",
-        "matter/list", "matter/activities", "matter/activity-detail"]
+        "matter/list", "matter/activities", "matter/activity-detail",
+        "activity-options", "export-excel"]
         .map((action) => `POST /timesheet/${action}`),
     "PUT /timesheet/edit",
     "DELETE /timesheet/delete",

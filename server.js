@@ -42,6 +42,7 @@ import donCQSH_NhanHieu_VNRouter from "./src/routers/donCQSH_NhanHieu_VNRouter.j
 // import nganhNgheRouter from "./src/routers/nganhNgheRouter.js"
 import { connectDB } from "./src/config/db.js";
 import { syncDatabase } from "./src/models/index.js";
+import { runPendingMigrations } from "./src/utils/migrationRunner.js";
 import cron from "node-cron";
 import { autoRejectExpiredDonSuaDoi } from "./src/controllers/NH_VN_SD/donSuaDoi_NH_VNController.js";
 import { autoRejectExpiredDonSuaDoi_KH } from "./src/controllers/KH/donSuaDoi_NH_KHController.js";
@@ -68,7 +69,9 @@ const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(express.json());
-app.use(cors());
+app.use(cors({
+  exposedHeaders: ["Content-Disposition"],
+}));
 
 // Swagger documentation
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
@@ -137,48 +140,8 @@ app.use("/api", donCapLai_GCN_NhanHieu_VNRouter);
 app.use("/api", traineeRequestRouter);
 app.use("/api", daiDienSHTTRouter);
 app.use("/api", autoFillRouter);
-connectDB();
-syncDatabase();
 
-// Cron hằng ngày (00:05 giờ VN): tự động Từ chối Đơn sửa đổi, Chuyển quyền, Gia hạn (VN & KH) quá hạn trả lời Cục SHTT
-cron.schedule(
-  "5 0 * * *",
-  () => {
-    autoRejectExpiredDonSuaDoi({ force: true });
-    autoRejectExpiredDonSuaDoi_KH({ force: true });
-    autoRejectExpiredDonCQSH_VN({ force: true });
-    autoRejectExpiredDonCQSH_KH({ force: true });
-    autoRejectExpiredDonGiaHan_VN({ force: true });
-    autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
-    autoRejectExpiredDonCQSH_GCN_VN({ force: true });
-    autoRejectExpiredDonCapLaiGCN_VN({ force: true });
-  },
-  { timezone: "Asia/Ho_Chi_Minh" }
-);
-
-// Cron Campuchia (00:10 giờ VN): tự động chuyển trạng thái & đồng bộ 8 mốc thời hạn KH
-cron.schedule(
-  "10 0 * * *",
-  () => {
-    runCambodiaDeadlineMaintenance();
-  },
-  { timezone: "Asia/Ho_Chi_Minh" }
-);
-// Quét 1 lần sau khi khởi động
-setTimeout(() => {
-  autoRejectExpiredDonSuaDoi({ force: true });
-  autoRejectExpiredDonSuaDoi_KH({ force: true });
-  autoRejectExpiredDonCQSH_VN({ force: true });
-  autoRejectExpiredDonCQSH_KH({ force: true });
-  autoRejectExpiredDonGiaHan_VN({ force: true });
-  autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
-  autoRejectExpiredDonCQSH_GCN_VN({ force: true });
-  autoRejectExpiredDonCapLaiGCN_VN({ force: true });
-}, 15 * 1000);
 const PORT = process.env.PORT || 3000;
-// app.listen(PORT, () => {
-//   console.log(`🚀 Server running on http://localhost:${PORT}`);
-// });
 const getLocalIp = () => {
   const interfaces = os.networkInterfaces();
   for (const name in interfaces) {
@@ -191,9 +154,66 @@ const getLocalIp = () => {
   return "localhost"; // fallback nếu không có IP nào
 };
 
-const IP = getLocalIp();
+const registerScheduledJobs = () => {
+  // Cron hằng ngày (00:05 giờ VN): tự động Từ chối Đơn sửa đổi, Chuyển quyền, Gia hạn (VN & KH) quá hạn trả lời Cục SHTT
+  cron.schedule(
+    "5 0 * * *",
+    () => {
+      autoRejectExpiredDonSuaDoi({ force: true });
+      autoRejectExpiredDonSuaDoi_KH({ force: true });
+      autoRejectExpiredDonCQSH_VN({ force: true });
+      autoRejectExpiredDonCQSH_KH({ force: true });
+      autoRejectExpiredDonGiaHan_VN({ force: true });
+      autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
+      autoRejectExpiredDonCQSH_GCN_VN({ force: true });
+      autoRejectExpiredDonCapLaiGCN_VN({ force: true });
+    },
+    { timezone: "Asia/Ho_Chi_Minh" }
+  );
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Server running on http://${IP}:${PORT}`);
-  console.log(`📚 API Documentation available at http://${IP}:${PORT}/api-docs`);
+  // Cron Campuchia (00:10 giờ VN): tự động chuyển trạng thái & đồng bộ 8 mốc thời hạn KH
+  cron.schedule(
+    "10 0 * * *",
+    () => {
+      runCambodiaDeadlineMaintenance();
+    },
+    { timezone: "Asia/Ho_Chi_Minh" }
+  );
+
+  // Quét 1 lần sau khi khởi động
+  setTimeout(() => {
+    autoRejectExpiredDonSuaDoi({ force: true });
+    autoRejectExpiredDonSuaDoi_KH({ force: true });
+    autoRejectExpiredDonCQSH_VN({ force: true });
+    autoRejectExpiredDonCQSH_KH({ force: true });
+    autoRejectExpiredDonGiaHan_VN({ force: true });
+    autoRejectExpiredDonSuaDoiGCN_VN({ force: true });
+    autoRejectExpiredDonCQSH_GCN_VN({ force: true });
+    autoRejectExpiredDonCapLaiGCN_VN({ force: true });
+  }, 15 * 1000);
+};
+
+async function bootstrap() {
+  await connectDB();
+
+  const autoMigrate = String(process.env.AUTO_MIGRATE_ON_START ?? "true").trim().toLowerCase() !== "false";
+  if (autoMigrate) {
+    await runPendingMigrations();
+  } else {
+    console.warn("⏭️ AUTO_MIGRATE_ON_START=false: bỏ qua tự động migration khi khởi động");
+  }
+
+  await syncDatabase();
+  registerScheduledJobs();
+
+  const IP = getLocalIp();
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`🚀 Server running on http://${IP}:${PORT}`);
+    console.log(`📚 API Documentation available at http://${IP}:${PORT}/api-docs`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error("❌ Server bootstrap failed:", err);
+  process.exit(1);
 });
