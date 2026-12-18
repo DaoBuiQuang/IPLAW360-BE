@@ -91,6 +91,11 @@ export const TimeSheet = sequelize.define("TimeSheet", {
         type: DataTypes.TEXT,
         allowNull: true,
     },
+    isBillable: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: true,
+    },
 }, {
     timestamps: true,
     tableName: "TimeSheets",
@@ -102,5 +107,6 @@ export const TimeSheet = sequelize.define("TimeSheet", {
         { fields: ["customerCode"] },
         { fields: ["workDate"] },
         { fields: ["status"] },
+        { name: "idx_ts_workDate_caseCode", fields: ["workDate", "caseCode"] },
     ],
 });

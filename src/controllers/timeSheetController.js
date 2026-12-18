@@ -17,6 +17,22 @@ import { QuocGia } from "../models/quocGiaModel.js";
 import { DoiTac } from "../models/doiTacModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
 import { isPersonalTimesheetRole, isTimesheetOnlyRole } from "../utils/accountRoles.js";
+import {
+    BILLING_STATUS,
+    BILLING_STATUS_PRIORITY,
+    normalizeCaseCode,
+    formatDateYmd,
+    isAccountingDepartment,
+    isAccountingRoleOrDepartment,
+    fetchBillingDataByCaseCodes,
+    classifyMatterBilling,
+} from "../utils/timesheetBillingHelper.js";
+import {
+    buildTimeSheetReportWorkbook,
+    buildBillingAuditWorkbook,
+    formatTimestampForFilename,
+    formatDateTimeDisplay,
+} from "../utils/timesheetExcelHelper.js";
 
 export const roundDecimal = (num, decimals = 2) => {
     if (num === null || num === undefined || isNaN(Number(num))) return 0;
@@ -46,13 +62,32 @@ const parseWorkData = (body, employee) => {
     };
 };
 
+const parseOptionalBoolean = (value) => {
+    if (value === undefined || value === null || value === "") {
+        return { provided: false };
+    }
+    if (typeof value === "boolean") {
+        return { provided: true, value };
+    }
+    if (typeof value === "number") {
+        if (value === 1) return { provided: true, value: true };
+        if (value === 0) return { provided: true, value: false };
+        return { error: "Giá trị isBillable không hợp lệ" };
+    }
+    const clean = String(value).trim().toLowerCase();
+    if (clean === "true" || clean === "1") return { provided: true, value: true };
+    if (clean === "false" || clean === "0") return { provided: true, value: false };
+    return { error: "Giá trị isBillable không hợp lệ" };
+};
+
 const enrichTimeSheets = async (timeSheets) => {
+    if (!timeSheets || timeSheets.length === 0) return [];
     const employeeCodes = [...new Set(timeSheets.map(item => item.employeeCode))];
     const countryCodes = [...new Set(timeSheets.map(item => item.countryCode).filter(Boolean))];
     const partnerCodes = [...new Set(timeSheets.map(item => item.partnerCode).filter(Boolean))];
     const customerCodes = [...new Set(timeSheets.map(item => item.customerCode).filter(Boolean))];
     const [employees, countries, partners, customers] = await Promise.all([
-        NhanSu.findAll({ where: { maNhanSu: { [Op.in]: employeeCodes } }, attributes: ["maNhanSu", "hoTen", "phongBan"] }),
+        employeeCodes.length ? NhanSu.findAll({ where: { maNhanSu: { [Op.in]: employeeCodes } }, attributes: ["maNhanSu", "hoTen", "phongBan"] }) : [],
         countryCodes.length ? QuocGia.findAll({ where: { maQuocGia: { [Op.in]: countryCodes } }, attributes: ["maQuocGia", "tenQuocGia"] }) : [],
         partnerCodes.length ? DoiTac.findAll({ where: { maDoiTac: { [Op.in]: partnerCodes } }, attributes: ["maDoiTac", "tenDoiTac"] }) : [],
         customerCodes.length ? KhachHangCuoi.findAll({ where: { maKhachHang: { [Op.in]: customerCodes } }, attributes: ["maKhachHang", "tenKhachHang"] }) : [],
@@ -67,6 +102,8 @@ const enrichTimeSheets = async (timeSheets) => {
         const contributionPercentage = json.contributionPercentage !== undefined && json.contributionPercentage !== null ? Number(json.contributionPercentage) : 0;
         return {
             ...json,
+            workDate: formatDateYmd(json.workDate) || json.workDate,
+            isBillable: json.isBillable !== undefined && json.isBillable !== null ? Boolean(json.isBillable) : true,
             contributionPercentage,
             contributionRate: contributionPercentage,
             employee: employeeMap.get(item.employeeCode) || null,
@@ -531,6 +568,11 @@ export const createTimeSheet = async (req, res) => {
             contributionPercentage = Math.round(parsed * 100) / 100;
         }
 
+        const parsedIsBillable = parseOptionalBoolean(req.body.isBillable);
+        if (parsedIsBillable.error) {
+            return res.status(400).json({ message: parsedIsBillable.error });
+        }
+
         const timeSheet = await TimeSheet.create({
             employeeCode: finalEmployeeCode,
             caseCode: caseCode || null,
@@ -541,6 +583,7 @@ export const createTimeSheet = async (req, res) => {
             activity,
             description,
             contributionPercentage,
+            isBillable: parsedIsBillable.provided ? parsedIsBillable.value : true,
             status: "APPROVED",
             approvedBy: req.user?.maNhanSu || null,
             approvedAt: new Date(),
@@ -597,10 +640,18 @@ export const updateTimeSheet = async (req, res) => {
             }
         }
 
+        const parsedIsBillable = parseOptionalBoolean(req.body.isBillable);
+        if (parsedIsBillable.error) {
+            return res.status(400).json({ message: parsedIsBillable.error });
+        }
+
         const fields = ["employeeCode", "caseCode", "countryCode", "partnerCode", "customerCode", "workDate", "activity", "description", "notes"];
         for (const field of fields) {
             if (field === "employeeCode" && isTimesheetOnlyRole(req.user?.role)) continue;
             if (req.body[field] !== undefined) timeSheet[field] = req.body[field];
+        }
+        if (parsedIsBillable.provided) {
+            timeSheet.isBillable = parsedIsBillable.value;
         }
         Object.assign(timeSheet, workData);
         timeSheet.status = "APPROVED";
@@ -787,92 +838,244 @@ const resolveCustomerPartnerConditions = async (customerInput, partnerInput) => 
     return conditions;
 };
 
+const getPeriodDateRange = ({ period, year, month, week, quarter }) => {
+    const now = new Date();
+    const y = Number(year) || now.getFullYear();
+    const mDefault = (Number(month) || (now.getMonth() + 1)) - 1;
+    let fromDate, toDate, workingDays;
+
+    if (period === "week") {
+        // Tuần thứ N trong tháng (1-indexed)
+        const m = mDefault;
+        const w = Number(week) || 1;
+        const firstDay = new Date(y, m, 1);
+        const dayOfWeek = firstDay.getDay() || 7; // Mon=1
+        const startOffset = (w - 1) * 7 - (dayOfWeek - 1);
+        const startDate = new Date(y, m, 1 + startOffset);
+        const endDate = new Date(startDate);
+        endDate.setDate(endDate.getDate() + 6);
+        // Clamp to month
+        const monthStart = new Date(y, m, 1);
+        const monthEnd = new Date(y, m + 1, 0);
+        fromDate = startDate < monthStart ? monthStart : startDate;
+        toDate = endDate > monthEnd ? monthEnd : endDate;
+
+        workingDays = 0;
+        const cursor = new Date(fromDate);
+        while (cursor <= toDate) {
+            const d = cursor.getDay();
+            if (d !== 0 && d !== 6) workingDays++;
+            cursor.setDate(cursor.getDate() + 1);
+        }
+    } else if (period === "month") {
+        const m = mDefault;
+        fromDate = new Date(y, m, 1);
+        toDate = new Date(y, m + 1, 0);
+        workingDays = 0;
+        const cursor = new Date(fromDate);
+        while (cursor <= toDate) {
+            const d = cursor.getDay();
+            if (d !== 0 && d !== 6) workingDays++;
+            cursor.setDate(cursor.getDate() + 1);
+        }
+    } else if (period === "quarter") {
+        const q = Number(quarter) || (Math.floor(now.getMonth() / 3) + 1);
+        const startMonth = (q - 1) * 3;
+        fromDate = new Date(y, startMonth, 1);
+        toDate = new Date(y, startMonth + 3, 0);
+        workingDays = 0;
+        const cursor = new Date(fromDate);
+        while (cursor <= toDate) {
+            const d = cursor.getDay();
+            if (d !== 0 && d !== 6) workingDays++;
+            cursor.setDate(cursor.getDate() + 1);
+        }
+    } else {
+        // year
+        fromDate = new Date(y, 0, 1);
+        toDate = new Date(y, 11, 31);
+        workingDays = 0;
+        const cursor = new Date(fromDate);
+        while (cursor <= toDate) {
+            const d = cursor.getDay();
+            if (d !== 0 && d !== 6) workingDays++;
+            cursor.setDate(cursor.getDate() + 1);
+        }
+    }
+
+    const fmt = (d) => {
+        const yr = d.getFullYear();
+        const mo = String(d.getMonth() + 1).padStart(2, "0");
+        const dt = String(d.getDate()).padStart(2, "0");
+        return `${yr}-${mo}-${dt}`;
+    };
+    return { fromDate: fmt(fromDate), toDate: fmt(toDate), workingDays };
+};
+
+const VALID_PERIODS = new Set(["week", "month", "quarter", "year"]);
+
+const buildTimeSheetFilterWhere = async (reqUser, body = {}, options = {}) => {
+    const {
+        employeeCode,
+        maNhanSu,
+        teamManagerCode,
+        caseCode,
+        maVuViec,
+        status,
+        trangThai,
+        activity,
+        hoatDong,
+        activities,
+        searchText,
+        description,
+        moTa,
+        fromDate,
+        toDate,
+        period,
+        year,
+        month,
+        week,
+        quarter,
+        customerCode,
+        customerName,
+        partnerCode,
+        partnerName,
+        isBillable,
+    } = body || {};
+
+    const where = {};
+    const andClauses = [];
+
+    const targetEmployee = employeeCode || maNhanSu;
+    const empCondition = options.empConditionOverride !== undefined
+        ? options.empConditionOverride
+        : await resolveEmployeeCodeCondition(reqUser, targetEmployee, teamManagerCode);
+    if (empCondition) {
+        where.employeeCode = empCondition;
+    }
+
+    const targetCaseCode = caseCode || maVuViec;
+    if (targetCaseCode && String(targetCaseCode).trim()) {
+        const caseTokens = String(targetCaseCode).trim().split(/\s+/).filter(Boolean);
+        caseTokens.forEach((tok) => {
+            andClauses.push({ caseCode: { [Op.like]: `%${tok}%` } });
+        });
+    }
+
+    if (options.requireCaseCode) {
+        andClauses.push({
+            caseCode: {
+                [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: "" }],
+            },
+        });
+    }
+
+    const targetStatus = status || trangThai;
+    if (targetStatus && String(targetStatus).trim() && String(targetStatus).trim().toUpperCase() !== "ALL") {
+        where.status = String(targetStatus).trim();
+    }
+
+    if (Array.isArray(activities)) {
+        const cleanActivities = [...new Set(activities.map((a) => String(a || "").trim()).filter(Boolean))];
+        if (cleanActivities.length > 0) {
+            andClauses.push({ activity: { [Op.in]: cleanActivities } });
+        }
+    }
+
+    const targetActivity = activity || hoatDong;
+    if (targetActivity && String(targetActivity).trim()) {
+        const actTokens = String(targetActivity).trim().split(/\s+/).filter(Boolean);
+        actTokens.forEach((tok) => {
+            andClauses.push({ activity: { [Op.like]: `%${tok}%` } });
+        });
+    }
+
+    const targetSearch = searchText || description || moTa;
+    if (targetSearch && String(targetSearch).trim()) {
+        const searchTokens = String(targetSearch).trim().split(/\s+/).filter(Boolean);
+        searchTokens.forEach((tok) => {
+            andClauses.push({
+                [Op.or]: [
+                    { description: { [Op.like]: `%${tok}%` } },
+                    { activity: { [Op.like]: `%${tok}%` } },
+                    { caseCode: { [Op.like]: `%${tok}%` } },
+                    { notes: { [Op.like]: `%${tok}%` } },
+                ],
+            });
+        });
+    }
+
+    if (
+        isBillable !== undefined &&
+        isBillable !== null &&
+        String(isBillable).trim() !== "" &&
+        String(isBillable).trim().toUpperCase() !== "ALL"
+    ) {
+        const parsedBillable = parseOptionalBoolean(isBillable);
+        if (parsedBillable.error) {
+            return { filterError: parsedBillable.error };
+        }
+        if (parsedBillable.provided) {
+            where.isBillable = parsedBillable.value;
+        }
+    }
+
+    const cleanFrom = fromDate && String(fromDate).trim() ? (formatDateYmd(fromDate) || String(fromDate).trim()) : null;
+    const cleanTo = toDate && String(toDate).trim() ? (formatDateYmd(toDate) || String(toDate).trim()) : null;
+    const normalizedPeriod = period ? String(period).trim().toLowerCase() : "";
+
+    let effectiveFromDate = cleanFrom;
+    let effectiveToDate = cleanTo;
+    let resolvedPeriod = VALID_PERIODS.has(normalizedPeriod) ? normalizedPeriod : null;
+
+    if (cleanFrom || cleanTo) {
+        where.workDate = {};
+        if (cleanFrom) where.workDate[Op.gte] = cleanFrom;
+        if (cleanTo) where.workDate[Op.lte] = cleanTo;
+    } else if (resolvedPeriod) {
+        const range = getPeriodDateRange({ period: resolvedPeriod, year, month, week, quarter });
+        where.workDate = { [Op.between]: [range.fromDate, range.toDate] };
+        effectiveFromDate = range.fromDate;
+        effectiveToDate = range.toDate;
+    }
+
+    const cpConditions = await resolveCustomerPartnerConditions(
+        customerCode || customerName,
+        partnerCode || partnerName
+    );
+    if (cpConditions.customerCode) {
+        andClauses.push({ customerCode: cpConditions.customerCode });
+    }
+    if (cpConditions.partnerCode) {
+        andClauses.push({ partnerCode: cpConditions.partnerCode });
+    }
+
+    if (andClauses.length > 0) {
+        where[Op.and] = andClauses;
+    }
+
+    return {
+        where,
+        effectiveFromDate,
+        effectiveToDate,
+        resolvedPeriod,
+        empCondition,
+    };
+};
+
 export const listTimeSheets = async (req, res) => {
     try {
         const {
-            employeeCode,
-            maNhanSu,
-            teamManagerCode,
-            caseCode,
-            maVuViec,
-            status,
-            trangThai,
-            activity,
-            hoatDong,
-            searchText,
-            description,
-            moTa,
-            fromDate,
-            toDate,
-            customerCode,
-            partnerCode,
             pageIndex = 1,
             pageSize = 20,
-        } = req.body;
-        const page = Math.max(Number(pageIndex), 1);
-        const size = Math.min(Math.max(Number(pageSize), 1), 100);
-        const where = {};
+        } = req.body || {};
+        const page = Math.max(Number(pageIndex) || 1, 1);
+        const size = Math.min(Math.max(Number(pageSize) || 20, 1), 100);
 
-        const targetEmployee = employeeCode || maNhanSu;
-        const empCondition = await resolveEmployeeCodeCondition(req.user, targetEmployee, teamManagerCode);
-        if (empCondition) {
-            where.employeeCode = empCondition;
+        const { where, filterError } = await buildTimeSheetFilterWhere(req.user, req.body || {});
+        if (filterError) {
+            return res.status(400).json({ message: filterError });
         }
-
-        const targetCaseCode = caseCode || maVuViec;
-        if (targetCaseCode) {
-            const caseTokens = String(targetCaseCode).trim().split(/\s+/).filter(Boolean);
-            if (caseTokens.length === 1) {
-                where.caseCode = { [Op.like]: `%${caseTokens[0]}%` };
-            } else if (caseTokens.length > 1) {
-                where.caseCode = {
-                    [Op.and]: caseTokens.map(tok => ({ [Op.like]: `%${tok}%` }))
-                };
-            }
-        }
-
-        const targetStatus = status || trangThai;
-        if (targetStatus && String(targetStatus).toUpperCase() !== "ALL") where.status = targetStatus;
-
-        const targetActivity = activity || hoatDong;
-        if (targetActivity) {
-            const actTokens = String(targetActivity).trim().split(/\s+/).filter(Boolean);
-            if (actTokens.length === 1) {
-                where.activity = { [Op.like]: `%${actTokens[0]}%` };
-            } else if (actTokens.length > 1) {
-                where.activity = {
-                    [Op.and]: actTokens.map(tok => ({ [Op.like]: `%${tok}%` }))
-                };
-            }
-        }
-
-        const targetSearch = searchText || description || moTa;
-        if (targetSearch) {
-            const searchTokens = String(targetSearch).trim().split(/\s+/).filter(Boolean);
-            if (searchTokens.length > 0) {
-                where[Op.and] = where[Op.and] || [];
-                searchTokens.forEach(tok => {
-                    where[Op.and].push({
-                        [Op.or]: [
-                            { description: { [Op.like]: `%${tok}%` } },
-                            { activity: { [Op.like]: `%${tok}%` } },
-                            { caseCode: { [Op.like]: `%${tok}%` } },
-                            { notes: { [Op.like]: `%${tok}%` } },
-                        ]
-                    });
-                });
-            }
-        }
-
-        if (fromDate || toDate) {
-            where.workDate = {};
-            if (fromDate) where.workDate[Op.gte] = fromDate;
-            if (toDate) where.workDate[Op.lte] = toDate;
-        }
-
-        // Filter customerCode, partnerCode
-        if (customerCode) where.customerCode = customerCode;
-        if (partnerCode) where.partnerCode = partnerCode;
 
         const { count, rows } = await TimeSheet.findAndCountAll({
             where,
@@ -942,50 +1145,10 @@ export const getTimeSheetsByCase = async (req, res) => {
 
 export const getTimeSheetSummary = async (req, res) => {
     try {
-        const {
-            employeeCode,
-            maNhanSu,
-            caseCode,
-            maVuViec,
-            fromDate,
-            toDate,
-            status,
-            trangThai,
-            customerCode,
-            partnerCode,
-            teamManagerCode,
-        } = req.body;
-        const where = {};
-
-        const targetEmployee = employeeCode || maNhanSu;
-        const empCondition = await resolveEmployeeCodeCondition(req.user, targetEmployee, teamManagerCode);
-        if (empCondition) {
-            where.employeeCode = empCondition;
+        const { where, filterError } = await buildTimeSheetFilterWhere(req.user, req.body || {});
+        if (filterError) {
+            return res.status(400).json({ message: filterError });
         }
-
-        const targetCaseCode = caseCode || maVuViec;
-        if (targetCaseCode) {
-            const caseTokens = String(targetCaseCode).trim().split(/\s+/).filter(Boolean);
-            if (caseTokens.length === 1) {
-                where.caseCode = { [Op.like]: `%${caseTokens[0]}%` };
-            } else if (caseTokens.length > 1) {
-                where.caseCode = {
-                    [Op.and]: caseTokens.map(tok => ({ [Op.like]: `%${tok}%` }))
-                };
-            }
-        }
-
-        const targetStatus = status || trangThai;
-        if (targetStatus && String(targetStatus).toUpperCase() !== "ALL") where.status = targetStatus;
-
-        if (fromDate || toDate) {
-            where.workDate = {};
-            if (fromDate) where.workDate[Op.gte] = fromDate;
-            if (toDate) where.workDate[Op.lte] = toDate;
-        }
-
-        if (customerCode) where.customerCode = customerCode;
-        if (partnerCode) where.partnerCode = partnerCode;
 
         const rows = await TimeSheet.findAll({
             where,
@@ -1090,82 +1253,6 @@ export const checkCaseContributions = async (req, res) => {
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
-};
-
-// ============================================================
-// Utility: tính khoảng ngày theo period
-// ============================================================
-const getPeriodDateRange = ({ period, year, month, week, quarter }) => {
-    const y = Number(year);
-    let fromDate, toDate, workingDays;
-
-    if (period === "week") {
-        // Tuần thứ N trong tháng (1-indexed)
-        const m = Number(month) - 1; // 0-indexed
-        const w = Number(week) || 1;
-        const firstDay = new Date(y, m, 1);
-        const dayOfWeek = firstDay.getDay() || 7; // Mon=1
-        const startOffset = (w - 1) * 7 - (dayOfWeek - 1);
-        const startDate = new Date(y, m, 1 + startOffset);
-        const endDate = new Date(startDate);
-        endDate.setDate(endDate.getDate() + 6);
-        // Clamp to month
-        const monthStart = new Date(y, m, 1);
-        const monthEnd = new Date(y, m + 1, 0);
-        fromDate = startDate < monthStart ? monthStart : startDate;
-        toDate = endDate > monthEnd ? monthEnd : endDate;
-
-        // Đếm ngày làm việc (T2-T6)
-        workingDays = 0;
-        const cursor = new Date(fromDate);
-        while (cursor <= toDate) {
-            const d = cursor.getDay();
-            if (d !== 0 && d !== 6) workingDays++;
-            cursor.setDate(cursor.getDate() + 1);
-        }
-    } else if (period === "month") {
-        const m = Number(month) - 1;
-        fromDate = new Date(y, m, 1);
-        toDate = new Date(y, m + 1, 0);
-        workingDays = 0;
-        const cursor = new Date(fromDate);
-        while (cursor <= toDate) {
-            const d = cursor.getDay();
-            if (d !== 0 && d !== 6) workingDays++;
-            cursor.setDate(cursor.getDate() + 1);
-        }
-    } else if (period === "quarter") {
-        const q = Number(quarter) || 1;
-        const startMonth = (q - 1) * 3;
-        fromDate = new Date(y, startMonth, 1);
-        toDate = new Date(y, startMonth + 3, 0);
-        workingDays = 0;
-        const cursor = new Date(fromDate);
-        while (cursor <= toDate) {
-            const d = cursor.getDay();
-            if (d !== 0 && d !== 6) workingDays++;
-            cursor.setDate(cursor.getDate() + 1);
-        }
-    } else {
-        // year
-        fromDate = new Date(y, 0, 1);
-        toDate = new Date(y, 11, 31);
-        workingDays = 0;
-        const cursor = new Date(fromDate);
-        while (cursor <= toDate) {
-            const d = cursor.getDay();
-            if (d !== 0 && d !== 6) workingDays++;
-            cursor.setDate(cursor.getDate() + 1);
-        }
-    }
-
-    const fmt = (d) => {
-        const year = d.getFullYear();
-        const month = String(d.getMonth() + 1).padStart(2, "0");
-        const date = String(d.getDate()).padStart(2, "0");
-        return `${year}-${month}-${date}`;
-    };
-    return { fromDate: fmt(fromDate), toDate: fmt(toDate), workingDays };
 };
 
 // ============================================================
@@ -1536,12 +1623,27 @@ export const getMatterList = async (req, res) => {
                 filterSql += " AND ts.employeeCode = :empCode";
                 replacements.empCode = empCondition;
             } else if (typeof empCondition === "object") {
-                const codes = Array.isArray(empCondition)
-                    ? empCondition
-                    : (empCondition[Op.in] || []);
-                if (codes.length > 0) {
-                    filterSql += " AND ts.employeeCode IN (:empCodes)";
-                    replacements.empCodes = codes;
+                if (Array.isArray(empCondition)) {
+                    if (empCondition.length > 0) {
+                        filterSql += " AND ts.employeeCode IN (:empCodes)";
+                        replacements.empCodes = empCondition;
+                    } else {
+                        filterSql += " AND 1 = 0";
+                    }
+                } else if (empCondition[Op.in]) {
+                    const codes = empCondition[Op.in];
+                    if (codes.length > 0) {
+                        filterSql += " AND ts.employeeCode IN (:empCodes)";
+                        replacements.empCodes = codes;
+                    } else {
+                        filterSql += " AND 1 = 0";
+                    }
+                } else if (empCondition[Op.notIn]) {
+                    const excludedCodes = empCondition[Op.notIn];
+                    if (excludedCodes.length > 0) {
+                        filterSql += " AND ts.employeeCode NOT IN (:excludedEmpCodes)";
+                        replacements.excludedEmpCodes = excludedCodes;
+                    }
                 } else {
                     filterSql += " AND 1 = 0";
                 }
@@ -1594,8 +1696,8 @@ export const getMatterList = async (req, res) => {
                 ROUND(COALESCE(SUM(ts.contributionPercentage), 0), 2) AS totalContributionPercentage,
                 COUNT(DISTINCT ts.activity) AS activityCount,
                 COUNT(DISTINCT ts.employeeCode) AS employeeCount,
-                MIN(ts.workDate) AS earliestWorkDate,
-                MAX(ts.workDate) AS latestWorkDate
+                DATE_FORMAT(MIN(ts.workDate), '%Y-%m-%d') AS earliestWorkDate,
+                DATE_FORMAT(MAX(ts.workDate), '%Y-%m-%d') AS latestWorkDate
             FROM timesheets ts
             LEFT JOIN khachhangcuoi kh ON ts.customerCode = kh.maKhachHang
             LEFT JOIN doitac dt ON ts.partnerCode = dt.maDoiTac
@@ -1627,8 +1729,8 @@ export const getMatterList = async (req, res) => {
             totalContributionPercentage: Number(m.totalContributionPercentage) || 0,
             activityCount: Number(m.activityCount) || 0,
             employeeCount: Number(m.employeeCount) || 0,
-            earliestWorkDate: m.earliestWorkDate ? String(m.earliestWorkDate).slice(0, 10) : null,
-            latestWorkDate: m.latestWorkDate ? String(m.latestWorkDate).slice(0, 10) : null,
+            earliestWorkDate: formatDateYmd(m.earliestWorkDate),
+            latestWorkDate: formatDateYmd(m.latestWorkDate),
         }));
 
         return res.status(200).json({
@@ -1882,6 +1984,866 @@ export const checkMatterCanEdit = async (req, res) => {
             myRecords,
             canDeleteMatter: totalRecords > 0 && totalRecords === myRecords,
         });
+    } catch (error) {
+        return res.status(500).json({ message: error.message });
+    }
+};
+
+// ============================================================
+// REPORT, ACTIVITY OPTIONS & BILLING AUDIT
+// ============================================================
+
+const MAX_EXPORT_ROWS = 50000;
+
+const fetchLookupMapsForRows = async (rows) => {
+    const employeeCodes = [...new Set(rows.map((r) => r.employeeCode).filter(Boolean))];
+    const countryCodes = [...new Set(rows.map((r) => r.countryCode).filter(Boolean))];
+    const partnerCodes = [...new Set(rows.map((r) => r.partnerCode).filter(Boolean))];
+    const customerCodes = [...new Set(rows.map((r) => r.customerCode).filter(Boolean))];
+
+    const [employees, countries, partners, customers] = await Promise.all([
+        employeeCodes.length
+            ? NhanSu.findAll({ where: { maNhanSu: { [Op.in]: employeeCodes } }, attributes: ["maNhanSu", "hoTen", "phongBan"], raw: true })
+            : [],
+        countryCodes.length
+            ? QuocGia.findAll({ where: { maQuocGia: { [Op.in]: countryCodes } }, attributes: ["maQuocGia", "tenQuocGia"], raw: true })
+            : [],
+        partnerCodes.length
+            ? DoiTac.findAll({ where: { maDoiTac: { [Op.in]: partnerCodes } }, attributes: ["maDoiTac", "tenDoiTac"], raw: true })
+            : [],
+        customerCodes.length
+            ? KhachHangCuoi.findAll({ where: { maKhachHang: { [Op.in]: customerCodes } }, attributes: ["maKhachHang", "tenKhachHang"], raw: true })
+            : [],
+    ]);
+
+    return {
+        employeeMap: new Map(employees.map((e) => [e.maNhanSu, e])),
+        countryMap: new Map(countries.map((c) => [c.maQuocGia, c.tenQuocGia])),
+        partnerMap: new Map(partners.map((p) => [p.maDoiTac, p.tenDoiTac])),
+        customerMap: new Map(customers.map((c) => [c.maKhachHang, c.tenKhachHang])),
+    };
+};
+
+const formatPeriodBannerLabel = ({ resolvedPeriod, effectiveFromDate, effectiveToDate, body }) => {
+    if (effectiveFromDate || effectiveToDate) {
+        const rangeStr = `${effectiveFromDate || "..."} đến ${effectiveToDate || "..."}`;
+        if (resolvedPeriod) {
+            return `${resolvedPeriod.toUpperCase()} (${rangeStr})`;
+        }
+        return rangeStr;
+    }
+    if (body?.period) {
+        return String(body.period).toUpperCase();
+    }
+    return "Tất cả thời gian";
+};
+
+const formatFilterSummary = (body = {}) => {
+    const parts = [];
+    if (body.employeeCode || body.maNhanSu) parts.push(`Nhân sự=${body.employeeCode || body.maNhanSu}`);
+    if (body.teamManagerCode) parts.push(`Team=${body.teamManagerCode}`);
+    if (body.caseCode || body.maVuViec) parts.push(`Matter=${body.caseCode || body.maVuViec}`);
+    if (body.activity || body.hoatDong) parts.push(`Loại việc=${body.activity || body.hoatDong}`);
+    if (Array.isArray(body.activities) && body.activities.length > 0) parts.push(`Loại việc=[${body.activities.join(", ")}]`);
+    if (body.customerCode || body.customerName) parts.push(`KH=${body.customerCode || body.customerName}`);
+    if (body.partnerCode || body.partnerName) parts.push(`ĐT=${body.partnerCode || body.partnerName}`);
+    if (body.billingStatus && String(body.billingStatus).toUpperCase() !== "ALL") parts.push(`TT Phí=${body.billingStatus}`);
+    if (body.isBillable !== undefined && body.isBillable !== null && String(body.isBillable).toUpperCase() !== "ALL" && body.isBillable !== "") {
+        parts.push(`Tính phí=${body.isBillable}`);
+    }
+    if (body.searchText) parts.push(`Từ khóa=${body.searchText}`);
+    return parts.length > 0 ? parts.join("; ") : "Không có";
+};
+
+const buildMatterAndDetailBillingMap = async (rows) => {
+    const uniqueCaseCodes = [...new Set(rows.map((r) => String(r.caseCode || "").trim()).filter(Boolean))];
+    const billingDataMap = await fetchBillingDataByCaseCodes(uniqueCaseCodes);
+
+    const rowsByNormCase = new Map();
+    for (const row of rows) {
+        const norm = normalizeCaseCode(row.caseCode);
+        if (!norm) continue;
+        if (!rowsByNormCase.has(norm)) rowsByNormCase.set(norm, []);
+        rowsByNormCase.get(norm).push(row);
+    }
+
+    const billingInfoMap = new Map();
+    for (const [normCase, caseRows] of rowsByNormCase.entries()) {
+        const rawBilling = billingDataMap.get(normCase) || { debitNotes: [], vuViecs: [] };
+        billingInfoMap.set(
+            normCase,
+            classifyMatterBilling({
+                debitNotes: rawBilling.debitNotes,
+                vuViecs: rawBilling.vuViecs,
+                records: caseRows,
+            })
+        );
+    }
+    return billingInfoMap;
+};
+
+/**
+ * POST /api/timesheet/activity-options
+ */
+export const getActivityOptions = async (req, res) => {
+    try {
+        const {
+            employeeCode,
+            maNhanSu,
+            teamManagerCode,
+            caseCode,
+            maVuViec,
+            searchText,
+            limit = 100,
+        } = req.body || {};
+
+        const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 200);
+        const empCondition = await resolveEmployeeCodeCondition(req.user, employeeCode || maNhanSu, teamManagerCode);
+
+        const activityConditions = [
+            { [Op.ne]: null },
+            { [Op.ne]: "" },
+        ];
+        if (searchText && String(searchText).trim()) {
+            const tokens = String(searchText).trim().split(/\s+/).filter(Boolean);
+            tokens.forEach((tok) => {
+                activityConditions.push({ [Op.like]: `%${tok}%` });
+            });
+        }
+
+        const where = {
+            activity: { [Op.and]: activityConditions },
+        };
+        if (empCondition) {
+            where.employeeCode = empCondition;
+        }
+        const targetCaseCode = caseCode || maVuViec;
+        if (targetCaseCode && String(targetCaseCode).trim()) {
+            where.caseCode = { [Op.like]: `%${String(targetCaseCode).trim()}%` };
+        }
+
+        const rows = await TimeSheet.findAll({
+            attributes: [[sequelize.fn("DISTINCT", sequelize.col("activity")), "activity"]],
+            where,
+            raw: true,
+        });
+
+        const uniqueActivities = [...new Set(
+            rows
+                .map((r) => (typeof r.activity === "string" ? r.activity.trim() : ""))
+                .filter(Boolean)
+        )]
+            .sort((a, b) => a.localeCompare(b, "vi"))
+            .slice(0, safeLimit);
+
+        return res.status(200).json({
+            data: uniqueActivities.map((activity) => ({ activity })),
+        });
+    } catch (error) {
+        return res.status(500).json({ message: error.message });
+    }
+};
+
+/**
+ * POST /api/timesheet/export-excel
+ */
+export const exportTimeSheetExcel = async (req, res) => {
+    try {
+        const body = req.body || {};
+        const { where, effectiveFromDate, effectiveToDate, resolvedPeriod, filterError } =
+            await buildTimeSheetFilterWhere(req.user, body);
+        if (filterError) {
+            return res.status(400).json({ message: filterError });
+        }
+
+        const totalCount = await TimeSheet.count({ where });
+        if (totalCount === 0) {
+            return res.status(404).json({ message: "Không có dữ liệu phù hợp để xuất báo cáo" });
+        }
+        if (totalCount > MAX_EXPORT_ROWS) {
+            return res.status(400).json({
+                message: "Số lượng bản ghi vượt quá 50.000 dòng. Vui lòng thu hẹp khoảng thời gian hoặc thêm bộ lọc.",
+            });
+        }
+
+        const rawRows = await TimeSheet.findAll({
+            where,
+            attributes: [
+                "id",
+                "employeeCode",
+                "caseCode",
+                "countryCode",
+                "partnerCode",
+                "customerCode",
+                [sequelize.fn("DATE_FORMAT", sequelize.col("workDate"), "%Y-%m-%d"), "workDate"],
+                "hours",
+                "activity",
+                "description",
+                "hourlyRate",
+                "totalAmount",
+                "contributionPercentage",
+                "status",
+                "notes",
+                "isBillable",
+            ],
+            order: [["workDate", "DESC"], ["id", "DESC"]],
+            raw: true,
+        });
+
+        const normalizedRows = rawRows.map((r) => ({
+            ...r,
+            workDate: formatDateYmd(r.workDate),
+            isBillable: r.isBillable !== false && Number(r.isBillable ?? 1) !== 0,
+        }));
+
+        const [{ employeeMap, countryMap, partnerMap, customerMap }, billingInfoMap] = await Promise.all([
+            fetchLookupMapsForRows(normalizedRows),
+            buildMatterAndDetailBillingMap(normalizedRows),
+        ]);
+
+        const targetBillingStatus = body.billingStatus && String(body.billingStatus).trim().toUpperCase() !== "ALL"
+            ? String(body.billingStatus).trim().toUpperCase()
+            : null;
+
+        const filteredRows = targetBillingStatus
+            ? normalizedRows.filter((r) => {
+                const normCase = normalizeCaseCode(r.caseCode);
+                if (!normCase) return false;
+                return billingInfoMap.get(normCase)?.billingStatus === targetBillingStatus;
+            })
+            : normalizedRows;
+
+        if (filteredRows.length === 0) {
+            return res.status(404).json({ message: "Không có dữ liệu phù hợp để xuất báo cáo" });
+        }
+
+        // Sheet 1 rows
+        const sheet1Rows = filteredRows.map((row, idx) => {
+            const emp = employeeMap.get(row.employeeCode);
+            const normCase = normalizeCaseCode(row.caseCode);
+            const billing = normCase ? billingInfoMap.get(normCase) : null;
+            const debitNoteNumbers = (billing?.debitNotes || []).map((d) => d.deBitNoteNo).filter(Boolean).join(", ");
+
+            return {
+                stt: idx + 1,
+                workDate: row.workDate || "",
+                employeeCode: row.employeeCode || "",
+                employeeName: emp?.hoTen || row.employeeCode || "",
+                department: emp?.phongBan || "",
+                caseCode: row.caseCode || "",
+                customerName: row.customerCode ? (customerMap.get(row.customerCode) || row.customerCode) : "",
+                partnerName: row.partnerCode ? (partnerMap.get(row.partnerCode) || row.partnerCode) : "",
+                countryName: row.countryCode ? (countryMap.get(row.countryCode) || row.countryCode) : "",
+                activity: row.activity || "",
+                description: row.description || "",
+                hours: roundDecimal(row.hours, 2),
+                contributionPercentage: roundDecimal(row.contributionPercentage, 2),
+                hourlyRate: roundDecimal(row.hourlyRate, 2),
+                totalAmount: roundDecimal(row.totalAmount, 2),
+                billableLabel: row.isBillable ? "Có tính phí" : "Không tính phí",
+                billingStatusLabel: billing?.billingStatusLabel || "",
+                debitNoteNumbers,
+                latestDebitNoteDate: billing?.latestDebitNoteDate || "",
+                latestInvoiceDate: billing?.latestInvoiceDate || "",
+                latestPaymentDate: billing?.latestPaymentDate || "",
+                notes: row.notes || "",
+            };
+        });
+
+        // Sheet 2: Group by Matter
+        const matterGroupMap = new Map();
+        for (const row of filteredRows) {
+            const normCase = normalizeCaseCode(row.caseCode);
+            const key = normCase || "__NO_CASE__";
+            if (!matterGroupMap.has(key)) {
+                matterGroupMap.set(key, {
+                    caseCode: normCase ? String(row.caseCode).trim() : "(Không gắn Matter)",
+                    normCase,
+                    customerCode: row.customerCode || null,
+                    partnerCode: row.partnerCode || null,
+                    countryCode: row.countryCode || null,
+                    activities: new Set(),
+                    employees: new Set(),
+                    recordCount: 0,
+                    totalHours: 0,
+                    totalAmount: 0,
+                });
+            }
+            const grp = matterGroupMap.get(key);
+            if (!grp.customerCode && row.customerCode) grp.customerCode = row.customerCode;
+            if (!grp.partnerCode && row.partnerCode) grp.partnerCode = row.partnerCode;
+            if (!grp.countryCode && row.countryCode) grp.countryCode = row.countryCode;
+            if (row.activity && String(row.activity).trim()) grp.activities.add(String(row.activity).trim());
+            if (row.employeeCode) {
+                const emp = employeeMap.get(row.employeeCode);
+                grp.employees.add(emp?.hoTen ? `${emp.hoTen} (${row.employeeCode})` : row.employeeCode);
+            }
+            grp.recordCount += 1;
+            grp.totalHours += Number(row.hours) || 0;
+            grp.totalAmount += Number(row.totalAmount) || 0;
+        }
+
+        const matterRows = Array.from(matterGroupMap.values())
+            .sort((a, b) => b.totalHours - a.totalHours || a.caseCode.localeCompare(b.caseCode))
+            .map((grp, idx) => {
+                const billing = grp.normCase ? billingInfoMap.get(grp.normCase) : null;
+                const debitNoteNumbers = (billing?.debitNotes || []).map((d) => d.deBitNoteNo).filter(Boolean).join(", ");
+                return {
+                    stt: idx + 1,
+                    caseCode: grp.caseCode,
+                    customerName: grp.customerCode ? (customerMap.get(grp.customerCode) || grp.customerCode) : "",
+                    partnerName: grp.partnerCode ? (partnerMap.get(grp.partnerCode) || grp.partnerCode) : "",
+                    countryName: grp.countryCode ? (countryMap.get(grp.countryCode) || grp.countryCode) : "",
+                    activitiesText: [...grp.activities].sort((a, b) => a.localeCompare(b, "vi")).join(", "),
+                    employeesText: [...grp.employees].sort((a, b) => a.localeCompare(b, "vi")).join(", "),
+                    recordCount: grp.recordCount,
+                    totalHours: roundDecimal(grp.totalHours, 2),
+                    unbilledHoursAfterLastDN: billing ? roundDecimal(billing.unbilledHoursAfterLastDN, 2) : 0,
+                    totalAmount: roundDecimal(grp.totalAmount, 2),
+                    billingStatusLabel: billing?.billingStatusLabel || "",
+                    debitNoteNumbers,
+                    latestDebitNoteDate: billing?.latestDebitNoteDate || "",
+                    latestInvoiceDate: billing?.latestInvoiceDate || "",
+                    latestPaymentDate: billing?.latestPaymentDate || "",
+                };
+            });
+
+        // Sheet 3: Group by Activity
+        const activityGroupMap = new Map();
+        for (const row of filteredRows) {
+            const act = String(row.activity || "").trim() || "(Không rõ)";
+            if (!activityGroupMap.has(act)) {
+                activityGroupMap.set(act, {
+                    activity: act,
+                    recordCount: 0,
+                    matters: new Set(),
+                    totalHours: 0,
+                    totalAmount: 0,
+                });
+            }
+            const grp = activityGroupMap.get(act);
+            grp.recordCount += 1;
+            const normCase = normalizeCaseCode(row.caseCode);
+            if (normCase) grp.matters.add(normCase);
+            grp.totalHours += Number(row.hours) || 0;
+            grp.totalAmount += Number(row.totalAmount) || 0;
+        }
+
+        const activityRows = Array.from(activityGroupMap.values())
+            .sort((a, b) => b.totalHours - a.totalHours || a.activity.localeCompare(b.activity, "vi"))
+            .map((grp, idx) => ({
+                stt: idx + 1,
+                activity: grp.activity,
+                recordCount: grp.recordCount,
+                matterCount: grp.matters.size,
+                totalHours: roundDecimal(grp.totalHours, 2),
+                totalAmount: roundDecimal(grp.totalAmount, 2),
+            }));
+
+        const callerCode = req.user?.maNhanSu || req.user?.employeeCode || "System";
+        const callerRecord = callerCode !== "System"
+            ? await NhanSu.findByPk(callerCode, { attributes: ["hoTen"], raw: true })
+            : null;
+        const exporterLabel = callerRecord?.hoTen ? `${callerRecord.hoTen} (${callerCode})` : callerCode;
+
+        const buffer = await buildTimeSheetReportWorkbook({
+            rows: sheet1Rows,
+            matterRows,
+            activityRows,
+            meta: {
+                periodLabel: formatPeriodBannerLabel({ resolvedPeriod, effectiveFromDate, effectiveToDate, body }),
+                filterSummary: formatFilterSummary(body),
+                exporter: exporterLabel,
+                exportedAt: formatDateTimeDisplay(),
+            },
+        });
+
+        const safePeriodTag = String(resolvedPeriod || (effectiveFromDate || effectiveToDate ? "custom" : "all"))
+            .replace(/[^a-z0-9_-]/gi, "_");
+        const filename = `Bao_cao_Timesheet_${safePeriodTag}_${formatTimestampForFilename()}.xlsx`;
+
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+        return res.status(200).send(Buffer.from(buffer));
+    } catch (error) {
+        return res.status(500).json({ message: error.message });
+    }
+};
+
+const resolveBillingAuditAccess = async (reqUser) => {
+    const userRole = String(reqUser?.role || "").trim().toLowerCase();
+    const userCode = reqUser?.maNhanSu || reqUser?.employeeCode || null;
+    const callerNhanSu = userCode
+        ? await NhanSu.findByPk(userCode, { attributes: ["maNhanSu", "hoTen", "phongBan"], raw: true })
+        : null;
+
+    if (userRole === "admin" || userRole === "ceo") {
+        return { allowed: true, scope: "company", hideFinancials: false, userCode, callerNhanSu };
+    }
+    if (userRole === "manager") {
+        return { allowed: true, scope: "team", hideFinancials: false, userCode, callerNhanSu };
+    }
+    if (isAccountingRoleOrDepartment(userRole, callerNhanSu?.phongBan)) {
+        return { allowed: true, scope: "company", hideFinancials: true, userCode, callerNhanSu };
+    }
+    return { allowed: false, scope: null, hideFinancials: true, userCode, callerNhanSu };
+};
+
+const resolveBillingAuditEmpCondition = async (access, targetEmployee, teamManagerCode) => {
+    if (access.scope === "team") {
+        if (targetEmployee) {
+            if (targetEmployee === access.userCode) return access.userCode;
+            const isInTeam = await NhomNhanSu.findOne({
+                where: { managerCode: access.userCode, maNhanSu: targetEmployee },
+            });
+            return isInTeam ? targetEmployee : access.userCode;
+        }
+        const teamMembers = await NhomNhanSu.findAll({
+            where: { managerCode: access.userCode },
+            attributes: ["maNhanSu"],
+            raw: true,
+        });
+        const teamCodes = [...new Set([access.userCode, ...teamMembers.map((m) => m.maNhanSu)].filter(Boolean))];
+        return { [Op.in]: teamCodes };
+    }
+
+    // Company scope (admin, ceo, accounting)
+    if (targetEmployee) {
+        return targetEmployee;
+    }
+    if (teamManagerCode) {
+        const teamMembers = await NhomNhanSu.findAll({
+            where: { managerCode: teamManagerCode },
+            attributes: ["maNhanSu"],
+            raw: true,
+        });
+        const teamCodes = [...new Set([teamManagerCode, ...teamMembers.map((m) => m.maNhanSu)].filter(Boolean))];
+        return { [Op.in]: teamCodes };
+    }
+    const cnttCodes = await getCnttEmployeeCodes();
+    if (cnttCodes.length > 0) {
+        return { [Op.notIn]: cnttCodes };
+    }
+    return null;
+};
+
+const computeBillingAuditData = async (reqUser, body, access, { enforceExportLimit = false } = {}) => {
+    const includeNonBillableParsed = parseOptionalBoolean(body.includeNonBillable);
+    const includeNonBillable = includeNonBillableParsed.provided ? includeNonBillableParsed.value : false;
+    const targetEmployee = body.employeeCode || body.maNhanSu;
+
+    const empCondition = await resolveBillingAuditEmpCondition(access, targetEmployee, body.teamManagerCode);
+
+    const filterInput = {
+        ...body,
+        isBillable: includeNonBillable ? "ALL" : true,
+    };
+
+    const { where, effectiveFromDate, effectiveToDate, resolvedPeriod, filterError } =
+        await buildTimeSheetFilterWhere(reqUser, filterInput, {
+            empConditionOverride: empCondition,
+            requireCaseCode: true,
+        });
+
+    if (filterError) {
+        return { errorStatus: 400, errorMessage: filterError };
+    }
+
+    if (enforceExportLimit) {
+        const count = await TimeSheet.count({ where });
+        if (count === 0) {
+            return { errorStatus: 404, errorMessage: "Không có dữ liệu phù hợp để xuất báo cáo" };
+        }
+        if (count > MAX_EXPORT_ROWS) {
+            return {
+                errorStatus: 400,
+                errorMessage: "Số lượng bản ghi vượt quá 50.000 dòng. Vui lòng thu hẹp khoảng thời gian hoặc thêm bộ lọc.",
+            };
+        }
+    }
+
+    const rawRows = await TimeSheet.findAll({
+        where,
+        attributes: [
+            "id",
+            "employeeCode",
+            "caseCode",
+            "countryCode",
+            "partnerCode",
+            "customerCode",
+            [sequelize.fn("DATE_FORMAT", sequelize.col("workDate"), "%Y-%m-%d"), "workDate"],
+            "hours",
+            "activity",
+            "description",
+            "hourlyRate",
+            "totalAmount",
+            "contributionPercentage",
+            "status",
+            "notes",
+            "isBillable",
+        ],
+        order: [["workDate", "DESC"], ["id", "DESC"]],
+        raw: true,
+    });
+
+    const normalizedRows = rawRows.map((r) => ({
+        ...r,
+        workDate: formatDateYmd(r.workDate),
+        isBillable: r.isBillable !== false && Number(r.isBillable ?? 1) !== 0,
+    }));
+
+    const [{ employeeMap, countryMap, partnerMap, customerMap }, billingDataMap] = await Promise.all([
+        fetchLookupMapsForRows(normalizedRows),
+        fetchBillingDataByCaseCodes(normalizedRows.map((r) => r.caseCode)),
+    ]);
+
+    const matterMap = new Map();
+    for (const row of normalizedRows) {
+        const normCase = normalizeCaseCode(row.caseCode);
+        if (!normCase) continue;
+        if (!matterMap.has(normCase)) {
+            matterMap.set(normCase, {
+                caseCode: String(row.caseCode).trim(),
+                normCase,
+                customerCode: row.customerCode || null,
+                partnerCode: row.partnerCode || null,
+                countryCode: row.countryCode || null,
+                activitiesSet: new Set(),
+                employeeStatsMap: new Map(),
+                recordCount: 0,
+                totalHours: 0,
+                billableHours: 0,
+                totalAmount: 0,
+                earliestWorkDate: null,
+                latestWorkDate: null,
+                accountingRecordCount: 0,
+                accountingHours: 0,
+                latestAccountingDate: null,
+                records: [],
+            });
+        }
+        const m = matterMap.get(normCase);
+        if (!m.customerCode && row.customerCode) m.customerCode = row.customerCode;
+        if (!m.partnerCode && row.partnerCode) m.partnerCode = row.partnerCode;
+        if (!m.countryCode && row.countryCode) m.countryCode = row.countryCode;
+
+        const hrs = Number(row.hours) || 0;
+        const amt = Number(row.totalAmount) || 0;
+        const emp = employeeMap.get(row.employeeCode);
+
+        m.recordCount += 1;
+        m.totalHours += hrs;
+        if (row.isBillable) m.billableHours += hrs;
+        m.totalAmount += amt;
+
+        if (row.activity && String(row.activity).trim()) {
+            m.activitiesSet.add(String(row.activity).trim());
+        }
+
+        if (row.employeeCode) {
+            if (!m.employeeStatsMap.has(row.employeeCode)) {
+                m.employeeStatsMap.set(row.employeeCode, {
+                    employeeCode: row.employeeCode,
+                    hoTen: emp?.hoTen || row.employeeCode,
+                    phongBan: emp?.phongBan || null,
+                    hours: 0,
+                    recordCount: 0,
+                });
+            }
+            const empStat = m.employeeStatsMap.get(row.employeeCode);
+            empStat.hours += hrs;
+            empStat.recordCount += 1;
+        }
+
+        if (row.workDate) {
+            if (!m.earliestWorkDate || row.workDate < m.earliestWorkDate) m.earliestWorkDate = row.workDate;
+            if (!m.latestWorkDate || row.workDate > m.latestWorkDate) m.latestWorkDate = row.workDate;
+        }
+
+        if (isAccountingDepartment(emp?.phongBan)) {
+            m.accountingRecordCount += 1;
+            m.accountingHours += hrs;
+            if (row.workDate && (!m.latestAccountingDate || row.workDate > m.latestAccountingDate)) {
+                m.latestAccountingDate = row.workDate;
+            }
+        }
+
+        m.records.push({
+            id: row.id,
+            caseCode: m.caseCode,
+            workDate: row.workDate,
+            employeeCode: row.employeeCode,
+            employeeName: emp?.hoTen || row.employeeCode || null,
+            department: emp?.phongBan || null,
+            customerCode: row.customerCode || null,
+            customerName: row.customerCode ? (customerMap.get(row.customerCode) || null) : null,
+            partnerCode: row.partnerCode || null,
+            partnerName: row.partnerCode ? (partnerMap.get(row.partnerCode) || null) : null,
+            activity: row.activity,
+            description: row.description || null,
+            hours: roundDecimal(hrs, 2),
+            contributionPercentage: roundDecimal(row.contributionPercentage, 2),
+            hourlyRate: access.hideFinancials ? null : roundDecimal(row.hourlyRate, 2),
+            totalAmount: access.hideFinancials ? null : roundDecimal(amt, 2),
+            isBillable: row.isBillable,
+            status: row.status,
+            notes: row.notes || null,
+        });
+    }
+
+    const allMatters = [];
+    const summary = {
+        totalMatters: 0,
+        unbilledCount: 0,
+        newWorkAfterDnCount: 0,
+        dnNoInvoiceCount: 0,
+        invoicedUnpaidCount: 0,
+        paidCount: 0,
+        totalHours: 0,
+        unbilledHours: 0,
+    };
+
+    for (const m of matterMap.values()) {
+        const rawBilling = billingDataMap.get(m.normCase) || { debitNotes: [], vuViecs: [] };
+        const classification = classifyMatterBilling({
+            debitNotes: rawBilling.debitNotes,
+            vuViecs: rawBilling.vuViecs,
+            records: m.records,
+        });
+
+        const totalHoursRounded = roundDecimal(m.totalHours, 2);
+        const billableHoursRounded = roundDecimal(m.billableHours, 2);
+
+        summary.totalMatters += 1;
+        summary.totalHours += totalHoursRounded;
+        if (classification.billingStatus === BILLING_STATUS.UNBILLED) {
+            summary.unbilledCount += 1;
+            summary.unbilledHours += billableHoursRounded;
+        } else if (classification.billingStatus === BILLING_STATUS.NEW_WORK_AFTER_DN) {
+            summary.newWorkAfterDnCount += 1;
+            summary.unbilledHours += classification.unbilledHoursAfterLastDN;
+        } else if (classification.billingStatus === BILLING_STATUS.DN_NO_INVOICE) {
+            summary.dnNoInvoiceCount += 1;
+        } else if (classification.billingStatus === BILLING_STATUS.INVOICED_UNPAID) {
+            summary.invoicedUnpaidCount += 1;
+        } else if (classification.billingStatus === BILLING_STATUS.PAID) {
+            summary.paidCount += 1;
+        }
+
+        const employees = Array.from(m.employeeStatsMap.values())
+            .map((e) => ({
+                ...e,
+                hours: roundDecimal(e.hours, 2),
+            }))
+            .sort((a, b) => b.hours - a.hours || a.employeeCode.localeCompare(b.employeeCode));
+
+        allMatters.push({
+            caseCode: m.caseCode,
+            customerCode: m.customerCode,
+            customerName: m.customerCode ? (customerMap.get(m.customerCode) || null) : null,
+            partnerCode: m.partnerCode,
+            partnerName: m.partnerCode ? (partnerMap.get(m.partnerCode) || null) : null,
+            countryCode: m.countryCode,
+            countryName: m.countryCode ? (countryMap.get(m.countryCode) || null) : null,
+            activities: [...m.activitiesSet].sort((a, b) => a.localeCompare(b, "vi")),
+            employees,
+            recordCount: m.recordCount,
+            totalHours: totalHoursRounded,
+            billableHours: billableHoursRounded,
+            totalAmount: access.hideFinancials ? null : roundDecimal(m.totalAmount, 2),
+            unbilledHoursAfterLastDN: classification.unbilledHoursAfterLastDN,
+            earliestWorkDate: m.earliestWorkDate,
+            latestWorkDate: m.latestWorkDate,
+            billingStatus: classification.billingStatus,
+            billingStatusLabel: classification.billingStatusLabel,
+            ycttStatus: classification.ycttStatus,
+            hasVuViecBillRequest: classification.hasVuViecBillRequest,
+            debitNotes: classification.debitNotes,
+            latestDebitNoteDate: classification.latestDebitNoteDate,
+            latestInvoiceDate: classification.latestInvoiceDate,
+            latestPaymentDate: classification.latestPaymentDate,
+            accountingRecordCount: m.accountingRecordCount,
+            accountingHours: roundDecimal(m.accountingHours, 2),
+            latestAccountingDate: m.latestAccountingDate,
+            records: m.records,
+        });
+    }
+
+    summary.totalHours = roundDecimal(summary.totalHours, 2);
+    summary.unbilledHours = roundDecimal(summary.unbilledHours, 2);
+
+    const targetStatus = body.billingStatus && String(body.billingStatus).trim().toUpperCase() !== "ALL"
+        ? String(body.billingStatus).trim().toUpperCase()
+        : null;
+
+    const filteredMatters = (targetStatus
+        ? allMatters.filter((m) => m.billingStatus === targetStatus)
+        : allMatters
+    ).sort((a, b) => {
+        const pDiff = (BILLING_STATUS_PRIORITY[a.billingStatus] || 99) - (BILLING_STATUS_PRIORITY[b.billingStatus] || 99);
+        if (pDiff !== 0) return pDiff;
+        const dateDiff = String(b.latestWorkDate || "").localeCompare(String(a.latestWorkDate || ""));
+        if (dateDiff !== 0) return dateDiff;
+        return a.caseCode.localeCompare(b.caseCode);
+    });
+
+    return {
+        summary,
+        filteredMatters,
+        effectiveFromDate,
+        effectiveToDate,
+        resolvedPeriod,
+    };
+};
+
+/**
+ * POST /api/timesheet/billing-audit
+ */
+export const getBillingAudit = async (req, res) => {
+    try {
+        const access = await resolveBillingAuditAccess(req.user);
+        if (!access.allowed) {
+            return res.status(403).json({
+                message: "Bạn không có quyền truy cập chức năng tra soát tính phí",
+            });
+        }
+
+        const body = req.body || {};
+        const page = Math.max(Number(body.pageIndex) || 1, 1);
+        const size = Math.min(Math.max(Number(body.pageSize) || 20, 1), 100);
+
+        const result = await computeBillingAuditData(req.user, body, access, { enforceExportLimit: false });
+        if (result.errorStatus) {
+            return res.status(result.errorStatus).json({ message: result.errorMessage });
+        }
+
+        const totalItems = result.filteredMatters.length;
+        const totalPages = Math.ceil(totalItems / size);
+        const offset = (page - 1) * size;
+        const paginated = result.filteredMatters.slice(offset, offset + size);
+
+        return res.status(200).json({
+            summary: result.summary,
+            data: paginated,
+            pagination: {
+                totalItems,
+                totalPages,
+                pageIndex: page,
+                pageSize: size,
+            },
+        });
+    } catch (error) {
+        return res.status(500).json({ message: error.message });
+    }
+};
+
+/**
+ * POST /api/timesheet/billing-audit/export-excel
+ */
+export const exportBillingAuditExcel = async (req, res) => {
+    try {
+        const access = await resolveBillingAuditAccess(req.user);
+        if (!access.allowed) {
+            return res.status(403).json({
+                message: "Bạn không có quyền truy cập chức năng tra soát tính phí",
+            });
+        }
+
+        const body = req.body || {};
+        const result = await computeBillingAuditData(req.user, body, access, { enforceExportLimit: true });
+        if (result.errorStatus) {
+            return res.status(result.errorStatus).json({ message: result.errorMessage });
+        }
+
+        if (result.filteredMatters.length === 0) {
+            return res.status(404).json({ message: "Không có dữ liệu phù hợp để xuất báo cáo" });
+        }
+
+        const excelMatters = result.filteredMatters.map((m, idx) => ({
+            stt: idx + 1,
+            caseCode: m.caseCode,
+            customerName: m.customerName || m.customerCode || "",
+            partnerName: m.partnerName || m.partnerCode || "",
+            countryName: m.countryName || m.countryCode || "",
+            billingStatusLabel: m.billingStatusLabel,
+            ycttStatus: m.ycttStatus || "",
+            debitNoteNumbers: m.debitNotes.map((d) => d.deBitNoteNo).filter(Boolean).join(", "),
+            latestDebitNoteDate: m.latestDebitNoteDate || "",
+            latestInvoiceDate: m.latestInvoiceDate || "",
+            latestPaymentDate: m.latestPaymentDate || "",
+            totalHours: m.totalHours,
+            billableHours: m.billableHours,
+            unbilledHoursAfterLastDN: m.unbilledHoursAfterLastDN,
+            recordCount: m.recordCount,
+            earliestWorkDate: m.earliestWorkDate || "",
+            latestWorkDate: m.latestWorkDate || "",
+            activitiesText: m.activities.join(", "),
+            employeesText: m.employees.map((e) => `${e.hoTen} (${e.employeeCode})`).join(", "),
+            accountingRecordCount: m.accountingRecordCount,
+            accountingHours: m.accountingHours,
+            latestAccountingDate: m.latestAccountingDate || "",
+            totalAmount: access.hideFinancials ? null : m.totalAmount,
+        }));
+
+        const detailRows = [];
+        let detailStt = 0;
+        for (const m of result.filteredMatters) {
+            const dnNumbers = m.debitNotes.map((d) => d.deBitNoteNo).filter(Boolean).join(", ");
+            for (const rec of m.records) {
+                detailStt += 1;
+                detailRows.push({
+                    stt: detailStt,
+                    caseCode: m.caseCode,
+                    workDate: rec.workDate || "",
+                    employeeCode: rec.employeeCode || "",
+                    employeeName: rec.employeeName || "",
+                    department: rec.department || "",
+                    customerName: rec.customerName || rec.customerCode || "",
+                    partnerName: rec.partnerName || rec.partnerCode || "",
+                    activity: rec.activity || "",
+                    description: rec.description || "",
+                    hours: rec.hours,
+                    hourlyRate: access.hideFinancials ? null : rec.hourlyRate,
+                    totalAmount: access.hideFinancials ? null : rec.totalAmount,
+                    billableLabel: rec.isBillable ? "Có tính phí" : "Không tính phí",
+                    billingStatusLabel: m.billingStatusLabel,
+                    debitNoteNumbers: dnNumbers,
+                    notes: rec.notes || "",
+                });
+            }
+        }
+
+        const exporterLabel = access.callerNhanSu?.hoTen
+            ? `${access.callerNhanSu.hoTen} (${access.userCode})`
+            : (access.userCode || "System");
+
+        const buffer = await buildBillingAuditWorkbook({
+            matters: excelMatters,
+            detailRows,
+            hideFinancials: access.hideFinancials,
+            meta: {
+                periodLabel: formatPeriodBannerLabel({
+                    resolvedPeriod: result.resolvedPeriod,
+                    effectiveFromDate: result.effectiveFromDate,
+                    effectiveToDate: result.effectiveToDate,
+                    body,
+                }),
+                filterSummary: formatFilterSummary(body),
+                exporter: exporterLabel,
+                exportedAt: formatDateTimeDisplay(),
+            },
+        });
+
+        const safePeriodTag = String(
+            result.resolvedPeriod || (result.effectiveFromDate || result.effectiveToDate ? "custom" : "all")
+        ).replace(/[^a-z0-9_-]/gi, "_");
+        const filename = `Tra_soat_tinh_phi_${safePeriodTag}_${formatTimestampForFilename()}.xlsx`;
+
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+        return res.status(200).send(Buffer.from(buffer));
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
