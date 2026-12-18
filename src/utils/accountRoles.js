@@ -12,7 +12,7 @@ export const isPersonalTimesheetRole = (role) =>
 const timesheetRequests = new Set([
     ...["case-options", "case-info", "list", "detail", "by-case", "summary", "contribution-check", "add", "edit", "delete", "kpi",
         "matter/list", "matter/activities", "matter/activity-detail",
-        "activity-options", "export-excel", "billing-audit", "billing-audit/export-excel"]
+        "activity-options", "export-excel"]
         .map((action) => `POST /timesheet/${action}`),
     "PUT /timesheet/edit",
     "DELETE /timesheet/delete",

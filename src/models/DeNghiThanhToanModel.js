@@ -20,7 +20,7 @@ export const DeNghiThanhToan = sequelize.define("DeNghiThanhToan", {
     },
     idKhachHang: {
         type: DataTypes.INTEGER,
-        allowNull: false,
+        allowNull: true,
         references: {
             model: KhachHangCuoi,
             key: "id",
@@ -45,6 +45,11 @@ export const DeNghiThanhToan = sequelize.define("DeNghiThanhToan", {
       maHoSo: {
         type: DataTypes.STRING,
         allowNull: false,
+    },
+    matterName: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        comment: 'Tên vụ việc / Matter name',
     },
     yourRef: {
         type: DataTypes.STRING,
@@ -78,6 +83,16 @@ export const DeNghiThanhToan = sequelize.define("DeNghiThanhToan", {
         defaultValue: 0,
         comment: 'Thuế của Debit Note',
     },
+    vatRate: {
+        type: DataTypes.DECIMAL(5, 2),
+        allowNull: false,
+        defaultValue: 5.0,
+        validate: {
+            min: 0,
+            max: 100,
+        },
+        comment: 'Thuế suất VAT (%)',
+    },
     tongTien: {
         type: DataTypes.DECIMAL(18, 2),
         allowNull: false,
@@ -93,7 +108,11 @@ export const DeNghiThanhToan = sequelize.define("DeNghiThanhToan", {
     loaiTienTe: {
         type: DataTypes.STRING,
         allowNull: false,
-        comment: 'Loại tiền tệ (VD: VND, USD, EUR, ...)',
+        defaultValue: "VND",
+        validate: {
+            isIn: [["VND", "USD", "EUR"]],
+        },
+        comment: 'Loại tiền tệ (VD: VND, USD, EUR)',
     },
     ngayGui: {
         type: DataTypes.DATEONLY,
@@ -127,10 +146,22 @@ export const DeNghiThanhToan = sequelize.define("DeNghiThanhToan", {
         allowNull: false,
         defaultValue: false, // false = nhập tay, true = nhập máy
         comment: 'Phân biệt dữ liệu nhập tay hoặc nhập tự động'
-    }
+    },
+    maNhanSuCapNhap: {
+        type: DataTypes.STRING,
+        allowNull: true,
+        comment: 'Mã nhân sự tạo/cập nhật',
+    },
 }, {
     timestamps: true,
     tableName: "DeNghiThanhToan",
+    validate: {
+        requireCustomerOrPartner() {
+            if (!this.idKhachHang && !this.idDoiTac) {
+                throw new Error("Phải có ít nhất idKhachHang hoặc idDoiTac");
+            }
+        },
+    },
 });
 
 addAuditHooks(DeNghiThanhToan);

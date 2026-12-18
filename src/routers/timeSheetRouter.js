@@ -20,8 +20,6 @@ import {
     checkMatterCanEdit,
     getActivityOptions,
     exportTimeSheetExcel,
-    getBillingAudit,
-    exportBillingAuditExcel,
 } from "../controllers/timeSheetController.js";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 
@@ -992,10 +990,6 @@ router.post("/timesheet/activity-options", authenticateUser, getActivityOptions)
  *                 type: string
  *               searchText:
  *                 type: string
- *               isBillable:
- *                 type: string
- *               billingStatus:
- *                 type: string
  *               status:
  *                 type: string
  *     responses:
@@ -1007,127 +1001,5 @@ router.post("/timesheet/activity-options", authenticateUser, getActivityOptions)
  *         description: Không có dữ liệu phù hợp
  */
 router.post("/timesheet/export-excel", authenticateUser, exportTimeSheetExcel);
-
-/**
- * @swagger
- * /timesheet/billing-audit:
- *   post:
- *     summary: Tra soát các Matter đã log time theo 5 trạng thái tính phí / Debit Note
- *     tags: [TimeSheet]
- *     security:
- *       - bearerAuth: []
- *     requestBody:
- *       required: false
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             properties:
- *               period:
- *                 type: string
- *                 enum: [week, month, quarter, year]
- *               year:
- *                 type: integer
- *               month:
- *                 type: integer
- *               week:
- *                 type: integer
- *               quarter:
- *                 type: integer
- *               fromDate:
- *                 type: string
- *                 format: date
- *               toDate:
- *                 type: string
- *                 format: date
- *               caseCode:
- *                 type: string
- *               activity:
- *                 type: string
- *               customerCode:
- *                 type: string
- *               partnerCode:
- *                 type: string
- *               employeeCode:
- *                 type: string
- *               teamManagerCode:
- *                 type: string
- *               billingStatus:
- *                 type: string
- *               includeNonBillable:
- *                 type: boolean
- *                 default: false
- *               pageIndex:
- *                 type: integer
- *                 default: 1
- *               pageSize:
- *                 type: integer
- *                 default: 20
- *     responses:
- *       200:
- *         description: Lấy dữ liệu tra soát tính phí thành công
- *       403:
- *         description: Không có quyền truy cập chức năng tra soát tính phí
- */
-router.post("/timesheet/billing-audit", authenticateUser, getBillingAudit);
-
-/**
- * @swagger
- * /timesheet/billing-audit/export-excel:
- *   post:
- *     summary: Xuất Excel tra soát công việc chưa tính phí (.xlsx) gồm 2 sheet
- *     tags: [TimeSheet]
- *     security:
- *       - bearerAuth: []
- *     requestBody:
- *       required: false
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             properties:
- *               period:
- *                 type: string
- *                 enum: [week, month, quarter, year]
- *               year:
- *                 type: integer
- *               month:
- *                 type: integer
- *               week:
- *                 type: integer
- *               quarter:
- *                 type: integer
- *               fromDate:
- *                 type: string
- *                 format: date
- *               toDate:
- *                 type: string
- *                 format: date
- *               caseCode:
- *                 type: string
- *               activity:
- *                 type: string
- *               customerCode:
- *                 type: string
- *               partnerCode:
- *                 type: string
- *               employeeCode:
- *                 type: string
- *               teamManagerCode:
- *                 type: string
- *               billingStatus:
- *                 type: string
- *               includeNonBillable:
- *                 type: boolean
- *                 default: false
- *     responses:
- *       200:
- *         description: File Excel (.xlsx)
- *       403:
- *         description: Không có quyền truy cập chức năng tra soát tính phí
- *       404:
- *         description: Không có dữ liệu phù hợp
- */
-router.post("/timesheet/billing-audit/export-excel", authenticateUser, exportBillingAuditExcel);
 
 export default router;

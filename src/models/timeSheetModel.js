@@ -91,11 +91,6 @@ export const TimeSheet = sequelize.define("TimeSheet", {
         type: DataTypes.TEXT,
         allowNull: true,
     },
-    isBillable: {
-        type: DataTypes.BOOLEAN,
-        allowNull: false,
-        defaultValue: true,
-    },
 }, {
     timestamps: true,
     tableName: "TimeSheets",
