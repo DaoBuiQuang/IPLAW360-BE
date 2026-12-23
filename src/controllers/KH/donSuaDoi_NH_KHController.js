@@ -18,6 +18,7 @@ import { GiayUyQuyen } from "../../models/GiayUyQuyenModel.js";
 import { QuocGia } from "../../models/quocGiaModel.js";
 import { SanPham_DichVu } from "../../models/sanPham_DichVuModel.js";
 import { NhanSu } from "../../models/nhanSuModel.js";
+import { saveBase64ToCategory } from "../../utils/fileStorageHelper.js";
 
 /* =========================================================================
  * HELPERS CHUNG: ngày VN, parse JSON, đồng bộ hanTraLoi, tự động từ chối, phả hệ KH
@@ -515,10 +516,13 @@ export const approveDonSuaDoi_NH_KH = async (record, payload = {}, transaction =
     const nhanHieuMoiObj = payload.nhanHieu || duLieu.nhanHieu;
     if (!payload.maNhanHieu && !duLieu.maNhanHieu && suaNhan && (nhanHieuMoiObj?.tenNhanHieu || nhanHieuMoiObj?.linkAnh)) {
         const nhCu = await NhanHieu.findByPk(donCu.maNhanHieu, { transaction });
+        const normalizedLinkAnh = nhanHieuMoiObj?.linkAnh
+            ? saveBase64ToCategory(nhanHieuMoiObj.linkAnh, { category: "brands", imagesOnly: true })
+            : null;
         const createdNH = await NhanHieu.create(
             {
                 tenNhanHieu: nhanHieuMoiObj?.tenNhanHieu || nhCu?.tenNhanHieu || ndSuaNhan || "Nhãn hiệu sửa đổi",
-                linkAnh: nhanHieuMoiObj?.linkAnh || nhCu?.linkAnh || null,
+                linkAnh: normalizedLinkAnh || nhCu?.linkAnh || null,
             },
             { transaction }
         );

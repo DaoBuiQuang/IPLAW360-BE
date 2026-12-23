@@ -10,6 +10,9 @@ import { SanPham_DichVu } from "../models/sanPham_DichVuModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
 import { NhanHieu } from "../models/nhanHieuModel.js";
 import { GCN_NH } from "../models/GCN_NHModel.js";
+import { DonDangKyNhanHieu_KH } from "../models/KH/donDangKyNhanHieu_KHModel.js";
+import { GCN_NH_KH } from "../models/GCN_NH_KHModel.js";
+import { DonGiaHan_NH_VN } from "../models/VN_GiaHan_NH/donGiaHanNH_VNModel.js";
 import { isBrandImageRefPresent, saveBase64ToCategory } from "./fileStorageHelper.js";
 
 const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== "";
@@ -232,9 +235,36 @@ export const normalizeGUQFields = ({
 };
 
 /**
+ * Đếm tổng số bản ghi đang tham chiếu tới `maNhanHieu` trên tất cả các bảng dùng chung `NhanHieu`.
+ * Chạy song song bằng Promise.all để tối ưu hiệu năng.
+ */
+export const countNhanHieuReferences = async (maNhanHieu, { transaction = null } = {}) => {
+    if (!maNhanHieu) return 0;
+
+    const DonDangKyKD_VN = DonDangKy.sequelize?.models?.DonDangKyKD_VN;
+    const queries = [
+        DonDangKy.count({ where: { maNhanHieu }, transaction }),
+        GCN_NH.count({ where: { maNhanHieu }, transaction }),
+        DonDangKyNhanHieu_KH.count({ where: { maNhanHieu }, transaction }),
+        GCN_NH_KH.count({ where: { maNhanHieu }, transaction }),
+        DonGiaHan_NH_VN.rawAttributes?.maNhanHieu
+            ? DonGiaHan_NH_VN.count({ where: { maNhanHieu }, transaction })
+            : Promise.resolve(0),
+        DonDangKyKD_VN?.rawAttributes?.maNhanHieu
+            ? DonDangKyKD_VN.count({ where: { maNhanHieu }, transaction })
+            : Promise.resolve(0),
+    ];
+
+    const counts = await Promise.all(queries);
+    return counts.reduce((sum, n) => sum + Number(n || 0), 0);
+};
+
+/**
  * Bảo vệ NhanHieu dùng chung & hỗ trợ nhãn thuần hình (laNhanHinhThuanTuy = true):
  * - Chuyển Base64 linkAnh sang file `uploads/brands/<uuid>.<ext>`.
- * - Khi update nếu maNhanHieu đang được > 1 đơn hoặc GCN tham chiếu và nội dung thay đổi -> clone bản ghi NhanHieu mới thay vì ghi đè.
+ * - Khi tạo đơn mới/sao chép (`isUpdate = false`): TUYỆT ĐỐI không ghi đè bản ghi `current` (tái sử dụng nếu không đổi/payload rỗng, ngược lại tạo bản ghi mới).
+ * - Khi cập nhật (`isUpdate = true`): nếu `totalRefs > 1` -> copy-on-write tạo bản ghi mới; nếu `totalRefs <= 1` -> cập nhật trực tiếp.
+ * - KHÔNG bao giờ xóa file vật lý trong `uploads/brands/` khi `linkAnh` chuyển sang null/rỗng.
  */
 export const safeUpsertNhanHieuForDon = async ({
     existingMaNhanHieu = null,
@@ -255,10 +285,17 @@ export const safeUpsertNhanHieuForDon = async ({
 
     let resolvedLinkAnh = undefined;
     if (input && input.linkAnh !== undefined) {
-        resolvedLinkAnh = saveBase64ToCategory(input.linkAnh, {
-            category: "brands",
-            imagesOnly: true,
-        });
+        try {
+            resolvedLinkAnh = saveBase64ToCategory(input.linkAnh, {
+                category: "brands",
+                imagesOnly: true,
+            });
+        } catch (err) {
+            return {
+                ok: false,
+                message: err?.message || "Định dạng ảnh nhãn hiệu không hợp lệ",
+            };
+        }
     }
 
     if (!existingMaNhanHieu) {
@@ -314,33 +351,66 @@ export const safeUpsertNhanHieuForDon = async ({
         return { ok: true, maNhanHieu: current.maNhanHieu, nhanHieu: current };
     }
 
-    if (isUpdate) {
-        const [donCount, gcnCount] = await Promise.all([
-            DonDangKy.count({ where: { maNhanHieu: current.maNhanHieu }, transaction }),
-            GCN_NH.count({ where: { maNhanHieu: current.maNhanHieu }, transaction }),
-        ]);
-
-        if (donCount + gcnCount > 1) {
-            const cloned = await NhanHieu.create(
-                {
-                    tenNhanHieu: nextTen ?? "",
-                    phanChuNhanHieu: nextPhanChu ?? (hasVal(nextTen) ? nextTen : null),
-                    laNhanHinhThuanTuy: nextPureImage,
-                    moTa: nextMoTa ?? null,
-                    linkAnh: nextLinkAnh ?? null,
-                    isAutoImport: Boolean(current.isAutoImport),
-                },
-                { transaction }
-            );
-            return { ok: true, maNhanHieu: cloned.maNhanHieu, nhanHieu: cloned, clonedFromShared: true };
+    if (!isUpdate) {
+        const isEmptyReusePayload =
+            !hasVal(rawTen) &&
+            !hasVal(resolvedLinkAnh) &&
+            !isPureImage &&
+            !hasVal(rawMoTa) &&
+            !hasVal(rawPhanChu);
+        if (isEmptyReusePayload) {
+            return { ok: true, maNhanHieu: current.maNhanHieu, nhanHieu: current };
         }
+
+        if (!hasVal(nextTen) && !(nextPureImage && isBrandImageRefPresent(nextLinkAnh)) && !isRelaxedIPACMode) {
+            return {
+                ok: false,
+                message: "Vui lòng điền tên nhãn hiệu hoặc đính kèm hình mẫu cho nhãn thuần hình",
+            };
+        }
+
+        const cloned = await NhanHieu.create(
+            {
+                tenNhanHieu: nextTen ?? "",
+                phanChuNhanHieu: nextPhanChu ?? (hasVal(nextTen) ? nextTen : null),
+                laNhanHinhThuanTuy: nextPureImage,
+                moTa: nextMoTa ?? null,
+                linkAnh: nextLinkAnh ?? null,
+                isAutoImport: Boolean(current.isAutoImport),
+            },
+            { transaction }
+        );
+        return { ok: true, maNhanHieu: cloned.maNhanHieu, nhanHieu: cloned, clonedFromShared: true };
+    }
+
+    if (!hasVal(nextTen) && !(nextPureImage && isBrandImageRefPresent(nextLinkAnh)) && !isRelaxedIPACMode) {
+        return {
+            ok: false,
+            message: "Vui lòng điền tên nhãn hiệu hoặc đính kèm hình mẫu cho nhãn thuần hình",
+        };
+    }
+
+    const totalRefs = await countNhanHieuReferences(current.maNhanHieu, { transaction });
+    if (totalRefs > 1) {
+        const cloned = await NhanHieu.create(
+            {
+                tenNhanHieu: nextTen ?? "",
+                phanChuNhanHieu: nextPhanChu ?? (hasVal(nextTen) ? nextTen : null),
+                laNhanHinhThuanTuy: nextPureImage,
+                moTa: nextMoTa ?? null,
+                linkAnh: nextLinkAnh ?? null,
+                isAutoImport: Boolean(current.isAutoImport),
+            },
+            { transaction }
+        );
+        return { ok: true, maNhanHieu: cloned.maNhanHieu, nhanHieu: cloned, clonedFromShared: true };
     }
 
     current.tenNhanHieu = nextTen ?? "";
     current.phanChuNhanHieu = nextPhanChu ?? (hasVal(nextTen) ? nextTen : null);
     current.laNhanHinhThuanTuy = nextPureImage;
-    current.moTa = nextMoTa;
-    current.linkAnh = nextLinkAnh;
+    current.moTa = nextMoTa ?? null;
+    current.linkAnh = nextLinkAnh ?? null;
     await current.save({ transaction });
 
     return { ok: true, maNhanHieu: current.maNhanHieu, nhanHieu: current };
