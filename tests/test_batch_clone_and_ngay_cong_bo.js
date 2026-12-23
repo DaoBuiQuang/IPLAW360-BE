@@ -9,6 +9,8 @@
  * Chạy: node tests/test_batch_clone_and_ngay_cong_bo.js
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { Sequelize, Op } from "sequelize";
 import { sequelize } from "../src/config/db.js";
 import {
@@ -19,13 +21,19 @@ import {
     DonDangKy,
     DonDK_SPDV,
     TaiLieu,
+    GCN_NH,
 } from "../src/models/index.js";
+import { UPLOAD_ROOT_DIR } from "../src/utils/fileStorageHelper.js";
 import { generateCaseCode } from "../src/controllers/hoSoVuViecController.js";
 import {
     createApplication,
     updateApplication,
     batchCloneApplications,
 } from "../src/controllers/donDangKyController.js";
+
+const VALID_PNG_DATA_URL =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const INVALID_IMAGE_DATA_URL = "data:image/png;base64,AAAA";
 
 const call = async (handler, body = {}, user = { maNhanSu: "TEST_BATCH", role: "admin" }) => {
     const out = { status: 200, body: null };
@@ -46,6 +54,14 @@ const call = async (handler, body = {}, user = { maNhanSu: "TEST_BATCH", role: "
 const cleanup = {
     maDonList: [],
     maNhanHieuList: [],
+    gcnIdList: [],
+    brandFiles: new Set(),
+};
+
+const trackBrandFile = (linkAnh) => {
+    if (typeof linkAnh === "string" && linkAnh.startsWith("brands/")) {
+        cleanup.brandFiles.add(path.resolve(UPLOAD_ROOT_DIR, linkAnh));
+    }
 };
 
 async function main() {
@@ -126,7 +142,7 @@ async function main() {
         assert.equal(r.status, 400, JSON.stringify(r.body));
         assert.equal(
             r.body.message,
-            "Vui lòng nhập số đơn có giấy ủy quyền gốc khi sử dụng bản sao giấy ủy quyền."
+            "Vui lòng nhập số đơn có giấy ủy quyền gốc hoặc chọn trạng thái nộp bản gốc sau (BAN_SAO_NOP_GOC_SAU)."
         );
 
         // 2b. Tạo đơn hợp lệ nhưng cố tình gửi kèm ngayCongBoDonDuKien khi chưa có ngayKQThamDinhHinhThuc & ngayCongBoDon -> ép null
@@ -142,13 +158,15 @@ async function main() {
             giayUyQuyenGoc: true,
             maUyQuyen: "4-2026-SHOULD-CLEAR",
             trangThaiVuViec: "1",
-            nhanHieu: { tenNhanHieu: `NH_ADD_${stamp}`, linkAnh: "data:image/png;base64,AAAA" },
+            nhanHieu: { tenNhanHieu: `NH_ADD_${stamp}`, linkAnh: VALID_PNG_DATA_URL },
             maSPDVList: [sp1],
         });
         assert.equal(r.status, 201, JSON.stringify(r.body));
         const createdDon = r.body.don;
         cleanup.maDonList.push(createdDon.maDonDangKy);
         cleanup.maNhanHieuList.push(createdDon.maNhanHieu);
+        const createdDonBrand = await NhanHieu.findByPk(createdDon.maNhanHieu);
+        trackBrandFile(createdDonBrand?.linkAnh);
 
         assert.ok(createdDon.maDonDangKy);
         assert.ok(createdDon.maNhanHieu);
@@ -300,7 +318,7 @@ async function main() {
         r = await call(batchCloneApplications, {
             sharedData: {
                 idKhachHang: kh.id,
-                nhanHieu: { tenNhanHieu: `NH_SHARED_NEW_${stamp}`, linkAnh: "data:image/png;base64,BBBB" },
+                nhanHieu: { tenNhanHieu: `NH_SHARED_NEW_${stamp}`, linkAnh: VALID_PNG_DATA_URL },
                 giayUyQuyenGoc: true,
             },
             items: [
@@ -311,6 +329,8 @@ async function main() {
         assert.equal(r.status, 201, JSON.stringify(r.body));
         cleanup.maDonList.push(...r.body.created.map((x) => x.maDonDangKy));
         cleanup.maNhanHieuList.push(r.body.created[0].maNhanHieu);
+        const sharedNewBrand = await NhanHieu.findByPk(r.body.created[0].maNhanHieu);
+        trackBrandFile(sharedNewBrand?.linkAnh);
         assert.equal(r.body.created[0].maNhanHieu, r.body.created[1].maNhanHieu);
         assert.equal((await NhanHieu.count()) - nhCountBeforeSharedNew, 1);
         console.log("✅ Test 3: batchCloneApplications thành công & tối ưu tái sử dụng NhanHieu ĐẠT");
@@ -374,14 +394,382 @@ async function main() {
         assert.equal(await TaiLieu.count(), tlCountBeforeRollback, "Rollback thất bại: TaiLieu bị ghi sót");
         assert.equal(await NhanHieu.count(), nhCountBeforeRollback, "Rollback thất bại: NhanHieu bị ghi sót");
         console.log("✅ Test 4: batchCloneApplications rollback toàn vẹn dữ liệu ĐẠT");
+
+        // =========================================================================
+        // 5. Sao chép đơn + xóa ảnh (createApplication, isUpdate: false)
+        // =========================================================================
+        const origBrandBeforeClone = await NhanHieu.findByPk(createdDon.maNhanHieu);
+        assert.ok(origBrandBeforeClone?.linkAnh?.startsWith("brands/"), "Đơn gốc phải có file ảnh brands/...");
+        const origBrandFilePath = path.resolve(UPLOAD_ROOT_DIR, origBrandBeforeClone.linkAnh);
+        assert.ok(fs.existsSync(origBrandFilePath), "File ảnh gốc phải tồn tại trên ổ đĩa");
+
+        for (const [idx, clearedVal] of ["", null].entries()) {
+            r = await call(createApplication, {
+                maHoSo: `TCLONE_CLR_${idx}_${stamp}`,
+                idKhachHang: kh.id,
+                maNhanHieu: createdDon.maNhanHieu,
+                nhanHieu: {
+                    tenNhanHieu: origBrandBeforeClone.tenNhanHieu,
+                    linkAnh: clearedVal,
+                },
+                giayUyQuyenGoc: true,
+                maSPDVList: [sp1],
+            });
+            assert.equal(r.status, 201, JSON.stringify(r.body));
+            cleanup.maDonList.push(r.body.don.maDonDangKy);
+            cleanup.maNhanHieuList.push(r.body.don.maNhanHieu);
+
+            assert.notEqual(
+                r.body.don.maNhanHieu,
+                createdDon.maNhanHieu,
+                "Sao chép đơn + xóa ảnh phải tạo maNhanHieu mới"
+            );
+            const clonedBrand = await NhanHieu.findByPk(r.body.don.maNhanHieu);
+            assert.equal(clonedBrand.linkAnh, null);
+            assert.equal(clonedBrand.tenNhanHieu, origBrandBeforeClone.tenNhanHieu);
+
+            const origBrandReloaded = await NhanHieu.findByPk(createdDon.maNhanHieu);
+            assert.equal(origBrandReloaded.tenNhanHieu, origBrandBeforeClone.tenNhanHieu);
+            assert.equal(origBrandReloaded.linkAnh, origBrandBeforeClone.linkAnh);
+            assert.ok(fs.existsSync(origBrandFilePath), "Không được xóa file vật lý của đơn gốc");
+        }
+        console.log("✅ Test 5: Sao chép đơn + xóa ảnh (createApplication) bảo toàn đơn gốc & file vật lý ĐẠT");
+
+        // =========================================================================
+        // 6. Tạo đơn chọn nhãn hiệu có sẵn kèm object rỗng ({ tenNhanHieu: "", linkAnh: "" })
+        // =========================================================================
+        const nhCountBeforeEmptyReuse = await NhanHieu.count();
+        r = await call(createApplication, {
+            maHoSo: `TREUSE_EMPTY_${stamp}`,
+            idKhachHang: kh.id,
+            maNhanHieu: createdDon.maNhanHieu,
+            nhanHieu: { tenNhanHieu: "", linkAnh: "" },
+            giayUyQuyenGoc: true,
+            maSPDVList: [sp1],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.maDonList.push(r.body.don.maDonDangKy);
+        assert.equal(r.body.don.maNhanHieu, createdDon.maNhanHieu, "Phải tái sử dụng đúng maNhanHieu cũ");
+        assert.equal(await NhanHieu.count(), nhCountBeforeEmptyReuse, "Không được tạo rác NhanHieu mới");
+
+        const origAfterEmptyReuse = await NhanHieu.findByPk(createdDon.maNhanHieu);
+        assert.equal(origAfterEmptyReuse.tenNhanHieu, origBrandBeforeClone.tenNhanHieu);
+        assert.equal(origAfterEmptyReuse.linkAnh, origBrandBeforeClone.linkAnh);
+        console.log("✅ Test 6: Chọn nhãn hiệu có sẵn gửi kèm object rỗng tái sử dụng nguyên bản ĐẠT");
+
+        // =========================================================================
+        // 7. Sửa đơn (updateApplication, isUpdate: true) xóa ảnh trên nhãn dùng chung vs dùng riêng
+        // =========================================================================
+        // 7a. Dùng chung giữa 2 DonDangKy (> 1 tham chiếu) -> copy-on-write
+        r = await call(updateApplication, {
+            maDonDangKy: createdDon.maDonDangKy,
+            nhanHieu: {
+                tenNhanHieu: origBrandBeforeClone.tenNhanHieu,
+                linkAnh: null,
+            },
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        const editedDon = await DonDangKy.findByPk(createdDon.maDonDangKy);
+        assert.notEqual(
+            editedDon.maNhanHieu,
+            origBrandBeforeClone.maNhanHieu,
+            "Sửa đơn xóa ảnh trên nhãn dùng chung phải tạo NhanHieu mới"
+        );
+        cleanup.maNhanHieuList.push(editedDon.maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(editedDon.maNhanHieu)).linkAnh, null);
+        assert.equal(
+            (await NhanHieu.findByPk(origBrandBeforeClone.maNhanHieu)).linkAnh,
+            origBrandBeforeClone.linkAnh,
+            "Nhãn gốc dùng chung vẫn phải giữ nguyên ảnh"
+        );
+        assert.ok(fs.existsSync(origBrandFilePath), "Không được xóa file vật lý khi copy-on-write");
+
+        // 7b. Dùng chung xuyên bảng giữa 1 DonDangKy và 1 GCN_NH -> copy-on-write
+        r = await call(createApplication, {
+            maHoSo: `TXTABLE_DON_${stamp}`,
+            idKhachHang: kh.id,
+            nhanHieu: { tenNhanHieu: `NH_XTABLE_${stamp}`, linkAnh: VALID_PNG_DATA_URL },
+            giayUyQuyenGoc: true,
+            maSPDVList: [sp1],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        const xTableDon = r.body.don;
+        const xTableOrigBrand = await NhanHieu.findByPk(xTableDon.maNhanHieu);
+        cleanup.maDonList.push(xTableDon.maDonDangKy);
+        cleanup.maNhanHieuList.push(xTableDon.maNhanHieu);
+        trackBrandFile(xTableOrigBrand?.linkAnh);
+
+        const xTableGCN = await GCN_NH.create({
+            maDonDangKy: xTableDon.maDonDangKy,
+            soBang: `TEST-GCN-${stamp}`,
+            idKhachHang: kh.id,
+            maNhanHieu: xTableDon.maNhanHieu,
+            maQuocGia: "VN",
+        });
+        cleanup.gcnIdList.push(xTableGCN.id);
+
+        r = await call(updateApplication, {
+            maDonDangKy: xTableDon.maDonDangKy,
+            nhanHieu: {
+                tenNhanHieu: xTableOrigBrand.tenNhanHieu,
+                linkAnh: "",
+            },
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        const xTableDonReloaded = await DonDangKy.findByPk(xTableDon.maDonDangKy);
+        assert.notEqual(
+            xTableDonReloaded.maNhanHieu,
+            xTableOrigBrand.maNhanHieu,
+            "Nhãn dùng chung giữa DonDangKy và GCN_NH phải copy-on-write"
+        );
+        cleanup.maNhanHieuList.push(xTableDonReloaded.maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(xTableDonReloaded.maNhanHieu)).linkAnh, null);
+        assert.equal((await GCN_NH.findByPk(xTableGCN.id)).maNhanHieu, xTableOrigBrand.maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(xTableOrigBrand.maNhanHieu)).linkAnh, xTableOrigBrand.linkAnh);
+
+        // 7c. Dùng riêng (totalRefs === 1) -> cập nhật trực tiếp bản ghi hiện tại
+        const nhCountBeforeSoloUpdate = await NhanHieu.count();
+        const soloDon = r = await call(createApplication, {
+            maHoSo: `TSOLO_${stamp}`,
+            idKhachHang: kh.id,
+            nhanHieu: { tenNhanHieu: `NH_SOLO_${stamp}`, linkAnh: VALID_PNG_DATA_URL },
+            giayUyQuyenGoc: true,
+            maSPDVList: [sp1],
+        });
+        assert.equal(soloDon.status, 201, JSON.stringify(soloDon.body));
+        const soloMaDon = soloDon.body.don.maDonDangKy;
+        const soloMaNH = soloDon.body.don.maNhanHieu;
+        cleanup.maDonList.push(soloMaDon);
+        cleanup.maNhanHieuList.push(soloMaNH);
+        const soloBrandBefore = await NhanHieu.findByPk(soloMaNH);
+        trackBrandFile(soloBrandBefore?.linkAnh);
+
+        const nhCountAfterSoloCreate = await NhanHieu.count();
+        assert.equal(nhCountAfterSoloCreate - nhCountBeforeSoloUpdate, 1);
+
+        r = await call(updateApplication, {
+            maDonDangKy: soloMaDon,
+            nhanHieu: {
+                tenNhanHieu: soloBrandBefore.tenNhanHieu,
+                linkAnh: null,
+            },
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(await NhanHieu.count(), nhCountAfterSoloCreate, "Nhãn dùng riêng phải cập nhật trực tiếp");
+        assert.equal((await DonDangKy.findByPk(soloMaDon)).maNhanHieu, soloMaNH);
+        assert.equal((await NhanHieu.findByPk(soloMaNH)).linkAnh, null);
+        assert.ok(
+            fs.existsSync(path.resolve(UPLOAD_ROOT_DIR, soloBrandBefore.linkAnh)),
+            "Không được xóa file vật lý khi clear ảnh đơn dùng riêng"
+        );
+        console.log("✅ Test 7: updateApplication xóa ảnh (dùng chung Don/GCN & dùng riêng) ĐẠT");
+
+        // =========================================================================
+        // 8. Nhãn hình thuần túy (laNhanHinhThuanTuy: true, tenNhanHieu: "") khi xóa ảnh
+        // =========================================================================
+        r = await call(createApplication, {
+            maHoSo: `TPURE_ORIG_${stamp}`,
+            idKhachHang: kh.id,
+            nhanHieu: {
+                tenNhanHieu: "",
+                laNhanHinhThuanTuy: true,
+                linkAnh: VALID_PNG_DATA_URL,
+            },
+            giayUyQuyenGoc: true,
+            maSPDVList: [sp1],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        const pureDon = r.body.don;
+        cleanup.maDonList.push(pureDon.maDonDangKy);
+        cleanup.maNhanHieuList.push(pureDon.maNhanHieu);
+        const pureBrandOrig = await NhanHieu.findByPk(pureDon.maNhanHieu);
+        trackBrandFile(pureBrandOrig?.linkAnh);
+
+        // 8a. Sao chép nhãn thuần hình nhưng xóa ảnh -> HTTP 400
+        r = await call(createApplication, {
+            maHoSo: `TPURE_CLONE_BAD_${stamp}`,
+            idKhachHang: kh.id,
+            maNhanHieu: pureDon.maNhanHieu,
+            nhanHieu: {
+                tenNhanHieu: "",
+                laNhanHinhThuanTuy: true,
+                linkAnh: "",
+            },
+            giayUyQuyenGoc: true,
+            maSPDVList: [sp1],
+        });
+        assert.equal(r.status, 400, JSON.stringify(r.body));
+        assert.equal((await NhanHieu.findByPk(pureDon.maNhanHieu)).linkAnh, pureBrandOrig.linkAnh);
+
+        // 8b. Cập nhật nhãn thuần hình xóa ảnh -> HTTP 400
+        r = await call(updateApplication, {
+            maDonDangKy: pureDon.maDonDangKy,
+            nhanHieu: {
+                tenNhanHieu: "",
+                laNhanHinhThuanTuy: true,
+                linkAnh: null,
+            },
+        });
+        assert.equal(r.status, 400, JSON.stringify(r.body));
+        assert.equal((await NhanHieu.findByPk(pureDon.maNhanHieu)).linkAnh, pureBrandOrig.linkAnh);
+
+        // 8c. Đơn tiếp nhận IPAC (laDonTiepNhan: true) -> cho phép 201 & vẫn bảo toàn ảnh gốc
+        r = await call(createApplication, {
+            laDonTiepNhan: true,
+            soDon: `4-2026-PURE-TN-${stamp}`,
+            maNhanHieu: pureDon.maNhanHieu,
+            nhanHieu: {
+                tenNhanHieu: "",
+                laNhanHinhThuanTuy: true,
+                linkAnh: null,
+            },
+            maSPDVList: [sp1],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.maDonList.push(r.body.don.maDonDangKy);
+        cleanup.maNhanHieuList.push(r.body.don.maNhanHieu);
+        assert.notEqual(r.body.don.maNhanHieu, pureDon.maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(r.body.don.maNhanHieu)).linkAnh, null);
+        assert.equal((await NhanHieu.findByPk(pureDon.maNhanHieu)).linkAnh, pureBrandOrig.linkAnh);
+        console.log("✅ Test 8: Nhãn hình thuần túy khi xóa ảnh (400 thường / 201 tiếp nhận IPAC) ĐẠT");
+
+        // =========================================================================
+        // 9. batchCloneApplications: clearBrandImage, sharedData.nhanHieu.linkAnh = null,
+        //    per-row linkAnh override & chuẩn hóa/reject Base64
+        // =========================================================================
+        const srcBrand = origBrandBeforeClone;
+        const nhCountBeforeClearFlag = await NhanHieu.count();
+
+        // 9a. sharedData.clearBrandImage = true -> tạo đúng 1 NhanHieu không ảnh dùng chung cho cả lô
+        r = await call(batchCloneApplications, {
+            sourceMaDonDangKy: createdDon.maDonDangKy,
+            sharedData: {
+                idKhachHang: kh.id,
+                maNhanHieu: srcBrand.maNhanHieu,
+                clearBrandImage: true,
+                giayUyQuyenGoc: true,
+            },
+            items: [
+                { maHoSoVuViec: `${batchPrefix}-CB1`, maSPDVList: [sp1] },
+                { maHoSoVuViec: `${batchPrefix}-CB2`, maSPDVList: [sp1] },
+                { maHoSoVuViec: `${batchPrefix}-CB3`, maSPDVList: [sp1], linkAnh: VALID_PNG_DATA_URL },
+            ],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.maDonList.push(...r.body.created.map((x) => x.maDonDangKy));
+        cleanup.maNhanHieuList.push(r.body.created[0].maNhanHieu, r.body.created[2].maNhanHieu);
+
+        assert.equal((await NhanHieu.count()) - nhCountBeforeClearFlag, 2, "1 nhãn chung không ảnh + 1 nhãn override ảnh mới");
+        assert.equal(r.body.created[0].maNhanHieu, r.body.created[1].maNhanHieu);
+        assert.notEqual(r.body.created[0].maNhanHieu, srcBrand.maNhanHieu);
+        assert.notEqual(r.body.created[2].maNhanHieu, r.body.created[0].maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(r.body.created[0].maNhanHieu)).linkAnh, null);
+
+        const overrideBrandRow = await NhanHieu.findByPk(r.body.created[2].maNhanHieu);
+        trackBrandFile(overrideBrandRow?.linkAnh);
+        assert.ok(overrideBrandRow?.linkAnh?.startsWith("brands/"), "item.linkAnh Base64 phải lưu thành file brands/...");
+        assert.equal((await NhanHieu.findByPk(srcBrand.maNhanHieu)).linkAnh, srcBrand.linkAnh);
+
+        // 9b. sharedData.nhanHieu.linkAnh = null -> tạo đúng 1 NhanHieu không ảnh dùng chung
+        const nhCountBeforeNullLink = await NhanHieu.count();
+        r = await call(batchCloneApplications, {
+            sourceMaDonDangKy: createdDon.maDonDangKy,
+            sharedData: {
+                idKhachHang: kh.id,
+                maNhanHieu: srcBrand.maNhanHieu,
+                nhanHieu: { linkAnh: null },
+                giayUyQuyenGoc: true,
+            },
+            items: [
+                { maHoSoVuViec: `${batchPrefix}-NL1`, maSPDVList: [sp1] },
+                { maHoSoVuViec: `${batchPrefix}-NL2`, maSPDVList: [sp1] },
+            ],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.maDonList.push(...r.body.created.map((x) => x.maDonDangKy));
+        cleanup.maNhanHieuList.push(r.body.created[0].maNhanHieu);
+
+        assert.equal((await NhanHieu.count()) - nhCountBeforeNullLink, 1);
+        assert.equal(r.body.created[0].maNhanHieu, r.body.created[1].maNhanHieu);
+        assert.notEqual(r.body.created[0].maNhanHieu, srcBrand.maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(r.body.created[0].maNhanHieu)).linkAnh, null);
+        assert.equal((await NhanHieu.findByPk(srcBrand.maNhanHieu)).linkAnh, srcBrand.linkAnh);
+
+        // 9c. Dòng riêng lẻ gửi item.linkAnh = "" khi shared vẫn giữ ảnh gốc
+        const nhCountBeforeRowClear = await NhanHieu.count();
+        r = await call(batchCloneApplications, {
+            sourceMaDonDangKy: createdDon.maDonDangKy,
+            sharedData: {
+                idKhachHang: kh.id,
+                maNhanHieu: srcBrand.maNhanHieu,
+                giayUyQuyenGoc: true,
+            },
+            items: [
+                { maHoSoVuViec: `${batchPrefix}-RC1`, maSPDVList: [sp1] },
+                { maHoSoVuViec: `${batchPrefix}-RC2`, maSPDVList: [sp1], linkAnh: "" },
+            ],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.maDonList.push(...r.body.created.map((x) => x.maDonDangKy));
+        cleanup.maNhanHieuList.push(r.body.created[1].maNhanHieu);
+
+        assert.equal((await NhanHieu.count()) - nhCountBeforeRowClear, 1);
+        assert.equal(r.body.created[0].maNhanHieu, srcBrand.maNhanHieu);
+        assert.notEqual(r.body.created[1].maNhanHieu, srcBrand.maNhanHieu);
+        assert.equal((await NhanHieu.findByPk(r.body.created[1].maNhanHieu)).linkAnh, null);
+        assert.equal((await NhanHieu.findByPk(srcBrand.maNhanHieu)).linkAnh, srcBrand.linkAnh);
+
+        // 9d. Ảnh Base64 không hợp lệ ở sharedData & item -> HTTP 400 + errors[] + rollback sạch
+        const donCountBeforeBadImg = await DonDangKy.count();
+        const nhCountBeforeBadImg = await NhanHieu.count();
+
+        r = await call(batchCloneApplications, {
+            sharedData: {
+                idKhachHang: kh.id,
+                nhanHieu: { tenNhanHieu: `NH_BAD_SHARED_${stamp}`, linkAnh: INVALID_IMAGE_DATA_URL },
+                giayUyQuyenGoc: true,
+            },
+            items: [{ maHoSoVuViec: `${batchPrefix}-BADIMG-S`, maSPDVList: [sp1] }],
+        });
+        assert.equal(r.status, 400, JSON.stringify(r.body));
+        assert.ok(r.body.errors.some((e) => e.rowIndex === 0 && e.field === "nhanHieu.linkAnh"));
+
+        r = await call(batchCloneApplications, {
+            sharedData: {
+                idKhachHang: kh.id,
+                maNhanHieu: srcBrand.maNhanHieu,
+                giayUyQuyenGoc: true,
+            },
+            items: [
+                { maHoSoVuViec: `${batchPrefix}-BADIMG-OK`, maSPDVList: [sp1] },
+                { maHoSoVuViec: `${batchPrefix}-BADIMG-R`, maSPDVList: [sp1], linkAnh: INVALID_IMAGE_DATA_URL },
+            ],
+        });
+        assert.equal(r.status, 400, JSON.stringify(r.body));
+        assert.ok(r.body.errors.some((e) => e.rowIndex === 1 && e.field === "linkAnh"));
+
+        assert.equal(await DonDangKy.count(), donCountBeforeBadImg);
+        assert.equal(await NhanHieu.count(), nhCountBeforeBadImg);
+        console.log("✅ Test 9: batchCloneApplications clearBrandImage / null linkAnh / Base64 normalization & validation ĐẠT");
     } finally {
+        if (cleanup.gcnIdList.length > 0) {
+            await GCN_NH.destroy({ where: { id: { [Op.in]: cleanup.gcnIdList } } }).catch(() => {});
+        }
         if (cleanup.maDonList.length > 0) {
             await TaiLieu.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
             await DonDK_SPDV.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
             await DonDangKy.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
         }
         if (cleanup.maNhanHieuList.length > 0) {
-            await NhanHieu.destroy({ where: { maNhanHieu: { [Op.in]: cleanup.maNhanHieuList } } }).catch(() => {});
+            const uniqueNHIds = [...new Set(cleanup.maNhanHieuList.filter(Boolean))];
+            await NhanHieu.destroy({ where: { maNhanHieu: { [Op.in]: uniqueNHIds } } }).catch(() => {});
+        }
+        for (const filePath of cleanup.brandFiles) {
+            try {
+                if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+            } catch {
+                // ignore cleanup errors
+            }
         }
     }
 }

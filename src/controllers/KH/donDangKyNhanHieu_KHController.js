@@ -35,6 +35,7 @@ import {
 } from "../../utils/gcnCamDateHelper.js";
 import { autoRejectExpiredDonSuaDoi_KH, getDonKHLineageGraph } from "./donSuaDoi_NH_KHController.js";
 import { autoRejectExpiredDonCQSH_KH } from "./donCQSH_NH_KHController.js";
+import { safeUpsertNhanHieuForDon } from "../../utils/vnTrademarkHelper.js";
 const tinhHanXuLy = (app) => {
     let duKienDate = null;
 
@@ -857,12 +858,6 @@ export const createApplication_KH = async (req, res) => {
             return res.status(validationError.status).json(validationError);
         }
 
-        const hasMaNhanHieu =
-            donData.maNhanHieu !== undefined &&
-            donData.maNhanHieu !== null &&
-            String(donData.maNhanHieu).trim() !== "";
-        const hasTenNhanHieu = Boolean(nhanHieu?.tenNhanHieu && String(nhanHieu.tenNhanHieu).trim() !== "");
-
         // Validate theo 2 chế độ (tương đồng với VN: Đơn chuyển đại diện / Đơn chỉ định nghiệp vụ chỉ bắt buộc soDon)
         if (isRelaxedIPACMode) {
             if (!cleanSoDon) {
@@ -887,30 +882,6 @@ export const createApplication_KH = async (req, res) => {
             }
         }
 
-        const sanitizedSoDon = cleanSoDon ? cleanSoDon.replace(/[^a-zA-Z0-9]/g, "") : "";
-        const maDonPrefix = cleanMaHoSo || (sanitizedSoDon ? `TN_KH_${sanitizedSoDon}` : "TN_KH");
-        const maDonDangKy = generateMaDonDangKy(maDonPrefix);
-
-        if (!hasMaNhanHieu) {
-            if (hasTenNhanHieu) {
-                const createdNhanHieu = await NhanHieu.create(
-                    {
-                        tenNhanHieu: String(nhanHieu.tenNhanHieu).trim(),
-                        linkAnh: nhanHieu.linkAnh || null,
-                    },
-                    { transaction }
-                );
-                donData.maNhanHieu = createdNhanHieu.maNhanHieu;
-            } else if (isRelaxedIPACMode) {
-                donData.maNhanHieu = null;
-            } else {
-                await transaction.rollback();
-                return res.status(400).json({ message: "Vui lòng điền tên nhãn hiệu" });
-            }
-        } else {
-            donData.maNhanHieu = Number(donData.maNhanHieu);
-        }
-
         if (donData.giayUyQuyenGoc === false && !donData.maUyQuyen) {
             await transaction.rollback();
             return res.status(400).json({ message: "Vui lòng chọn gốc của giấy ủy quyền." });
@@ -919,6 +890,30 @@ export const createApplication_KH = async (req, res) => {
         if (donData.giayUyQuyenGoc === true) {
             donData.maUyQuyen = null;
         }
+
+        const sanitizedSoDon = cleanSoDon ? cleanSoDon.replace(/[^a-zA-Z0-9]/g, "") : "";
+        const maDonPrefix = cleanMaHoSo || (sanitizedSoDon ? `TN_KH_${sanitizedSoDon}` : "TN_KH");
+        const maDonDangKy = generateMaDonDangKy(maDonPrefix);
+
+        const cleanMaNhanHieu =
+            donData.maNhanHieu !== undefined &&
+            donData.maNhanHieu !== null &&
+            String(donData.maNhanHieu).trim() !== ""
+                ? Number(donData.maNhanHieu)
+                : null;
+
+        const brandRes = await safeUpsertNhanHieuForDon({
+            existingMaNhanHieu: cleanMaNhanHieu,
+            nhanHieuInput: nhanHieu,
+            isUpdate: false,
+            isRelaxedIPACMode,
+            transaction,
+        });
+        if (!brandRes.ok) {
+            await transaction.rollback();
+            return res.status(400).json({ message: brandRes.message });
+        }
+        donData.maNhanHieu = brandRes.maNhanHieu ?? null;
 
         const normalizedSPDVs = normalizeSpdvInputs(maSPDVList, spdvDetails);
         const khDates = computeCambodiaFilingDatesForDon({
@@ -1289,18 +1284,28 @@ export const updateApplication_KH = async (req, res) => {
                 don[key] = updateData[key];
             }
         }
-        if (nhanHieu && maNhanHieu) {
-            const nhanHieuInstance = await NhanHieu.findByPk(maNhanHieu, { transaction: t });
-            if (nhanHieuInstance) {
-                if (nhanHieu.tenNhanHieu !== undefined) nhanHieuInstance.tenNhanHieu = nhanHieu.tenNhanHieu;
-                if (nhanHieu.linkAnh !== undefined) nhanHieuInstance.linkAnh = nhanHieu.linkAnh;
-                await nhanHieuInstance.save({ transaction: t });
+        const effectiveMaNhanHieu =
+            maNhanHieu !== undefined
+                ? (maNhanHieu !== null && String(maNhanHieu).trim() !== "" ? Number(maNhanHieu) : null)
+                : don.maNhanHieu;
+        let resolvedUpdatedMaNhanHieu = effectiveMaNhanHieu;
+        if (nhanHieu && typeof nhanHieu === "object") {
+            const brandRes = await safeUpsertNhanHieuForDon({
+                existingMaNhanHieu: effectiveMaNhanHieu,
+                nhanHieuInput: nhanHieu,
+                isUpdate: true,
+                isRelaxedIPACMode: effectiveRelaxed,
+                transaction: t,
+            });
+            if (!brandRes.ok) {
+                await t.rollback();
+                return res.status(400).json({ message: brandRes.message });
             }
+            resolvedUpdatedMaNhanHieu = brandRes.maNhanHieu;
         }
         const updatePayload = { ...updateData };
-        if (maNhanHieu !== undefined) {
-            updatePayload.maNhanHieu =
-                maNhanHieu !== null && String(maNhanHieu).trim() !== "" ? Number(maNhanHieu) : null;
+        if (resolvedUpdatedMaNhanHieu !== undefined && (maNhanHieu !== undefined || nhanHieu)) {
+            updatePayload.maNhanHieu = resolvedUpdatedMaNhanHieu;
         }
         if (maNguoiXuLy1 !== undefined) updatePayload.maNguoiXuLy1 = maNguoiXuLy1 || null;
         if (maNguoiXuLy2 !== undefined) updatePayload.maNguoiXuLy2 = maNguoiXuLy2 || null;
@@ -1335,7 +1340,7 @@ export const updateApplication_KH = async (req, res) => {
                         hanChotNopTuyenThe: gcn.hanChotNopTuyenThe || resolvedCamDates.hanChotNopTuyenThe,
                         hanNopTuyenThe: gcn.hanNopTuyenThe || resolvedCamDates.hanNopTuyenThe,
                         ngayGuiBangChoKhachHang: updateData.ngayGuiBangChoKhachHang || gcn.ngayGuiBangChoKhachHang,
-                        maNhanHieu: updateData.maNhanHieu || gcn.maNhanHieu,
+                        maNhanHieu: gcn.maNhanHieu || resolvedUpdatedMaNhanHieu || don.maNhanHieu || null,
                         trangThaiDon: updateData.trangThaiDon || gcn.trangThaiDon,
                         soDon: don.soDon,
                         idKhachHang: don.idKhachHang,
@@ -1373,7 +1378,7 @@ export const updateApplication_KH = async (req, res) => {
                     idDoiTac: don.idDoiTac,
                     maHoSo: actualMaHoSo,
                     clientsRef: don.clientsRef,
-                    maNhanHieu: maNhanHieu,
+                    maNhanHieu: resolvedUpdatedMaNhanHieu ?? don.maNhanHieu ?? null,
                     maQuocGia: "KH",
                     trangThaiDon: updateData.trangThaiDon || don.trangThaiDon,
                     soDon: don.soDon,

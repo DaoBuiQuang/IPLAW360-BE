@@ -183,6 +183,9 @@ router.post("/application/add",authenticateUser, authorizeRoles("admin", "staff"
  *                     type: string
  *                   maNhanHieu:
  *                     type: integer
+ *                   clearBrandImage:
+ *                     type: boolean
+ *                     description: Xóa mẫu ảnh nhãn hiệu dùng chung của đơn nguồn cho toàn bộ lô (tạo duy nhất 1 bản ghi NhanHieu không ảnh dùng chung, không ghi đè đơn nguồn)
  *                   nhanHieu:
  *                     type: object
  *                     properties:

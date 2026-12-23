@@ -3632,7 +3632,7 @@ export const batchCloneApplications = async (req, res) => {
         let sharedBrandRecord = null;
         if (effectiveSharedMaNhanHieu) {
             sharedBrandRecord = await NhanHieu.findByPk(effectiveSharedMaNhanHieu, {
-                attributes: ["maNhanHieu", "tenNhanHieu", "linkAnh"],
+                attributes: ["maNhanHieu", "tenNhanHieu", "phanChuNhanHieu", "laNhanHinhThuanTuy", "moTa", "linkAnh"],
                 transaction,
             });
             if (sharedMaNhanHieuInput && !sharedBrandRecord) {
@@ -3650,14 +3650,61 @@ export const batchCloneApplications = async (req, res) => {
             }
         }
 
-        const baseTenNhanHieu = sharedBrandRecord
-            ? cleanString(sharedBrandRecord.tenNhanHieu)
-            : cleanString(sharedData.nhanHieu?.tenNhanHieu);
-        const baseLinkAnh = sharedBrandRecord
-            ? (sharedBrandRecord.linkAnh || null)
-            : (sharedData.nhanHieu?.linkAnh || null);
-
         const errors = [];
+
+        const hasSharedNhanHieuObj = Boolean(sharedData.nhanHieu && typeof sharedData.nhanHieu === "object");
+        const sharedNhanHieuHasLinkAnhKey =
+            hasSharedNhanHieuObj && Object.prototype.hasOwnProperty.call(sharedData.nhanHieu, "linkAnh");
+        const isExplicitClearBrandImage = parseBoolFlag(sharedData.clearBrandImage);
+        const isClearedBySharedLinkAnh =
+            sharedNhanHieuHasLinkAnhKey && !hasNonEmptyValue(sharedData.nhanHieu.linkAnh);
+        const clearSharedBrandImage = isExplicitClearBrandImage || isClearedBySharedLinkAnh;
+
+        let normalizedSharedInputLinkAnh = undefined;
+        if (!clearSharedBrandImage && sharedNhanHieuHasLinkAnhKey) {
+            try {
+                normalizedSharedInputLinkAnh = saveBase64ToCategory(sharedData.nhanHieu.linkAnh, {
+                    category: "brands",
+                    imagesOnly: true,
+                });
+            } catch (imgErr) {
+                errors.push({
+                    rowIndex: 0,
+                    field: "nhanHieu.linkAnh",
+                    message: imgErr?.message || "Định dạng ảnh nhãn hiệu dùng chung không hợp lệ",
+                });
+            }
+        }
+
+        const sharedRecordTen = sharedBrandRecord ? cleanString(sharedBrandRecord.tenNhanHieu) : null;
+        const sharedRecordLink = sharedBrandRecord ? (sharedBrandRecord.linkAnh || null) : null;
+        const sharedInputTen = hasSharedNhanHieuObj ? cleanString(sharedData.nhanHieu.tenNhanHieu) : null;
+
+        const baseTenNhanHieu = sharedBrandRecord
+            ? (sharedInputTen || sharedRecordTen)
+            : sharedInputTen;
+        const baseLinkAnh = clearSharedBrandImage
+            ? null
+            : (normalizedSharedInputLinkAnh !== undefined ? normalizedSharedInputLinkAnh : sharedRecordLink);
+        const basePureImage = sharedBrandRecord
+            ? Boolean(sharedBrandRecord.laNhanHinhThuanTuy)
+            : parseBoolFlag(sharedData.nhanHieu?.laNhanHinhThuanTuy);
+        const basePhanChu = sharedBrandRecord
+            ? (sharedBrandRecord.phanChuNhanHieu ?? baseTenNhanHieu)
+            : (cleanString(sharedData.nhanHieu?.phanChuNhanHieu) ?? baseTenNhanHieu);
+        const baseMoTa = sharedBrandRecord
+            ? (sharedBrandRecord.moTa ?? null)
+            : cleanString(sharedData.nhanHieu?.moTa);
+
+        const sharedBrandChangedFromRecord = Boolean(
+            sharedBrandRecord &&
+            (
+                (clearSharedBrandImage && Boolean(sharedRecordLink)) ||
+                ((baseLinkAnh || null) !== (sharedRecordLink || null)) ||
+                ((baseTenNhanHieu || null) !== (sharedRecordTen || null))
+            )
+        );
+
         const seenMaHoSo = new Map();
         const seenSoDon = new Map();
 
@@ -3733,14 +3780,29 @@ export const batchCloneApplications = async (req, res) => {
             }
 
             const rowTenOverride = item.tenNhanHieu !== undefined ? cleanString(item.tenNhanHieu) : undefined;
-            const rowLinkOverride = item.linkAnh !== undefined ? (item.linkAnh || null) : undefined;
+            let rowLinkOverride = undefined;
+            if (item.linkAnh !== undefined) {
+                try {
+                    rowLinkOverride = saveBase64ToCategory(item.linkAnh, {
+                        category: "brands",
+                        imagesOnly: true,
+                    });
+                } catch (imgErr) {
+                    errors.push({
+                        rowIndex,
+                        field: "linkAnh",
+                        message: imgErr?.message || "Định dạng ảnh nhãn hiệu không hợp lệ",
+                    });
+                    rowLinkOverride = null;
+                }
+            }
             const hasOverrideTen =
                 rowTenOverride !== undefined &&
                 rowTenOverride !== null &&
                 rowTenOverride !== baseTenNhanHieu;
             const hasOverrideAnh =
                 rowLinkOverride !== undefined &&
-                rowLinkOverride !== baseLinkAnh;
+                (rowLinkOverride || null) !== (baseLinkAnh || null);
             const isBrandOverride = hasOverrideTen || hasOverrideAnh;
 
             const effectiveTen = hasOverrideTen
@@ -3748,7 +3810,15 @@ export const batchCloneApplications = async (req, res) => {
                 : (rowTenOverride !== undefined && rowTenOverride !== null ? rowTenOverride : baseTenNhanHieu);
             const effectiveLinkAnh = rowLinkOverride !== undefined ? rowLinkOverride : baseLinkAnh;
 
-            if ((!isBrandOverride && !sharedBrandRecord && !baseTenNhanHieu) || (isBrandOverride && !effectiveTen)) {
+            const sharedBrandInvalid =
+                (!sharedBrandRecord || sharedBrandChangedFromRecord) &&
+                !baseTenNhanHieu &&
+                !(basePureImage && isBrandImageRefPresent(baseLinkAnh));
+            const overrideBrandInvalid =
+                !effectiveTen &&
+                !(basePureImage && isBrandImageRefPresent(effectiveLinkAnh));
+
+            if ((!isBrandOverride && sharedBrandInvalid) || (isBrandOverride && overrideBrandInvalid)) {
                 errors.push({
                     rowIndex,
                     field: "tenNhanHieu",
@@ -3820,14 +3890,19 @@ export const batchCloneApplications = async (req, res) => {
             });
         }
 
-        // Tái sử dụng hoặc tạo đúng 1 NhanHieu dùng chung; chỉ tạo mới cho dòng thực sự override
-        let resolvedSharedMaNhanHieu = sharedBrandRecord ? sharedBrandRecord.maNhanHieu : null;
+        // Tái sử dụng hoặc tạo đúng 1 NhanHieu dùng chung; chỉ tạo mới cho dòng thực sự override.
+        // Nếu clearBrandImage / sharedData.nhanHieu.linkAnh = null hoặc đổi tên/ảnh chung so với sharedBrandRecord -> luôn tạo mới 1 bản ghi dùng chung, không mutate bản ghi gốc.
+        let resolvedSharedMaNhanHieu =
+            sharedBrandRecord && !sharedBrandChangedFromRecord ? sharedBrandRecord.maNhanHieu : null;
         const needsSharedBrand = normalizedRows.some((r) => !r.isBrandOverride);
         if (needsSharedBrand && !resolvedSharedMaNhanHieu) {
             const createdSharedBrand = await NhanHieu.create(
                 {
-                    tenNhanHieu: baseTenNhanHieu,
-                    linkAnh: baseLinkAnh,
+                    tenNhanHieu: baseTenNhanHieu ?? "",
+                    phanChuNhanHieu: basePhanChu ?? (baseTenNhanHieu || null),
+                    laNhanHinhThuanTuy: Boolean(basePureImage && isBrandImageRefPresent(baseLinkAnh)),
+                    moTa: baseMoTa ?? null,
+                    linkAnh: baseLinkAnh ?? null,
                 },
                 { transaction }
             );
@@ -3838,8 +3913,11 @@ export const batchCloneApplications = async (req, res) => {
             if (row.isBrandOverride) {
                 const customBrand = await NhanHieu.create(
                     {
-                        tenNhanHieu: row.effectiveTen,
-                        linkAnh: row.effectiveLinkAnh,
+                        tenNhanHieu: row.effectiveTen ?? "",
+                        phanChuNhanHieu: row.effectiveTen || null,
+                        laNhanHinhThuanTuy: Boolean(!row.effectiveTen && basePureImage && isBrandImageRefPresent(row.effectiveLinkAnh)),
+                        moTa: baseMoTa ?? null,
+                        linkAnh: row.effectiveLinkAnh ?? null,
                     },
                     { transaction }
                 );
