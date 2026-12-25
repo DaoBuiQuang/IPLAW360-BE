@@ -7,6 +7,8 @@ import { AutoFillImportBatch } from "../models/autoFillImportBatchModel.js";
 import { AutoFillImportItem } from "../models/autoFillImportItemModel.js";
 import { AutoFillAuditLog } from "../models/autoFillAuditLogModel.js";
 import { DonDangKy } from "../models/donDangKyModel.js";
+import { DonDangKy_ChuDon } from "../models/donDangKyChuDonModel.js";
+import { DonDK_SPDV } from "../models/donDK_SPDVMolel.js";
 import { GCN_NH } from "../models/GCN_NHModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
 import { DoiTac } from "../models/doiTacModel.js";
@@ -15,7 +17,17 @@ import { DaiDienSHTT } from "../models/daiDienSHTTModel.js";
 import { NhanHieu } from "../models/nhanHieuModel.js";
 import { LichSuThamDinh } from "../models/lichSuThamDinhModel.js";
 import { AuditLog } from "../models/auditLogModel.js";
-import { AUTOFILL_EXTENSIONS, ALLOWED_EXTENSIONS, saveBufferToCategory } from "../utils/fileStorageHelper.js";
+import {
+    AUTOFILL_EXTENSIONS,
+    ALLOWED_EXTENSIONS,
+    isBrandImageRefPresent,
+    saveBufferToCategory,
+} from "../utils/fileStorageHelper.js";
+import {
+    cleanupSavedBrandImageFiles,
+    downloadBatchBrandImages,
+    isInternalBrandImagePath,
+} from "../utils/remoteBrandImageHelper.js";
 import {
     IMPORT_CODE_TO_NGUON,
     NGUON_TO_IMPORT_CODE,
@@ -28,6 +40,7 @@ import {
     BusinessValidationError,
     buildGCNInheritedPayloadFromDon,
     normalizeGUQFields,
+    normalizeNiceClassCode,
     resolveDaiDienSHTT,
     safeUpsertNhanHieuForDon,
     syncDonDangKyChiTietPhi,
@@ -40,6 +53,7 @@ import {
     buildResolutionPreview,
     createApplyTxState,
     isImp04Source,
+    normalizeCompanyName,
     resolveOrCreateCustomerForApply,
     resolveOrCreateGUQForApply,
     resolveOrGenerateCaseCode,
@@ -103,8 +117,35 @@ const BATCH_STATUS_LABELS_VI = {
     LOI: "Lỗi xử lý",
 };
 
+const TRANG_THAI_VU_VIEC_LABELS_VI = {
+    "1": "Đang giải quyết",
+    "2": "Cấp bằng",
+    "3": "Từ chối",
+    "4": "Rút đơn",
+    "5": "Đóng đơn",
+    "6": "Không theo đuổi",
+};
+
+const formatTrangThaiVuViecLabel = (val) =>
+    TRANG_THAI_VU_VIEC_LABELS_VI[String(val ?? "").trim()] || String(val ?? "");
+
+const TERMINAL_TRANG_THAI_VU_VIEC = new Set(["2", "3", "4", "5"]);
+
 const formatBatchStatusVi = (status) =>
     BATCH_STATUS_LABELS_VI[String(status || "").toUpperCase()] || "Đang xử lý";
+
+const normalizeComparableText = (val) =>
+    String(val ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+
+const chunkList = (arr, size = 500) => {
+    if (!Array.isArray(arr) || arr.length === 0) return [];
+    const out = [];
+    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+    return out;
+};
 
 const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== "";
 const cleanStr = (v) => (hasVal(v) ? String(v).trim() : null);
@@ -219,11 +260,17 @@ const writeAutoFillAuditLog = async ({ batchId, revision = 1, action, req, detai
     );
 };
 
-const findActiveDonMatch = async ({ soDon, maHoSoTTHC, maDonDangKy }, transaction = null, lock = false) => {
+const findActiveDonMatch = async ({ soDon, maHoSoTTHC, maDonDangKy }, transaction = null, lock = false, context = null) => {
     const lockOpt = lock && transaction ? { lock: transaction.LOCK.UPDATE } : {};
+    const usePreloaded = !lock && Boolean(context?.donPreloaded);
+
     if (cleanStr(maDonDangKy)) {
+        const cleanCode = cleanStr(maDonDangKy);
+        if (usePreloaded && context.donsByMaDon?.has(cleanCode)) {
+            return context.donsByMaDon.get(cleanCode);
+        }
         const byCode = await DonDangKy.findOne({
-            where: { maDonDangKy: cleanStr(maDonDangKy), daXoa: false, donGoc: 0 },
+            where: { maDonDangKy: cleanCode, daXoa: false, donGoc: 0 },
             transaction,
             ...lockOpt,
         });
@@ -232,6 +279,16 @@ const findActiveDonMatch = async ({ soDon, maHoSoTTHC, maDonDangKy }, transactio
 
     const norm = normalizeSoDon(soDon);
     const cleanTTHC = cleanStr(maHoSoTTHC);
+
+    if (usePreloaded) {
+        if (norm && context.donsByNormSoDon?.has(norm)) {
+            return context.donsByNormSoDon.get(norm);
+        }
+        if (cleanTTHC && context.donsByMaHoSoTTHC?.has(cleanTTHC)) {
+            return context.donsByMaHoSoTTHC.get(cleanTTHC);
+        }
+        return null;
+    }
 
     if (norm) {
         const don = await DonDangKy.findOne({
@@ -264,11 +321,17 @@ const findActiveDonMatch = async ({ soDon, maHoSoTTHC, maDonDangKy }, transactio
     return null;
 };
 
-const findActiveGCNMatch = async ({ idGCN, soBang, soDon }, transaction = null, lock = false) => {
+const findActiveGCNMatch = async ({ idGCN, soBang, soDon }, transaction = null, lock = false, context = null) => {
     const lockOpt = lock && transaction ? { lock: transaction.LOCK.UPDATE } : {};
+    const usePreloaded = !lock && Boolean(context?.gcnPreloaded);
+
     if (cleanInt(idGCN)) {
+        const cleanId = cleanInt(idGCN);
+        if (usePreloaded && context.gcnsById?.has(cleanId)) {
+            return context.gcnsById.get(cleanId);
+        }
         const byId = await GCN_NH.findOne({
-            where: { id: cleanInt(idGCN), daXoa: { [Op.ne]: true } },
+            where: { id: cleanId, daXoa: { [Op.ne]: true } },
             transaction,
             ...lockOpt,
         });
@@ -276,6 +339,18 @@ const findActiveGCNMatch = async ({ idGCN, soBang, soDon }, transaction = null, 
     }
 
     const cleanBang = cleanStr(soBang);
+    const norm = normalizeSoDon(soDon);
+
+    if (usePreloaded) {
+        if (cleanBang && context.gcnsBySoBang?.has(cleanBang.toUpperCase())) {
+            return context.gcnsBySoBang.get(cleanBang.toUpperCase());
+        }
+        if (norm && context.gcnsByNormSoDon?.has(norm)) {
+            return context.gcnsByNormSoDon.get(norm);
+        }
+        return null;
+    }
+
     if (cleanBang) {
         const gcn = await GCN_NH.findOne({
             where: {
@@ -289,7 +364,6 @@ const findActiveGCNMatch = async ({ idGCN, soBang, soDon }, transaction = null, 
         if (gcn) return gcn;
     }
 
-    const norm = normalizeSoDon(soDon);
     if (norm) {
         return await GCN_NH.findOne({
             where: {
@@ -312,28 +386,74 @@ const findActiveGCNMatch = async ({ idGCN, soBang, soDon }, transaction = null, 
     return null;
 };
 
-const buildCurrentDbSnapshot = async ({ don, gcn, transaction = null }) => {
+const buildCurrentDbSnapshot = async ({ don, gcn, context = null, transaction = null }) => {
     if (!don && !gcn) {
-        return { snapshot: null, expectedUpdatedAt: null };
+        return { snapshot: null, expectedUpdatedAt: null, spdvRows: [], chuDonRow: null };
     }
 
     let kh = null;
     let nh = null;
+    let spdvRows = [];
+    let chuDonRow = null;
     const idKH = don?.idKhachHang ?? gcn?.idKhachHang;
     const maNH = don?.maNhanHieu ?? gcn?.maNhanHieu;
 
     if (idKH) {
-        kh = await KhachHangCuoi.findByPk(idKH, {
-            attributes: ["id", "maKhachHang", "tenKhachHang", "diaChi"],
-            transaction,
-        });
+        if (context?.byId?.has(Number(idKH))) {
+            kh = context.byId.get(Number(idKH));
+        } else if (!context?.customersPreloaded) {
+            kh = await KhachHangCuoi.findByPk(idKH, {
+                attributes: ["id", "maKhachHang", "tenKhachHang", "diaChi"],
+                raw: true,
+                transaction,
+            });
+        }
     }
     if (maNH) {
-        nh = await NhanHieu.findByPk(maNH, {
-            attributes: ["maNhanHieu", "tenNhanHieu"],
-            transaction,
-        });
+        if (context?.nhanHieuById?.has(Number(maNH))) {
+            nh = context.nhanHieuById.get(Number(maNH));
+        } else if (!context?.donPreloaded) {
+            nh = await NhanHieu.findByPk(maNH, {
+                attributes: ["maNhanHieu", "tenNhanHieu", "phanChuNhanHieu", "laNhanHinhThuanTuy", "linkAnh"],
+                raw: true,
+                transaction,
+            });
+        }
     }
+    if (don?.maDonDangKy) {
+        if (context?.spdvByMaDon?.has(String(don.maDonDangKy))) {
+            spdvRows = context.spdvByMaDon.get(String(don.maDonDangKy));
+        } else if (!context?.donPreloaded) {
+            spdvRows = await DonDK_SPDV.findAll({
+                where: { maDonDangKy: don.maDonDangKy },
+                attributes: ["maDonDangKy", "maSPDV", "danhMucChiTietSPDV", "danhMucSPDV_EN", "soLuongSPDV"],
+                raw: true,
+                transaction,
+            });
+        }
+
+        if (context?.chuDonByMaDon?.has(String(don.maDonDangKy))) {
+            chuDonRow = context.chuDonByMaDon.get(String(don.maDonDangKy));
+        } else if (!context?.donPreloaded) {
+            chuDonRow = await DonDangKy_ChuDon.findOne({
+                where: { maDonDangKy: don.maDonDangKy, thuTu: 1 },
+                attributes: ["maDonDangKy", "tenChuDonTrenDon", "diaChiTrenDon"],
+                raw: true,
+                transaction,
+            });
+        }
+    }
+
+    const sortedSpdvRows = [...spdvRows].sort((a, b) => {
+        const na = Number.parseInt(String(a.maSPDV), 10);
+        const nb = Number.parseInt(String(b.maSPDV), 10);
+        if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+        return String(a.maSPDV).localeCompare(String(b.maSPDV));
+    });
+    const dsNhomSPDV = sortedSpdvRows
+        .map((r) => normalizeNiceClassCode(r.maSPDV))
+        .filter(Boolean)
+        .join(", ") || null;
 
     const primaryRecord = don || gcn;
     const snapshot = {
@@ -343,19 +463,30 @@ const buildCurrentDbSnapshot = async ({ don, gcn, transaction = null }) => {
         maHoSoTTHC: don?.maHoSoTTHC || null,
         ngayNopDon: don?.ngayNopDon || gcn?.ngayNopDon || null,
         trangThaiDon: don?.trangThaiDon || gcn?.trangThaiDon || null,
+        trangThaiVuViec: don?.trangThaiVuViec ?? null,
         soCongBaoDon: don?.soCongBaoDon || null,
         ngayCongBoDon: don?.ngayCongBoDon || null,
         idGCN: gcn?.id || don?.idGCN_NH || null,
         soBang: gcn?.soBang || don?.soBang || null,
         ngayCapBang: gcn?.ngayCapBang || don?.ngayCapBang || null,
+        ngayHetHanBang: gcn?.ngayHetHanBang || don?.ngayHetHanBang || null,
         soCongBao: gcn?.soCongBao || null,
         ngayCongBo: gcn?.ngayCongBo || null,
         maNhanHieu: maNH || null,
         tenNhanHieu: nh?.tenNhanHieu || null,
+        linkAnh: nh?.linkAnh || null,
+        dsNhomSPDV,
+        spdvDetails: sortedSpdvRows.map((r) => ({
+            maSPDV: normalizeNiceClassCode(r.maSPDV),
+            danhMucChiTietSPDV: r.danhMucChiTietSPDV || null,
+            soLuongSPDV: r.soLuongSPDV ?? null,
+        })),
         idKhachHang: idKH || null,
         maKhachHang: kh?.maKhachHang || null,
         tenKhachHang: kh?.tenKhachHang || null,
         diaChiKhachHang: kh?.diaChi || null,
+        tenChuDonTrenDon: chuDonRow?.tenChuDonTrenDon || kh?.tenKhachHang || null,
+        diaChiTrenDon: chuDonRow?.diaChiTrenDon || kh?.diaChi || null,
         idDaiDienSHTT: don?.idDaiDienSHTT || gcn?.idDaiDienSHTT || null,
         daiDienSHTT: don?.daiDienSHTT || gcn?.daiDienSHTT || null,
         updatedAt: primaryRecord?.updatedAt || null,
@@ -365,8 +496,240 @@ const buildCurrentDbSnapshot = async ({ don, gcn, transaction = null }) => {
     return {
         snapshot,
         expectedUpdatedAt: primaryRecord?.updatedAt || null,
+        spdvRows: sortedSpdvRows,
+        chuDonRow,
     };
 };
+
+/**
+ * So sánh chi tiết từng trường giữa dữ liệu DB hiện tại và dữ liệu Excel sau chuẩn hóa (IMP-04).
+ * Không bao giờ đề xuất xóa trắng dữ liệu DB khi ô Excel trống.
+ */
+export const computeImp04FieldDiffs = ({ don, gcn, snapshot = {}, spdvRows = [], chuDonRow = null, normalized = {} }) => {
+    const fieldDiffs = [];
+    if (!don) {
+        return { fieldDiffs, hasValueDiff: false, hasOnlyStatusProgressionDiff: false };
+    }
+
+    const pushDiff = (field, label, currentValue, incomingValue, kind) => {
+        fieldDiffs.push({
+            field,
+            label,
+            currentValue: currentValue ?? null,
+            incomingValue: incomingValue ?? null,
+            kind,
+        });
+    };
+
+    // 1. Tên nhãn hiệu
+    const incomingTenNH = cleanStr(normalized.tenNhanHieu ?? normalized.phanChuNhanHieu);
+    const currentTenNH = cleanStr(snapshot?.tenNhanHieu);
+    if (incomingTenNH) {
+        if (!currentTenNH) {
+            pushDiff("tenNhanHieu", "Tên nhãn hiệu", null, incomingTenNH, "FILL_EMPTY");
+        } else if (normalizeComparableText(currentTenNH) !== normalizeComparableText(incomingTenNH)) {
+            pushDiff("tenNhanHieu", "Tên nhãn hiệu", currentTenNH, incomingTenNH, "VALUE_DIFF");
+        }
+    }
+
+    // 2. Ảnh mẫu nhãn (không xem ảnh nội bộ `brands/...` là cần ghi đè mặc định)
+    const incomingImg = cleanStr(normalized.linkAnh ?? normalized.linkAnhUrl);
+    const currentImg = cleanStr(snapshot?.linkAnh);
+    if (incomingImg) {
+        if (!isBrandImageRefPresent(currentImg)) {
+            pushDiff("linkAnh", "Ảnh mẫu nhãn", null, incomingImg, "FILL_EMPTY");
+        } else if (isInternalBrandImagePath(currentImg) || currentImg.startsWith("data:image/")) {
+            // Đã có ảnh nội bộ -> mặc định giữ nguyên, không tạo diff
+        } else if (currentImg !== incomingImg) {
+            pushDiff("linkAnh", "Ảnh mẫu nhãn", currentImg, incomingImg, "VALUE_DIFF");
+        }
+    }
+
+    // 3. Nhóm SP/DV
+    const dbSpdvMap = new Map();
+    for (const row of spdvRows || []) {
+        const code = normalizeNiceClassCode(row.maSPDV);
+        if (code) dbSpdvMap.set(code, row);
+    }
+    const incomingClassSet = new Set();
+    if (Array.isArray(normalized.spdvDetails)) {
+        for (const d of normalized.spdvDetails) {
+            const code = normalizeNiceClassCode(d?.maSPDV);
+            if (code) incomingClassSet.add(code);
+        }
+    }
+    if (Array.isArray(normalized.maSPDVList)) {
+        for (const c of normalized.maSPDVList) {
+            const code = normalizeNiceClassCode(c);
+            if (code) incomingClassSet.add(code);
+        }
+    }
+    if (incomingClassSet.size > 0) {
+        const sortClasses = (arr) =>
+            [...arr].sort((a, b) => (Number.parseInt(a, 10) || 0) - (Number.parseInt(b, 10) || 0));
+        const dbSorted = sortClasses(dbSpdvMap.keys());
+        const incSorted = sortClasses(incomingClassSet);
+        if (dbSorted.join(",") !== incSorted.join(",")) {
+            const isSubset = dbSorted.every((c) => incomingClassSet.has(c));
+            pushDiff(
+                "dsNhomSPDV",
+                "Nhóm SP/DV",
+                dbSorted.length > 0 ? dbSorted.join(", ") : null,
+                incSorted.join(", "),
+                dbSorted.length === 0 || isSubset ? "FILL_EMPTY" : "VALUE_DIFF"
+            );
+        }
+    }
+
+    // 4. Chi tiết nhóm SP/DV
+    if (Array.isArray(normalized.spdvDetails) && normalized.spdvDetails.length > 0) {
+        const fillEmptyClasses = [];
+        const diffClasses = [];
+        const currentSummaryParts = [];
+        const incomingSummaryParts = [];
+
+        for (const inc of normalized.spdvDetails) {
+            const code = normalizeNiceClassCode(inc?.maSPDV);
+            const incDesc = cleanStr(inc?.danhMucChiTietSPDV);
+            if (!code || !incDesc) continue;
+            const dbRow = dbSpdvMap.get(code);
+            const dbDesc = cleanStr(dbRow?.danhMucChiTietSPDV);
+            if (!dbDesc) {
+                fillEmptyClasses.push(code);
+                incomingSummaryParts.push(`[${code}: ${incDesc.slice(0, 80)}]`);
+            } else if (normalizeComparableText(dbDesc) !== normalizeComparableText(incDesc)) {
+                diffClasses.push(code);
+                currentSummaryParts.push(`[${code}: ${dbDesc.slice(0, 80)}]`);
+                incomingSummaryParts.push(`[${code}: ${incDesc.slice(0, 80)}]`);
+            }
+        }
+
+        if (fillEmptyClasses.length > 0 || diffClasses.length > 0) {
+            pushDiff(
+                "spdvDetails",
+                "Chi tiết nhóm SP/DV",
+                currentSummaryParts.length > 0 ? currentSummaryParts.join("; ") : null,
+                incomingSummaryParts.join("; "),
+                diffClasses.length > 0 ? "VALUE_DIFF" : "FILL_EMPTY"
+            );
+        }
+    }
+
+    // 5. Trạng thái vụ việc
+    const currentTTVV = cleanStr(don.trangThaiVuViec);
+    const incomingTTVV = cleanStr(normalized.trangThaiVuViec);
+    let isValidStatusProgression = false;
+    if (incomingTTVV) {
+        if (!currentTTVV) {
+            pushDiff("trangThaiVuViec", "Trạng thái vụ việc", null, incomingTTVV, "FILL_EMPTY");
+        } else if (currentTTVV !== incomingTTVV) {
+            isValidStatusProgression = currentTTVV === "1" && TERMINAL_TRANG_THAI_VU_VIEC.has(incomingTTVV);
+            pushDiff("trangThaiVuViec", "Trạng thái vụ việc", currentTTVV, incomingTTVV, "VALUE_DIFF");
+        }
+    }
+
+    // 6. Ngày nộp đơn
+    const currentNgayNop = cleanDate(don.ngayNopDon);
+    const incomingNgayNop = cleanDate(normalized.ngayNopDon);
+    if (incomingNgayNop) {
+        if (!currentNgayNop) {
+            pushDiff("ngayNopDon", "Ngày nộp đơn", null, incomingNgayNop, "FILL_EMPTY");
+        } else if (currentNgayNop !== incomingNgayNop) {
+            pushDiff("ngayNopDon", "Ngày nộp đơn", currentNgayNop, incomingNgayNop, "VALUE_DIFF");
+        }
+    }
+
+    // 7. Số văn bằng & liên kết GCN_NH
+    const currentSoBang = cleanStr(gcn?.soBang || don.soBang);
+    const incomingSoBang = cleanStr(normalized.soBang);
+    if (incomingSoBang) {
+        if (!currentSoBang) {
+            pushDiff("soBang", "Số văn bằng", null, incomingSoBang, "FILL_EMPTY");
+        } else if (normalizeSoDon(currentSoBang) !== normalizeSoDon(incomingSoBang)) {
+            pushDiff("soBang", "Số văn bằng", currentSoBang, incomingSoBang, "VALUE_DIFF");
+        } else if (!gcn && !don.idGCN_NH) {
+            pushDiff("idGCN_NH", "Liên kết văn bằng (GCN_NH)", null, incomingSoBang, "FILL_EMPTY");
+        }
+    }
+
+    // 8. Ngày cấp bằng
+    const currentNgayCapBang = cleanDate(gcn?.ngayCapBang || don.ngayCapBang);
+    const incomingNgayCapBang = cleanDate(normalized.ngayCapBang);
+    if (incomingNgayCapBang) {
+        if (!currentNgayCapBang) {
+            pushDiff("ngayCapBang", "Ngày cấp bằng", null, incomingNgayCapBang, "FILL_EMPTY");
+        } else if (currentNgayCapBang !== incomingNgayCapBang) {
+            pushDiff("ngayCapBang", "Ngày cấp bằng", currentNgayCapBang, incomingNgayCapBang, "VALUE_DIFF");
+        }
+    }
+
+    // 9. Ngày hết hạn bằng
+    const currentNgayHetHan = cleanDate(gcn?.ngayHetHanBang || don.ngayHetHanBang);
+    const incomingNgayHetHan = cleanDate(normalized.ngayHetHanBang);
+    if (incomingNgayHetHan) {
+        if (!currentNgayHetHan) {
+            pushDiff("ngayHetHanBang", "Ngày hết hạn bằng", null, incomingNgayHetHan, "FILL_EMPTY");
+        } else if (currentNgayHetHan !== incomingNgayHetHan) {
+            pushDiff("ngayHetHanBang", "Ngày hết hạn bằng", currentNgayHetHan, incomingNgayHetHan, "VALUE_DIFF");
+        }
+    }
+
+    // 10. Đại diện SHCN
+    const currentDaiDien = cleanStr(don.daiDienSHTT);
+    const incomingDaiDien = cleanStr(normalized.daiDienSHTT);
+    if (incomingDaiDien) {
+        if (!currentDaiDien) {
+            pushDiff("daiDienSHTT", "Đại diện SHCN", null, incomingDaiDien, "FILL_EMPTY");
+        } else if (normalizeComparableText(currentDaiDien) !== normalizeComparableText(incomingDaiDien)) {
+            pushDiff("daiDienSHTT", "Đại diện SHCN", currentDaiDien, incomingDaiDien, "VALUE_DIFF");
+        }
+    }
+
+    // 11. Chủ đơn & địa chỉ trên đơn
+    const currentChuDon = cleanStr(chuDonRow?.tenChuDonTrenDon || snapshot?.tenKhachHang);
+    const incomingChuDon = cleanStr(
+        normalized.chuDon?.tenKhachHang ?? normalized.tenChuDonTrenDon ?? normalized.tenKhachHang
+    );
+    if (incomingChuDon) {
+        if (!currentChuDon) {
+            pushDiff("tenChuDonTrenDon", "Chủ đơn", null, incomingChuDon, "FILL_EMPTY");
+        } else if (normalizeCompanyName(currentChuDon) !== normalizeCompanyName(incomingChuDon)) {
+            pushDiff("tenChuDonTrenDon", "Chủ đơn", currentChuDon, incomingChuDon, "VALUE_DIFF");
+        }
+    }
+
+    const currentDiaChi = cleanStr(chuDonRow?.diaChiTrenDon || snapshot?.diaChiKhachHang);
+    const incomingDiaChi = cleanStr(
+        normalized.chuDon?.diaChi ?? normalized.diaChiTrenDon ?? normalized.diaChi
+    );
+    if (incomingDiaChi) {
+        if (!currentDiaChi) {
+            pushDiff("diaChiTrenDon", "Địa chỉ chủ đơn", null, incomingDiaChi, "FILL_EMPTY");
+        } else if (normalizeComparableText(currentDiaChi) !== normalizeComparableText(incomingDiaChi)) {
+            pushDiff("diaChiTrenDon", "Địa chỉ chủ đơn", currentDiaChi, incomingDiaChi, "VALUE_DIFF");
+        }
+    }
+
+    const valueDiffs = fieldDiffs.filter((d) => d.kind === "VALUE_DIFF");
+    const hasValueDiff = valueDiffs.length > 0;
+    const hasOnlyStatusProgressionDiff =
+        valueDiffs.length === 1 && valueDiffs[0].field === "trangThaiVuViec" && isValidStatusProgression;
+
+    return {
+        fieldDiffs,
+        hasValueDiff,
+        hasOnlyStatusProgressionDiff,
+    };
+};
+
+const RESOLUTION_CONTROL_PAYLOAD_KEYS = new Set([
+    "idKhachHang",
+    "createNewCustomerIfMissing",
+    "ignoreRefPrefixForCustomer",
+    "autoCreateGUQIfMissing",
+    "allowFillEmptyCrmFields",
+    "idGUQ",
+]);
 
 const evaluateItemMatch = async ({
     nguonDuLieu,
@@ -376,6 +739,7 @@ const evaluateItemMatch = async ({
     forcedMaDonDangKy = null,
     forcedIdGCN = null,
     context = null,
+    previewState = null,
     transaction = null,
 }) => {
     const soDon = cleanStr(raw.soDon ?? normalized.soDon);
@@ -386,17 +750,22 @@ const evaluateItemMatch = async ({
 
     const matchedDon = await findActiveDonMatch(
         { soDon, maHoSoTTHC, maDonDangKy: forcedMaDonDangKy },
-        transaction
+        transaction,
+        false,
+        context
     );
     const matchedGCN = await findActiveGCNMatch(
         { idGCN: forcedIdGCN, soBang, soDon },
-        transaction
+        transaction,
+        false,
+        context
     );
 
     const primaryForLock = nguonDuLieu === "CONG_BAO_B" ? (matchedGCN || matchedDon) : matchedDon;
-    const { snapshot, expectedUpdatedAt } = await buildCurrentDbSnapshot({
+    const { snapshot, expectedUpdatedAt, spdvRows, chuDonRow } = await buildCurrentDbSnapshot({
         don: matchedDon,
         gcn: matchedGCN,
+        context,
         transaction,
     });
 
@@ -410,6 +779,10 @@ const evaluateItemMatch = async ({
     }
 
     if (cleanStr(normalized.loaiThongBao) === "QUYET_DINH_CHAM_DUT") {
+        hasConflict = true;
+    }
+
+    if (normalized.canTraSoatTrangThai === true) {
         hasConflict = true;
     }
 
@@ -435,12 +808,12 @@ const evaluateItemMatch = async ({
         }
     }
 
-    // Kiểm tra lệch tên chủ đơn với danh mục khách hàng
+    // Kiểm tra lệch tên chủ đơn với danh mục khách hàng (so sánh chuẩn hóa để tránh cảnh báo giả viết tắt)
     const incomingChuDonTen = cleanStr(
         normalized.chuDon?.tenKhachHang ?? normalized.tenChuDonTrenDon ?? normalized.tenKhachHang
     );
     if (matchedDon?.idKhachHang && incomingChuDonTen && snapshot?.tenKhachHang) {
-        if (snapshot.tenKhachHang.trim().toLowerCase() !== incomingChuDonTen.toLowerCase()) {
+        if (normalizeCompanyName(snapshot.tenKhachHang) !== normalizeCompanyName(incomingChuDonTen)) {
             warnings.push(
                 `Tên chủ đơn trên tài liệu ("${incomingChuDonTen}") khác với danh mục khách hàng ("${snapshot.tenKhachHang}"). Thông tin khách hàng hiện có sẽ được giữ nguyên không ghi đè.`
             );
@@ -457,12 +830,15 @@ const evaluateItemMatch = async ({
         ngayNopDon: normalized.ngayNopDon || matchedDon?.ngayNopDon,
         isRelaxedIPACMode: true,
     });
+    const shouldReservePreviewCode =
+        !rowErrors.length && cleanStr(raw.hanhDongDuKien) !== "BO_QUA" && raw.selectedForApply !== false;
     const resolutionPreview = await buildResolutionPreview({
         nguonDuLieu,
         payload: normalized,
         matchedDon,
         guqNorm: guqNormPreview,
         context,
+        previewState: shouldReservePreviewCode ? previewState : null,
         transaction,
     });
     if (resolutionPreview.hasConflict) {
@@ -472,34 +848,86 @@ const evaluateItemMatch = async ({
         warnings.push(...resolutionPreview.warnings);
     }
 
-    let hanhDongDuKien = cleanStr(raw.hanhDongDuKien);
-    if (!hanhDongDuKien || !VALID_HANH_DONG.has(hanhDongDuKien)) {
-        if (nguonDuLieu === "CONG_BAO_A" || nguonDuLieu === "CONG_VAN") {
-            hanhDongDuKien = matchedDon ? "CAP_NHAT_BO_SUNG" : "CHUA_XAC_DINH";
-        } else if (nguonDuLieu === "CONG_BAO_B") {
-            hanhDongDuKien = matchedGCN || matchedDon ? "CAP_NHAT_BO_SUNG" : "CHUA_XAC_DINH";
-        } else {
-            hanhDongDuKien = matchedDon ? "CAP_NHAT_BO_SUNG" : "TAO_MOI";
-        }
-    }
+    // Field-level diff cho đơn đã tồn tại
+    const diffSummary = matchedDon
+        ? computeImp04FieldDiffs({
+              don: matchedDon,
+              gcn: matchedGCN,
+              snapshot,
+              spdvRows,
+              chuDonRow,
+              normalized,
+          })
+        : { fieldDiffs: [], hasValueDiff: false, hasOnlyStatusProgressionDiff: false };
 
+    const explicitHanhDong = cleanStr(raw.hanhDongDuKien);
+    const hasValidExplicitAction = Boolean(explicitHanhDong && VALID_HANH_DONG.has(explicitHanhDong));
+    let hanhDongDuKien = hasValidExplicitAction ? explicitHanhDong : null;
     let matchStatus = "CHUA_DOI_CHIEU";
-    if (hasHardError) {
-        matchStatus = "ROW_ERROR";
-    } else if (hasConflict) {
-        matchStatus = "MATCH_CONFLICT";
-    } else if (matchedDon || matchedGCN) {
-        matchStatus = "MATCH_EXACT";
-    } else if (hanhDongDuKien === "TAO_MOI") {
-        matchStatus = "MATCH_NEW";
-    }
+    let trangThaiDoiSoat = "CHO_DUYET";
+    let selectedForApply = true;
 
-    const trangThaiDoiSoat = hasHardError ? "LOI" : hasConflict ? "CAN_TRA_SOAT" : "CHO_DUYET";
-    const selectedForApply = hasHardError ? false : (raw.selectedForApply !== undefined ? parseBool(raw.selectedForApply, true) : true);
+    if (isImp04Source(nguonDuLieu) && matchedDon && !hasHardError) {
+        if (diffSummary.fieldDiffs.length === 0 && !normalized.canTraSoatTrangThai && !hasConflict) {
+            if (!hanhDongDuKien) hanhDongDuKien = "BO_QUA";
+            matchStatus = "MATCH_UNCHANGED";
+            trangThaiDoiSoat = "TU_CHOI";
+            selectedForApply = raw.selectedForApply !== undefined ? parseBool(raw.selectedForApply, false) : false;
+        } else {
+            if (!hanhDongDuKien) hanhDongDuKien = "CAP_NHAT_BO_SUNG";
+            if (diffSummary.hasOnlyStatusProgressionDiff) {
+                const statusDiff = diffSummary.fieldDiffs.find((d) => d.field === "trangThaiVuViec");
+                if (statusDiff) {
+                    warnings.push(
+                        `Trạng thái vụ việc cập nhật tiến độ từ "${formatTrangThaiVuViecLabel(statusDiff.currentValue)}" sang "${formatTrangThaiVuViecLabel(statusDiff.incomingValue)}".`
+                    );
+                }
+            } else if (diffSummary.hasValueDiff) {
+                const diffLabels = diffSummary.fieldDiffs
+                    .filter((d) => d.kind === "VALUE_DIFF")
+                    .map((d) => d.label)
+                    .join(", ");
+                warnings.push(`Có sai khác giá trị với dữ liệu hiện tại ở: ${diffLabels}.`);
+                hasConflict = true;
+            }
+
+            matchStatus = hasConflict ? "MATCH_CONFLICT" : "MATCH_EXACT";
+            trangThaiDoiSoat = hasConflict ? "CAN_TRA_SOAT" : "CHO_DUYET";
+            selectedForApply = raw.selectedForApply !== undefined ? parseBool(raw.selectedForApply, true) : true;
+        }
+    } else {
+        if (!hanhDongDuKien) {
+            if (nguonDuLieu === "CONG_BAO_A" || nguonDuLieu === "CONG_VAN") {
+                hanhDongDuKien = matchedDon ? "CAP_NHAT_BO_SUNG" : "CHUA_XAC_DINH";
+            } else if (nguonDuLieu === "CONG_BAO_B") {
+                hanhDongDuKien = matchedGCN || matchedDon ? "CAP_NHAT_BO_SUNG" : "CHUA_XAC_DINH";
+            } else {
+                hanhDongDuKien = matchedDon ? "CAP_NHAT_BO_SUNG" : "TAO_MOI";
+            }
+        }
+
+        if (hasHardError) {
+            matchStatus = "ROW_ERROR";
+        } else if (hasConflict) {
+            matchStatus = "MATCH_CONFLICT";
+        } else if (matchedDon || matchedGCN) {
+            matchStatus = "MATCH_EXACT";
+        } else if (hanhDongDuKien === "TAO_MOI") {
+            matchStatus = "MATCH_NEW";
+        }
+
+        trangThaiDoiSoat = hasHardError ? "LOI" : hasConflict ? "CAN_TRA_SOAT" : "CHO_DUYET";
+        selectedForApply = hasHardError
+            ? false
+            : raw.selectedForApply !== undefined
+            ? parseBool(raw.selectedForApply, true)
+            : true;
+    }
 
     const dedupedWarnings = [...new Set(warnings.filter(Boolean))];
     const snapshotWithPreview = {
         ...(snapshot || {}),
+        fieldDiffs: diffSummary.fieldDiffs,
         resolutionPreview,
     };
 
@@ -746,6 +1174,7 @@ export const createAutoFillBatch = async (req, res) => {
         );
 
         const resolutionContext = await buildBatchResolutionContext(itemsInput, { transaction: t });
+        const previewState = createApplyTxState();
         const itemsToCreate = [];
         for (let idx = 0; idx < itemsInput.length; idx++) {
             const raw = itemsInput[idx] && typeof itemsInput[idx] === "object" ? itemsInput[idx] : {};
@@ -761,6 +1190,7 @@ export const createAutoFillBatch = async (req, res) => {
                 normalized,
                 rowErrors,
                 context: resolutionContext,
+                previewState,
                 transaction: t,
             });
 
@@ -773,7 +1203,9 @@ export const createAutoFillBatch = async (req, res) => {
             });
         }
 
-        await AutoFillImportItem.bulkCreate(itemsToCreate, { transaction: t });
+        for (const chunk of chunkList(itemsToCreate, 500)) {
+            await AutoFillImportItem.bulkCreate(chunk, { transaction: t });
+        }
         await recomputeBatchStats(batch.id, { keepStatus: true, transaction: t });
         await writeAutoFillAuditLog({
             batchId: batch.id,
@@ -895,20 +1327,267 @@ const computePayloadDiffSummary = (oldObj = {}, newObj = {}) => {
     return changes;
 };
 
+const lockEditableBatchForReview = async (batchId, transaction) => {
+    const batch = await AutoFillImportBatch.findByPk(batchId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+    });
+    if (!batch) {
+        return { error: { status: 404, message: "Không tìm thấy lô nhập liệu này." } };
+    }
+    if (batch.snapshotLockedAt || LOCKED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
+        return {
+            error: {
+                status: 409,
+                message: `Lô đang bị khóa (${formatBatchStatusVi(batch.trangThaiBatch)}), cần mở hiệu chỉnh lại trước khi sửa dữ liệu.`,
+            },
+        };
+    }
+    return { batch };
+};
+
+const seedPreviewStateFromSiblingItems = async (batchId, excludedItemIds = [], transaction = null) => {
+    const where = { idBatch: batchId };
+    const cleanExcluded = [...new Set((excludedItemIds || []).map(cleanInt).filter(Boolean))];
+    if (cleanExcluded.length > 0) {
+        where.id = { [Op.notIn]: cleanExcluded };
+    }
+    const siblings = await AutoFillImportItem.findAll({
+        where,
+        attributes: [
+            "id",
+            "hanhDongDuKien",
+            "selectedForApply",
+            "trangThaiDoiSoat",
+            "matchStatus",
+            "currentDbSnapshotJson",
+        ],
+        raw: true,
+        transaction,
+    });
+    const previewState = createApplyTxState();
+    for (const s of siblings) {
+        if (
+            s.selectedForApply === false ||
+            s.selectedForApply === 0 ||
+            s.hanhDongDuKien === "BO_QUA" ||
+            s.trangThaiDoiSoat === "TU_CHOI" ||
+            s.matchStatus === "ROW_ERROR"
+        ) {
+            continue;
+        }
+        const snap =
+            typeof s.currentDbSnapshotJson === "string"
+                ? (() => {
+                      try {
+                          return JSON.parse(s.currentDbSnapshotJson);
+                      } catch {
+                          return null;
+                      }
+                  })()
+                : s.currentDbSnapshotJson;
+        const proposedCode = cleanStr(snap?.resolutionPreview?.proposedMaHoSoVuViec);
+        if (proposedCode) {
+            previewState.reservedCaseCodes.add(proposedCode.toUpperCase());
+        }
+    }
+    return previewState;
+};
+
+const buildNextNormalizedPayload = (currentPayload, incomingPayload, { mergePayload = false } = {}) => {
+    const base = currentPayload && typeof currentPayload === "object" ? currentPayload : {};
+    const nextPayload = mergePayload ? { ...base, ...incomingPayload } : { ...incomingPayload };
+    if (
+        Object.prototype.hasOwnProperty.call(incomingPayload, "idKhachHang") &&
+        incomingPayload.idKhachHang === null &&
+        nextPayload.chuDon &&
+        typeof nextPayload.chuDon === "object"
+    ) {
+        nextPayload.chuDon = { ...nextPayload.chuDon, idKhachHang: null };
+    }
+    return nextPayload;
+};
+
+const applyReviewPatchAndReevaluateItem = async ({
+    batch,
+    item,
+    patchInput = {},
+    req,
+    context = null,
+    previewState = null,
+    mergePayload = false,
+    defaultLyDoHieuChinh = undefined,
+    transaction,
+}) => {
+    if (item.trangThaiDoiSoat === "DA_AP_DUNG") {
+        return {
+            error: {
+                status: 400,
+                message: "Dòng dữ liệu này đã được cập nhật vào hệ thống, không thể sửa lại.",
+            },
+        };
+    }
+
+    const {
+        normalizedPayloadJson,
+        hanhDongDuKien,
+        trangThaiDoiSoat,
+        selectedForApply,
+        lyDoHieuChinh,
+        luuYTraSoat,
+        maDonDangKyMatched,
+        idGCNMatched,
+    } = patchInput || {};
+
+    if (hanhDongDuKien !== undefined && !VALID_HANH_DONG.has(hanhDongDuKien)) {
+        return { error: { status: 400, message: "Hướng xử lý được chọn không hợp lệ." } };
+    }
+    if (
+        trangThaiDoiSoat !== undefined &&
+        (!VALID_ITEM_STATUS.has(trangThaiDoiSoat) || trangThaiDoiSoat === "DA_AP_DUNG")
+    ) {
+        return { error: { status: 400, message: "Trạng thái rà soát được chọn không hợp lệ." } };
+    }
+
+    const fieldChanges = {};
+    let payloadEdited = false;
+    const effectiveReason = lyDoHieuChinh !== undefined ? lyDoHieuChinh : defaultLyDoHieuChinh;
+
+    if (normalizedPayloadJson !== undefined) {
+        if (
+            !normalizedPayloadJson ||
+            typeof normalizedPayloadJson !== "object" ||
+            Array.isArray(normalizedPayloadJson)
+        ) {
+            return { error: { status: 400, message: "Dữ liệu chỉnh sửa gửi lên không hợp lệ." } };
+        }
+        const nextPayload = buildNextNormalizedPayload(item.normalizedPayloadJson, normalizedPayloadJson, {
+            mergePayload,
+        });
+        const payloadDiff = computePayloadDiffSummary(item.normalizedPayloadJson || {}, nextPayload);
+        const changedKeys = Object.keys(payloadDiff);
+        if (changedKeys.length > 0) {
+            payloadEdited = true;
+            fieldChanges.normalizedPayloadJson = payloadDiff;
+            const role = String(req?.user?.role || "").toLowerCase().trim();
+            const hasExtractedDataChange = changedKeys.some((k) => !RESOLUTION_CONTROL_PAYLOAD_KEYS.has(k));
+            if (
+                hasExtractedDataChange &&
+                role === "staff" &&
+                !cleanStr(effectiveReason) &&
+                !cleanStr(item.lyDoHieuChinh)
+            ) {
+                return {
+                    error: {
+                        status: 400,
+                        message: "Vui lòng nhập lý do khi chỉnh sửa dữ liệu trích xuất.",
+                    },
+                };
+            }
+        }
+        item.normalizedPayloadJson = nextPayload;
+        if (Object.prototype.hasOwnProperty.call(nextPayload, "soDon")) item.soDon = cleanStr(nextPayload.soDon);
+        if (Object.prototype.hasOwnProperty.call(nextPayload, "soBang")) item.soBang = cleanStr(nextPayload.soBang);
+        if (Object.prototype.hasOwnProperty.call(nextPayload, "soCongVan")) {
+            item.soCongVan = cleanStr(nextPayload.soCongVan);
+        }
+        if (Object.prototype.hasOwnProperty.call(nextPayload, "maHoSoTTHC")) {
+            item.maHoSoTTHC = cleanStr(nextPayload.maHoSoTTHC);
+        }
+        if (Object.prototype.hasOwnProperty.call(nextPayload, "maThamChieuToKhai")) {
+            item.maThamChieuToKhai = cleanStr(nextPayload.maThamChieuToKhai);
+        }
+    }
+
+    if (effectiveReason !== undefined) {
+        fieldChanges.lyDoHieuChinh = { before: item.lyDoHieuChinh, after: cleanStr(effectiveReason) };
+        item.lyDoHieuChinh = cleanStr(effectiveReason);
+    }
+
+    if (selectedForApply !== undefined) {
+        const nextSel = parseBool(selectedForApply, true);
+        if (nextSel !== Boolean(item.selectedForApply)) {
+            fieldChanges.selectedForApply = { before: Boolean(item.selectedForApply), after: nextSel };
+        }
+        item.selectedForApply = nextSel;
+    }
+
+    if (hanhDongDuKien !== undefined) {
+        if (hanhDongDuKien !== item.hanhDongDuKien) {
+            fieldChanges.hanhDongDuKien = { before: item.hanhDongDuKien, after: hanhDongDuKien };
+        }
+        item.hanhDongDuKien = hanhDongDuKien;
+    }
+
+    if (maDonDangKyMatched !== undefined) item.maDonDangKyMatched = cleanStr(maDonDangKyMatched);
+    if (idGCNMatched !== undefined) item.idGCNMatched = cleanInt(idGCNMatched);
+
+    let reevaluated = false;
+    if (payloadEdited || maDonDangKyMatched !== undefined || idGCNMatched !== undefined) {
+        reevaluated = true;
+        const payloadObj = item.normalizedPayloadJson || {};
+        const actionForReEval =
+            payloadEdited && hanhDongDuKien === undefined && item.hanhDongDuKien === "BO_QUA"
+                ? undefined
+                : item.hanhDongDuKien;
+        const selectedForReEval =
+            payloadEdited && selectedForApply === undefined && item.hanhDongDuKien === "BO_QUA"
+                ? undefined
+                : item.selectedForApply;
+        const reEval = await evaluateItemMatch({
+            nguonDuLieu: batch.nguonDuLieu,
+            raw: {
+                hanhDongDuKien: actionForReEval,
+                selectedForApply: selectedForReEval,
+                luuYTraSoat: luuYTraSoat !== undefined ? luuYTraSoat : cleanStr(payloadObj.luuYTraSoat),
+            },
+            normalized: payloadObj,
+            rowErrors: [],
+            forcedMaDonDangKy: item.maDonDangKyMatched,
+            forcedIdGCN: item.idGCNMatched,
+            context,
+            previewState,
+            transaction,
+        });
+        item.maDonDangKyMatched = reEval.maDonDangKyMatched;
+        item.idGCNMatched = reEval.idGCNMatched;
+        item.matchStatus = reEval.matchStatus;
+        item.expectedUpdatedAt = reEval.expectedUpdatedAt;
+        item.currentDbSnapshotJson = reEval.currentDbSnapshotJson;
+        item.loiChiTiet = reEval.loiChiTiet;
+        if (hanhDongDuKien === undefined && actionForReEval === undefined) {
+            item.hanhDongDuKien = reEval.hanhDongDuKien;
+        }
+        if (selectedForApply === undefined && selectedForReEval === undefined) {
+            item.selectedForApply = reEval.selectedForApply;
+        }
+        if (trangThaiDoiSoat === undefined) {
+            item.trangThaiDoiSoat = reEval.trangThaiDoiSoat;
+        }
+        if (luuYTraSoat === undefined) {
+            item.luuYTraSoat = reEval.luuYTraSoat;
+        }
+    }
+
+    if (trangThaiDoiSoat !== undefined) {
+        if (trangThaiDoiSoat !== item.trangThaiDoiSoat) {
+            fieldChanges.trangThaiDoiSoat = { before: item.trangThaiDoiSoat, after: trangThaiDoiSoat };
+        }
+        item.trangThaiDoiSoat = trangThaiDoiSoat;
+    }
+    if (luuYTraSoat !== undefined) {
+        item.luuYTraSoat = cleanStr(luuYTraSoat);
+    }
+
+    await item.save({ transaction });
+    return { item, fieldChanges, payloadEdited, reevaluated };
+};
+
 export const reviewAutoFillItem = async (req, res) => {
     const t = await AutoFillImportItem.sequelize.transaction();
     try {
         const { id } = req.params;
-        const {
-            normalizedPayloadJson,
-            hanhDongDuKien,
-            trangThaiDoiSoat,
-            selectedForApply,
-            lyDoHieuChinh,
-            luuYTraSoat,
-            maDonDangKyMatched,
-            idGCNMatched,
-        } = req.body || {};
+        const patchInput = req.body || {};
 
         const item = await AutoFillImportItem.findByPk(id, { transaction: t });
         if (!item) {
@@ -916,129 +1595,36 @@ export const reviewAutoFillItem = async (req, res) => {
             return res.status(404).json({ message: "Không tìm thấy dòng dữ liệu này." });
         }
 
-        const batch = await AutoFillImportBatch.findByPk(item.idBatch, {
+        const lockRes = await lockEditableBatchForReview(item.idBatch, t);
+        if (lockRes.error) {
+            await t.rollback();
+            return res.status(lockRes.error.status).json({ message: lockRes.error.message });
+        }
+        const { batch } = lockRes;
+
+        const needsReEval =
+            patchInput.normalizedPayloadJson !== undefined ||
+            patchInput.maDonDangKyMatched !== undefined ||
+            patchInput.idGCNMatched !== undefined;
+        let previewState = null;
+        if (needsReEval) {
+            previewState = await seedPreviewStateFromSiblingItems(batch.id, [item.id], t);
+        }
+
+        const reviewRes = await applyReviewPatchAndReevaluateItem({
+            batch,
+            item,
+            patchInput,
+            req,
+            previewState,
+            mergePayload: false,
             transaction: t,
-            lock: t.LOCK.UPDATE,
         });
-        if (!batch) {
+        if (reviewRes.error) {
             await t.rollback();
-            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+            return res.status(reviewRes.error.status).json({ message: reviewRes.error.message });
         }
 
-        if (batch.snapshotLockedAt || LOCKED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
-            await t.rollback();
-            return res.status(409).json({
-                message: `Lô đang bị khóa (${formatBatchStatusVi(batch.trangThaiBatch)}), cần mở hiệu chỉnh lại trước khi sửa dữ liệu.`,
-            });
-        }
-
-        if (item.trangThaiDoiSoat === "DA_AP_DUNG") {
-            await t.rollback();
-            return res.status(400).json({ message: "Dòng dữ liệu này đã được cập nhật vào hệ thống, không thể sửa lại." });
-        }
-
-        const fieldChanges = {};
-        let payloadEdited = false;
-
-        if (normalizedPayloadJson !== undefined) {
-            if (!normalizedPayloadJson || typeof normalizedPayloadJson !== "object" || Array.isArray(normalizedPayloadJson)) {
-                await t.rollback();
-                return res.status(400).json({ message: "Dữ liệu chỉnh sửa gửi lên không hợp lệ." });
-            }
-            const payloadDiff = computePayloadDiffSummary(item.normalizedPayloadJson || {}, normalizedPayloadJson);
-            if (Object.keys(payloadDiff).length > 0) {
-                payloadEdited = true;
-                fieldChanges.normalizedPayloadJson = payloadDiff;
-                const role = String(req.user?.role || "").toLowerCase().trim();
-                if (role === "staff" && !cleanStr(lyDoHieuChinh) && !cleanStr(item.lyDoHieuChinh)) {
-                    await t.rollback();
-                    return res.status(400).json({
-                        message: "Vui lòng nhập lý do khi chỉnh sửa dữ liệu trích xuất.",
-                    });
-                }
-            }
-            item.normalizedPayloadJson = normalizedPayloadJson;
-            if (normalizedPayloadJson.soDon !== undefined) item.soDon = cleanStr(normalizedPayloadJson.soDon);
-            if (normalizedPayloadJson.soBang !== undefined) item.soBang = cleanStr(normalizedPayloadJson.soBang);
-            if (normalizedPayloadJson.soCongVan !== undefined) item.soCongVan = cleanStr(normalizedPayloadJson.soCongVan);
-            if (normalizedPayloadJson.maHoSoTTHC !== undefined) item.maHoSoTTHC = cleanStr(normalizedPayloadJson.maHoSoTTHC);
-            if (normalizedPayloadJson.maThamChieuToKhai !== undefined) {
-                item.maThamChieuToKhai = cleanStr(normalizedPayloadJson.maThamChieuToKhai);
-            }
-        }
-
-        if (lyDoHieuChinh !== undefined) {
-            fieldChanges.lyDoHieuChinh = { before: item.lyDoHieuChinh, after: cleanStr(lyDoHieuChinh) };
-            item.lyDoHieuChinh = cleanStr(lyDoHieuChinh);
-        }
-
-        if (selectedForApply !== undefined) {
-            const nextSel = parseBool(selectedForApply, true);
-            if (nextSel !== Boolean(item.selectedForApply)) {
-                fieldChanges.selectedForApply = { before: Boolean(item.selectedForApply), after: nextSel };
-            }
-            item.selectedForApply = nextSel;
-        }
-
-        if (hanhDongDuKien !== undefined) {
-            if (!VALID_HANH_DONG.has(hanhDongDuKien)) {
-                await t.rollback();
-                return res.status(400).json({ message: "Hướng xử lý được chọn không hợp lệ." });
-            }
-            if (hanhDongDuKien !== item.hanhDongDuKien) {
-                fieldChanges.hanhDongDuKien = { before: item.hanhDongDuKien, after: hanhDongDuKien };
-            }
-            item.hanhDongDuKien = hanhDongDuKien;
-        }
-
-        if (maDonDangKyMatched !== undefined) item.maDonDangKyMatched = cleanStr(maDonDangKyMatched);
-        if (idGCNMatched !== undefined) item.idGCNMatched = cleanInt(idGCNMatched);
-
-        // Nếu payload hoặc matched target thay đổi, re-evaluate lại matchStatus, resolutionPreview & snapshot DB
-        if (payloadEdited || maDonDangKyMatched !== undefined || idGCNMatched !== undefined) {
-            const payloadObj = item.normalizedPayloadJson || {};
-            const reEval = await evaluateItemMatch({
-                nguonDuLieu: batch.nguonDuLieu,
-                raw: {
-                    hanhDongDuKien: item.hanhDongDuKien,
-                    selectedForApply: item.selectedForApply,
-                    luuYTraSoat: luuYTraSoat !== undefined ? luuYTraSoat : cleanStr(payloadObj.luuYTraSoat),
-                },
-                normalized: payloadObj,
-                rowErrors: [],
-                forcedMaDonDangKy: item.maDonDangKyMatched,
-                forcedIdGCN: item.idGCNMatched,
-                transaction: t,
-            });
-            item.maDonDangKyMatched = reEval.maDonDangKyMatched;
-            item.idGCNMatched = reEval.idGCNMatched;
-            item.matchStatus = reEval.matchStatus;
-            item.expectedUpdatedAt = reEval.expectedUpdatedAt;
-            item.currentDbSnapshotJson = reEval.currentDbSnapshotJson;
-            item.loiChiTiet = reEval.loiChiTiet;
-            if (trangThaiDoiSoat === undefined) {
-                item.trangThaiDoiSoat = reEval.trangThaiDoiSoat;
-            }
-            if (luuYTraSoat === undefined) {
-                item.luuYTraSoat = reEval.luuYTraSoat;
-            }
-        }
-
-        if (trangThaiDoiSoat !== undefined) {
-            if (!VALID_ITEM_STATUS.has(trangThaiDoiSoat) || trangThaiDoiSoat === "DA_AP_DUNG") {
-                await t.rollback();
-                return res.status(400).json({ message: "Trạng thái rà soát được chọn không hợp lệ." });
-            }
-            if (trangThaiDoiSoat !== item.trangThaiDoiSoat) {
-                fieldChanges.trangThaiDoiSoat = { before: item.trangThaiDoiSoat, after: trangThaiDoiSoat };
-            }
-            item.trangThaiDoiSoat = trangThaiDoiSoat;
-        }
-        if (luuYTraSoat !== undefined) {
-            item.luuYTraSoat = cleanStr(luuYTraSoat);
-        }
-
-        await item.save({ transaction: t });
         await recomputeBatchStats(item.idBatch, { keepStatus: true, transaction: t });
 
         await writeAutoFillAuditLog({
@@ -1050,7 +1636,8 @@ export const reviewAutoFillItem = async (req, res) => {
                 itemId: item.id,
                 dongSo: item.dongSo,
                 soDon: item.soDon,
-                changes: fieldChanges,
+                reevaluated: reviewRes.reevaluated,
+                changes: reviewRes.fieldChanges,
             },
             transaction: t,
         });
@@ -1061,6 +1648,323 @@ export const reviewAutoFillItem = async (req, res) => {
     } catch (error) {
         if (t && !t.finished) await t.rollback();
         const safeErr = resolveSafeErrorResponse(error, "reviewAutoFillItem");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const bulkReviewAutoFillItems = async (req, res) => {
+    const t = await AutoFillImportBatch.sequelize.transaction();
+    try {
+        const { id } = req.params;
+        const { items: rawItems, filter, updates } = req.body || {};
+
+        const lockRes = await lockEditableBatchForReview(id, t);
+        if (lockRes.error) {
+            await t.rollback();
+            return res.status(lockRes.error.status).json({ message: lockRes.error.message });
+        }
+        const { batch } = lockRes;
+
+        const validateBasicFields = (patch = {}) => {
+            if (patch.hanhDongDuKien !== undefined && !VALID_HANH_DONG.has(patch.hanhDongDuKien)) {
+                return "Hướng xử lý được chọn không hợp lệ.";
+            }
+            if (
+                patch.trangThaiDoiSoat !== undefined &&
+                (!VALID_ITEM_STATUS.has(patch.trangThaiDoiSoat) || patch.trangThaiDoiSoat === "DA_AP_DUNG")
+            ) {
+                return "Trạng thái rà soát được chọn không hợp lệ.";
+            }
+            if (
+                patch.normalizedPayloadJson !== undefined &&
+                (!patch.normalizedPayloadJson ||
+                    typeof patch.normalizedPayloadJson !== "object" ||
+                    Array.isArray(patch.normalizedPayloadJson))
+            ) {
+                return "Dữ liệu chỉnh sửa gửi lên không hợp lệ.";
+            }
+            return null;
+        };
+
+        let updatedCount = 0;
+        let reevaluatedCount = 0;
+        let updatedItems = [];
+        let auditDetail = {};
+
+        if (Array.isArray(rawItems) && rawItems.length > 0) {
+            const ids = [...new Set(rawItems.map((x) => cleanInt(x?.id)).filter(Boolean))];
+            if (ids.length === 0) {
+                await t.rollback();
+                return res.status(400).json({ message: "Danh sách dòng cần cập nhật không hợp lệ." });
+            }
+
+            for (const entry of rawItems) {
+                const errMsg = validateBasicFields(entry || {});
+                if (errMsg) {
+                    await t.rollback();
+                    return res.status(400).json({ message: errMsg });
+                }
+            }
+
+            const dbItems = await AutoFillImportItem.findAll({
+                where: { idBatch: batch.id, id: { [Op.in]: ids } },
+                order: [["dongSo", "ASC"], ["id", "ASC"]],
+                transaction: t,
+            });
+            const entryById = new Map();
+            for (const entry of rawItems) {
+                const itemId = cleanInt(entry?.id);
+                if (itemId) entryById.set(itemId, entry);
+            }
+
+            const editableItems = dbItems.filter((row) => row.trangThaiDoiSoat !== "DA_AP_DUNG");
+            const needsReEval = rawItems.some(
+                (entry) =>
+                    entry?.normalizedPayloadJson !== undefined ||
+                    entry?.maDonDangKyMatched !== undefined ||
+                    entry?.idGCNMatched !== undefined
+            );
+
+            let resolutionContext = null;
+            let previewState = null;
+            if (needsReEval && editableItems.length > 0) {
+                const preloadItems = editableItems.map((row) => {
+                    const entry = entryById.get(Number(row.id)) || {};
+                    const nextPayload =
+                        entry.normalizedPayloadJson !== undefined
+                            ? buildNextNormalizedPayload(row.normalizedPayloadJson, entry.normalizedPayloadJson, {
+                                  mergePayload: true,
+                              })
+                            : row.normalizedPayloadJson || {};
+                    return {
+                        soDon: nextPayload.soDon ?? row.soDon,
+                        soBang: nextPayload.soBang ?? row.soBang,
+                        maHoSoTTHC: nextPayload.maHoSoTTHC ?? row.maHoSoTTHC,
+                        maDonDangKyMatched:
+                            entry.maDonDangKyMatched !== undefined ? entry.maDonDangKyMatched : row.maDonDangKyMatched,
+                        idGCNMatched: entry.idGCNMatched !== undefined ? entry.idGCNMatched : row.idGCNMatched,
+                        normalizedPayloadJson: nextPayload,
+                    };
+                });
+                resolutionContext = await buildBatchResolutionContext(preloadItems, { transaction: t });
+                previewState = await seedPreviewStateFromSiblingItems(
+                    batch.id,
+                    editableItems.map((r) => r.id),
+                    t
+                );
+            }
+
+            const updatedIds = [];
+            const sampleChanges = [];
+            for (const row of editableItems) {
+                const entry = entryById.get(Number(row.id));
+                if (!entry) continue;
+
+                const reviewRes = await applyReviewPatchAndReevaluateItem({
+                    batch,
+                    item: row,
+                    patchInput: entry,
+                    req,
+                    context: resolutionContext,
+                    previewState,
+                    mergePayload: true,
+                    transaction: t,
+                });
+                if (reviewRes.error) {
+                    await t.rollback();
+                    return res.status(reviewRes.error.status).json({ message: reviewRes.error.message });
+                }
+                updatedCount += 1;
+                if (reviewRes.reevaluated) reevaluatedCount += 1;
+                updatedIds.push(row.id);
+                updatedItems.push(reviewRes.item);
+                if (sampleChanges.length < 20) {
+                    sampleChanges.push({
+                        itemId: row.id,
+                        dongSo: row.dongSo,
+                        soDon: row.soDon,
+                        reevaluated: reviewRes.reevaluated,
+                        changes: reviewRes.fieldChanges,
+                    });
+                }
+            }
+
+            auditDetail = {
+                mode: "ITEMS_LIST",
+                requestedCount: rawItems.length,
+                updatedCount,
+                reevaluatedCount,
+                sampleIds: updatedIds.slice(0, 50),
+                sampleChanges,
+            };
+        } else if (filter && typeof filter === "object" && updates && typeof updates === "object") {
+            const errMsg = validateBasicFields(updates);
+            if (errMsg) {
+                await t.rollback();
+                return res.status(400).json({ message: errMsg });
+            }
+
+            const where = {
+                idBatch: batch.id,
+                trangThaiDoiSoat: { [Op.ne]: "DA_AP_DUNG" },
+            };
+            if (Array.isArray(filter.ids) && filter.ids.length > 0) {
+                const cleanIds = filter.ids.map(cleanInt).filter(Boolean);
+                if (cleanIds.length > 0) where.id = { [Op.in]: cleanIds };
+            }
+            if (cleanStr(filter.matchStatus)) {
+                where.matchStatus = cleanStr(filter.matchStatus).toUpperCase();
+            }
+            if (cleanStr(filter.trangThaiDoiSoat)) {
+                const requestedStatus = cleanStr(filter.trangThaiDoiSoat).toUpperCase();
+                if (requestedStatus !== "DA_AP_DUNG") {
+                    where.trangThaiDoiSoat = requestedStatus;
+                }
+            }
+            if (cleanStr(filter.hanhDongDuKien)) {
+                where.hanhDongDuKien = cleanStr(filter.hanhDongDuKien).toUpperCase();
+            }
+
+            const needsReEval =
+                updates.normalizedPayloadJson !== undefined ||
+                updates.maDonDangKyMatched !== undefined ||
+                updates.idGCNMatched !== undefined;
+
+            if (needsReEval) {
+                const matchedRows = await AutoFillImportItem.findAll({
+                    where,
+                    order: [["dongSo", "ASC"], ["id", "ASC"]],
+                    transaction: t,
+                });
+                const preloadItems = matchedRows.map((row) => {
+                    const nextPayload =
+                        updates.normalizedPayloadJson !== undefined
+                            ? buildNextNormalizedPayload(row.normalizedPayloadJson, updates.normalizedPayloadJson, {
+                                  mergePayload: true,
+                              })
+                            : row.normalizedPayloadJson || {};
+                    return {
+                        soDon: nextPayload.soDon ?? row.soDon,
+                        soBang: nextPayload.soBang ?? row.soBang,
+                        maHoSoTTHC: nextPayload.maHoSoTTHC ?? row.maHoSoTTHC,
+                        maDonDangKyMatched:
+                            updates.maDonDangKyMatched !== undefined
+                                ? updates.maDonDangKyMatched
+                                : row.maDonDangKyMatched,
+                        idGCNMatched:
+                            updates.idGCNMatched !== undefined ? updates.idGCNMatched : row.idGCNMatched,
+                        normalizedPayloadJson: nextPayload,
+                    };
+                });
+
+                const resolutionContext =
+                    matchedRows.length > 0
+                        ? await buildBatchResolutionContext(preloadItems, { transaction: t })
+                        : null;
+                const previewState =
+                    matchedRows.length > 0
+                        ? await seedPreviewStateFromSiblingItems(
+                              batch.id,
+                              matchedRows.map((r) => r.id),
+                              t
+                          )
+                        : null;
+
+                const sampleIds = [];
+                for (const row of matchedRows) {
+                    const reviewRes = await applyReviewPatchAndReevaluateItem({
+                        batch,
+                        item: row,
+                        patchInput: updates,
+                        req,
+                        context: resolutionContext,
+                        previewState,
+                        mergePayload: true,
+                        transaction: t,
+                    });
+                    if (reviewRes.error) {
+                        await t.rollback();
+                        return res.status(reviewRes.error.status).json({ message: reviewRes.error.message });
+                    }
+                    updatedCount += 1;
+                    if (reviewRes.reevaluated) reevaluatedCount += 1;
+                    sampleIds.push(row.id);
+                    updatedItems.push(reviewRes.item);
+                }
+
+                auditDetail = {
+                    mode: "FILTER_UPDATES",
+                    filter,
+                    updates,
+                    updatedCount,
+                    reevaluatedCount,
+                    sampleIds: sampleIds.slice(0, 50),
+                };
+            } else {
+                const patch = {};
+                if (updates.selectedForApply !== undefined) {
+                    patch.selectedForApply = parseBool(updates.selectedForApply, true);
+                }
+                if (updates.hanhDongDuKien !== undefined) {
+                    patch.hanhDongDuKien = updates.hanhDongDuKien;
+                }
+                if (updates.trangThaiDoiSoat !== undefined) {
+                    patch.trangThaiDoiSoat = updates.trangThaiDoiSoat;
+                }
+                if (updates.lyDoHieuChinh !== undefined) {
+                    patch.lyDoHieuChinh = cleanStr(updates.lyDoHieuChinh);
+                }
+                if (updates.luuYTraSoat !== undefined) {
+                    patch.luuYTraSoat = cleanStr(updates.luuYTraSoat);
+                }
+
+                if (Object.keys(patch).length === 0) {
+                    await t.rollback();
+                    return res.status(400).json({ message: "Chưa cung cấp trường nào để cập nhật hàng loạt." });
+                }
+
+                const [affected] = await AutoFillImportItem.update(patch, {
+                    where,
+                    transaction: t,
+                });
+                updatedCount = Number(affected || 0);
+                auditDetail = {
+                    mode: "FILTER_UPDATES",
+                    filter,
+                    updates: patch,
+                    updatedCount,
+                    reevaluatedCount: 0,
+                };
+            }
+        } else {
+            await t.rollback();
+            return res.status(400).json({
+                message: "Vui lòng truyền danh sách `items` hoặc cặp `filter` + `updates` để cập nhật hàng loạt.",
+            });
+        }
+
+        await recomputeBatchStats(batch.id, { keepStatus: true, transaction: t });
+        await writeAutoFillAuditLog({
+            batchId: batch.id,
+            revision: batch.revision || 1,
+            action: "BULK_ITEM_REVIEWED",
+            req,
+            detailJson: auditDetail,
+            transaction: t,
+        });
+
+        await t.commit();
+        const refreshedBatch = await AutoFillImportBatch.findByPk(batch.id);
+        return res.status(200).json({
+            message: `Đã cập nhật hàng loạt ${updatedCount} dòng dữ liệu.`,
+            updatedCount,
+            reevaluatedCount,
+            ...(updatedItems.length > 0 ? { items: updatedItems } : {}),
+            batch: formatBatchResponse(refreshedBatch),
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "bulkReviewAutoFillItems");
         return res.status(safeErr.status).json({ message: safeErr.message });
     }
 };
@@ -1122,24 +2026,36 @@ export const submitAutoFillBatch = async (req, res) => {
             });
         }
 
-        // Refresh nhẹ expectedUpdatedAt & snapshot DB tại thời điểm khóa snapshot
+        // Refresh nhẹ expectedUpdatedAt & snapshot DB tại thời điểm khóa snapshot (dùng context preload tránh N+1)
         const submitContext = await buildBatchResolutionContext(selectedItems, { transaction: t });
+        const submitPreviewState = createApplyTxState();
         for (const item of selectedItems) {
             const matchedDon = item.maDonDangKyMatched
-                ? await findActiveDonMatch({ maDonDangKy: item.maDonDangKyMatched }, t)
-                : await findActiveDonMatch({ soDon: item.soDon, maHoSoTTHC: item.maHoSoTTHC }, t);
+                ? await findActiveDonMatch({ maDonDangKy: item.maDonDangKyMatched }, t, false, submitContext)
+                : await findActiveDonMatch({ soDon: item.soDon, maHoSoTTHC: item.maHoSoTTHC }, t, false, submitContext);
             const matchedGCN = item.idGCNMatched
-                ? await findActiveGCNMatch({ idGCN: item.idGCNMatched }, t)
-                : await findActiveGCNMatch({ soBang: item.soBang, soDon: item.soDon }, t);
-            const { snapshot, expectedUpdatedAt } = await buildCurrentDbSnapshot({
+                ? await findActiveGCNMatch({ idGCN: item.idGCNMatched }, t, false, submitContext)
+                : await findActiveGCNMatch({ soBang: item.soBang, soDon: item.soDon }, t, false, submitContext);
+            const { snapshot, expectedUpdatedAt, spdvRows, chuDonRow } = await buildCurrentDbSnapshot({
                 don: matchedDon,
                 gcn: matchedGCN,
+                context: submitContext,
                 transaction: t,
             });
             const payload =
                 item.normalizedPayloadJson && typeof item.normalizedPayloadJson === "object"
                     ? item.normalizedPayloadJson
                     : {};
+            const diffSummary = matchedDon
+                ? computeImp04FieldDiffs({
+                      don: matchedDon,
+                      gcn: matchedGCN,
+                      snapshot,
+                      spdvRows,
+                      chuDonRow,
+                      normalized: payload,
+                  })
+                : { fieldDiffs: [] };
             const guqNormSubmit = normalizeGUQFields({
                 giayUyQuyenGoc: payload.giayUyQuyenGoc,
                 maUyQuyen: payload.maUyQuyen,
@@ -1155,6 +2071,7 @@ export const submitAutoFillBatch = async (req, res) => {
                 matchedDon,
                 guqNorm: guqNormSubmit,
                 context: submitContext,
+                previewState: submitPreviewState,
                 transaction: t,
             });
             await item.update(
@@ -1166,6 +2083,7 @@ export const submitAutoFillBatch = async (req, res) => {
                         : (matchedDon?.updatedAt || expectedUpdatedAt),
                     currentDbSnapshotJson: {
                         ...(snapshot || {}),
+                        fieldDiffs: diffSummary.fieldDiffs,
                         resolutionPreview,
                     },
                 },
@@ -1418,11 +2336,330 @@ const validateOptionalRefIds = async ({ idDoiTac, idGUQ, maNhanHieu, idDaiDienSH
     }
 };
 
-export const applyAutoFillBatch = async (req, res) => {
+const pickTrangThaiVuViecForImp04 = (currentVal, incomingVal, overrideMode = false) => {
+    const cur = cleanStr(currentVal);
+    const inc = cleanStr(incomingVal);
+    if (!inc) return cur;
+    if (overrideMode) return inc;
+    if (!cur) return inc;
+    if (cur === "1" && TERMINAL_TRANG_THAI_VU_VIEC.has(inc)) return inc;
+    return cur;
+};
+
+const pickTrangThaiDonForImp04 = (currentVal, incomingVal, nextTTVV, prevTTVV, overrideMode = false) => {
+    const cur = cleanStr(currentVal);
+    const inc = cleanStr(incomingVal);
+    if (!inc) return cur;
+    if (overrideMode) return inc;
+    if (!cur) return inc;
+    if (prevTTVV === "1" && nextTTVV && TERMINAL_TRANG_THAI_VU_VIEC.has(nextTTVV) && nextTTVV !== prevTTVV) {
+        return inc;
+    }
+    return cur;
+};
+
+const resolveImp04GCNDates = ({ ngayNopDon, ngayHetHanBang, hanGiaHan }) => {
+    const base = resolveGCNDatesForSave({ ngayNopDon, ngayHetHanBang, hanGiaHan });
+    if (hasVal(ngayHetHanBang) && !hasVal(hanGiaHan) && dayjs(ngayHetHanBang).isValid()) {
+        return {
+            ngayHetHanBang: base.ngayHetHanBang,
+            hanGiaHan: dayjs(ngayHetHanBang).subtract(6, "month").format("YYYY-MM-DD"),
+        };
+    }
+    return base;
+};
+
+const resolveImp04TinhTrangPhapLy = (payload = {}, { isCreate = false } = {}) => {
+    const explicit = cleanStr(payload.tinhTrangPhapLy);
+    if (explicit) return explicit.toUpperCase();
+    const rawNguon = String(payload.trangThaiNguon || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/Đ/g, "D")
+        .trim()
+        .toLowerCase();
+    if (rawNguon === "het han" || rawNguon === "hết hạn") {
+        return "HET_HIEU_LUC";
+    }
+    return isCreate ? "CON_HIEU_LUC" : null;
+};
+
+/**
+ * Đồng bộ tạo mới / cập nhật GCN_NH khi đơn IMP-04 có soBang hợp lệ.
+ * Không tạo GCN_NH nếu soBang rỗng (ví dụ đơn Madrid chưa có số bằng VN).
+ */
+const syncGCNForImp04Don = async ({ batch, don, existingGcn = null, item, payload = {}, overrideMode = false, actor = "SYSTEM", transaction = null }) => {
+    const effectiveSoBang = cleanStr(item?.soBang || payload.soBang || don?.soBang);
+    if (!effectiveSoBang) return { gcn: existingGcn || null, action: null };
+
+    let targetGcn = existingGcn;
+    if (!targetGcn) {
+        targetGcn = await findActiveGCNMatch(
+            { idGCN: don.idGCN_NH, soBang: effectiveSoBang, soDon: don.soDon },
+            transaction,
+            true
+        );
+    }
+
+    const incomingNgayCapBang = cleanDate(payload.ngayCapBang ?? don.ngayCapBang);
+    const incomingNgayHetHan = cleanDate(payload.ngayHetHanBang ?? don.ngayHetHanBang);
+    const incomingNgayNopDon = cleanDate(payload.ngayNopDon ?? don.ngayNopDon);
+
+    if (!targetGcn) {
+        const inherited = await buildGCNInheritedPayloadFromDon(don, { transaction });
+        const resolvedDates = resolveImp04GCNDates({
+            ngayNopDon: incomingNgayNopDon,
+            ngayHetHanBang: incomingNgayHetHan,
+            hanGiaHan: cleanDate(payload.hanGiaHan),
+        });
+        const tinhTrangPhapLy = resolveImp04TinhTrangPhapLy(payload, { isCreate: true });
+        const newGCN = await GCN_NH.create(
+            {
+                ...inherited,
+                soBang: effectiveSoBang,
+                maDonDangKy: don.maDonDangKy,
+                soDon: cleanStr(item?.soDon || payload.soDon || don.soDon),
+                maHoSo: don.maHoSo || don.maHoSoVuViec || null,
+                idKhachHang: don.idKhachHang || null,
+                idDoiTac: don.idDoiTac || null,
+                idGUQ: don.idGUQ || null,
+                maNhanHieu: don.maNhanHieu || null,
+                maQuocGia: batch?.maQuocGia || "VN",
+                ngayNopDon: incomingNgayNopDon,
+                ngayCapBang: incomingNgayCapBang,
+                ngayHetHanBang: resolvedDates.ngayHetHanBang,
+                hanGiaHan: resolvedDates.hanGiaHan,
+                tinhTrangPhapLy,
+                quyetDinhSo: cleanStr(payload.quyetDinhSo ?? don.quyetDinhSo),
+                soCongBao: cleanStr(payload.soCongBao),
+                ngayCongBo: cleanDate(payload.ngayCongBo),
+                ngayQuyetDinhCapBang: cleanDate(payload.ngayQuyetDinhCapBang),
+                isAutoImport: true,
+                maNhanSuCapNhap: actor,
+            },
+            { transaction }
+        );
+        if (!don.idGCN_NH || overrideMode) {
+            await don.update(
+                {
+                    idGCN_NH: newGCN.id,
+                    soBang: don.soBang || effectiveSoBang,
+                    ngayCapBang: don.ngayCapBang || incomingNgayCapBang,
+                    ngayHetHanBang: don.ngayHetHanBang || resolvedDates.ngayHetHanBang,
+                },
+                { transaction }
+            );
+        }
+        await AuditLog.create(
+            {
+                tableName: "GCN_NH",
+                recordId: String(newGCN.id),
+                action: "CREATE",
+                oldData: null,
+                newData: newGCN.toJSON(),
+                changedBy: actor,
+            },
+            { transaction }
+        );
+        return { gcn: newGCN, action: "CREATED" };
+    }
+
+    const beforeGcn = targetGcn.toJSON();
+    const resolvedDates = resolveImp04GCNDates({
+        ngayNopDon: incomingNgayNopDon || targetGcn.ngayNopDon,
+        ngayHetHanBang: incomingNgayHetHan || targetGcn.ngayHetHanBang,
+        hanGiaHan: cleanDate(payload.hanGiaHan) || (hasVal(incomingNgayHetHan) ? null : targetGcn.hanGiaHan),
+    });
+    const incomingTinhTrang = resolveImp04TinhTrangPhapLy(payload, { isCreate: false });
+    const gcnPatch = {
+        soBang: pickApplyValue(targetGcn.soBang, effectiveSoBang, overrideMode),
+        maDonDangKy: targetGcn.maDonDangKy || don.maDonDangKy,
+        soDon: pickApplyValue(targetGcn.soDon, cleanStr(item?.soDon || payload.soDon || don.soDon), overrideMode),
+        maHoSo: targetGcn.maHoSo || don.maHoSo || don.maHoSoVuViec || null,
+        idKhachHang: targetGcn.idKhachHang || don.idKhachHang || null,
+        maNhanHieu: targetGcn.maNhanHieu || don.maNhanHieu || null,
+        ngayNopDon: pickApplyValue(targetGcn.ngayNopDon, incomingNgayNopDon, overrideMode),
+        ngayCapBang: pickApplyValue(targetGcn.ngayCapBang, incomingNgayCapBang, overrideMode),
+        ngayHetHanBang: pickApplyValue(targetGcn.ngayHetHanBang, incomingNgayHetHan || resolvedDates.ngayHetHanBang, overrideMode),
+        hanGiaHan: pickApplyValue(targetGcn.hanGiaHan, resolvedDates.hanGiaHan, overrideMode),
+        kenhNopDon: pickApplyValue(targetGcn.kenhNopDon, cleanStr(payload.kenhNopDon), overrideMode),
+        soDangKyQuocTe: pickApplyValue(targetGcn.soDangKyQuocTe, cleanStr(payload.soDangKyQuocTe), overrideMode),
+    };
+    if (incomingTinhTrang) {
+        gcnPatch.tinhTrangPhapLy =
+            overrideMode || incomingTinhTrang === "HET_HIEU_LUC" || !hasVal(targetGcn.tinhTrangPhapLy)
+                ? incomingTinhTrang
+                : targetGcn.tinhTrangPhapLy;
+    }
+
+    const gcnDiff = buildDiffObject(beforeGcn, { ...beforeGcn, ...gcnPatch });
+    if (Object.keys(gcnDiff).length > 0) {
+        gcnPatch.maNhanSuCapNhap = actor;
+        await targetGcn.update(gcnPatch, { transaction });
+        await AuditLog.create(
+            {
+                tableName: "GCN_NH",
+                recordId: String(targetGcn.id),
+                action: "UPDATE",
+                oldData: beforeGcn,
+                newData: targetGcn.toJSON(),
+                changedBy: actor,
+            },
+            { transaction }
+        );
+    }
+
+    if (!don.idGCN_NH) {
+        await don.update({ idGCN_NH: targetGcn.id }, { transaction });
+    }
+    return { gcn: targetGcn, action: Object.keys(gcnDiff).length > 0 ? "UPDATED" : "LINKED" };
+};
+
+export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
     const { id } = req.params;
     const { itemIds } = req.body || {};
+    const downloadBatchImagesFn = deps.downloadBatchImagesFn || downloadBatchBrandImages;
+    const cleanupFilesFn = deps.cleanupFilesFn || cleanupSavedBrandImageFiles;
 
     let batchSnapshotForLog = { id: Number(id), revision: 1 };
+    let savedFilePaths = new Set();
+    let downloadedImageMap = new Map();
+    let failedImageMap = new Map();
+    let imageDownloadSummary = {
+        totalRequested: 0,
+        downloaded: 0,
+        skippedExisting: 0,
+        failed: 0,
+        failedItems: [],
+    };
+
+    const cleanupImages = () => {
+        if (savedFilePaths && savedFilePaths.size > 0) {
+            cleanupFilesFn(savedFilePaths);
+            savedFilePaths = new Set();
+        }
+    };
+
+    // 0. Pre-check không khóa DB + tải ảnh mẫu nhãn TRƯỚC KHI mở transaction
+    try {
+        const preBatch = await AutoFillImportBatch.findByPk(id);
+        if (!preBatch) {
+            return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        batchSnapshotForLog = { id: preBatch.id, revision: preBatch.revision || 1 };
+
+        if (FINALIZED_BATCH_STATUSES.has(preBatch.trangThaiBatch)) {
+            return res.status(409).json({
+                message: "Lô này đã được cập nhật vào hệ thống trước đó.",
+                commitCode: preBatch.commitCode || null,
+            });
+        }
+        if (preBatch.trangThaiBatch === "BI_TU_CHOI") {
+            return res.status(409).json({
+                message: "Lô đang bị từ chối, vui lòng mở hiệu chỉnh và trình phê duyệt lại trước khi cập nhật.",
+            });
+        }
+
+        const preActorRole = String(req.user?.role || "").trim().toLowerCase();
+        const preIsManagerOrAbove = ["admin", "ceo", "manager"].includes(preActorRole);
+        const preAllowStaffSelfApprove = process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true";
+        const preIsSelfApproved = Boolean(
+            preBatch.maNhanSuTrinh && req.user?.maNhanSu && preBatch.maNhanSuTrinh === req.user.maNhanSu
+        );
+        if (preIsSelfApproved && !(preIsManagerOrAbove || preAllowStaffSelfApprove)) {
+            return res.status(403).json({
+                message:
+                    "Tài khoản nhân viên chưa được tự phê duyệt lô do chính mình trình. Vui lòng chờ Quản lý hoặc Ban giám đốc phê duyệt.",
+            });
+        }
+
+        if (isImp04Source(preBatch.nguonDuLieu)) {
+            const preWhere = { idBatch: preBatch.id };
+            if (preBatch.trangThaiBatch === "CHO_PHE_DUYET") {
+                preWhere.selectedForApply = true;
+                preWhere.trangThaiDoiSoat = { [Op.notIn]: ["TU_CHOI", "DA_AP_DUNG"] };
+            } else {
+                preWhere.trangThaiDoiSoat = "DA_DUYET";
+            }
+            if (Array.isArray(itemIds) && itemIds.length > 0) {
+                preWhere.id = { [Op.in]: itemIds.map(Number).filter(Boolean) };
+            }
+
+            const preItems = await AutoFillImportItem.findAll({
+                where: preWhere,
+                order: [["dongSo", "ASC"], ["id", "ASC"]],
+                raw: true,
+            });
+
+            const activePreItems = preItems.filter(
+                (i) =>
+                    i.hanhDongDuKien !== "BO_QUA" &&
+                    i.hanhDongDuKien !== "CHUA_XAC_DINH" &&
+                    i.trangThaiDoiSoat !== "LOI" &&
+                    i.matchStatus !== "ROW_ERROR"
+            );
+
+            const preContext = await buildBatchResolutionContext(activePreItems);
+            const downloadTasks = [];
+            let skippedExisting = 0;
+
+            for (const item of activePreItems) {
+                const payload =
+                    item.normalizedPayloadJson && typeof item.normalizedPayloadJson === "object"
+                        ? item.normalizedPayloadJson
+                        : {};
+                const remoteUrl = cleanStr(payload.linkAnhUrl);
+                if (!remoteUrl || /no_logo\./i.test(remoteUrl)) continue;
+
+                const matchedDon = await findActiveDonMatch(
+                    {
+                        maDonDangKy: item.maDonDangKyMatched,
+                        soDon: item.soDon || payload.soDon,
+                        maHoSoTTHC: item.maHoSoTTHC || payload.maHoSoTTHC,
+                    },
+                    null,
+                    false,
+                    preContext
+                );
+                const existingNH = matchedDon?.maNhanHieu ? preContext.nhanHieuById.get(Number(matchedDon.maNhanHieu)) : null;
+                const existingLinkAnh = cleanStr(existingNH?.linkAnh);
+                const isOverride = item.hanhDongDuKien === "GHI_DE_CO_CHON_LOC";
+
+                if (
+                    existingLinkAnh &&
+                    (isInternalBrandImagePath(existingLinkAnh) || existingLinkAnh.startsWith("data:image/")) &&
+                    !isOverride
+                ) {
+                    skippedExisting += 1;
+                    continue;
+                }
+
+                downloadTasks.push({
+                    itemId: item.id,
+                    soDon: item.soDon || payload.soDon || null,
+                    url: remoteUrl,
+                });
+            }
+
+            if (downloadTasks.length > 0 || skippedExisting > 0) {
+                const dlResult = await downloadBatchImagesFn(downloadTasks, {
+                    concurrency: 6,
+                    maxRetries: 1,
+                    skippedExisting,
+                });
+                downloadedImageMap = dlResult.downloadedImageMap || new Map();
+                savedFilePaths = dlResult.savedFilePaths || new Set();
+                failedImageMap = new Map((dlResult.failedImageList || []).map((f) => [f.itemId, f]));
+                imageDownloadSummary = dlResult.summary || imageDownloadSummary;
+            }
+        }
+    } catch (preErr) {
+        cleanupImages();
+        const safeErr = resolveSafeErrorResponse(preErr, "applyAutoFillBatch:preDownload");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+
     const t = await AutoFillImportBatch.sequelize.transaction();
 
     try {
@@ -1433,12 +2670,14 @@ export const applyAutoFillBatch = async (req, res) => {
         });
         if (!batch) {
             await t.rollback();
+            cleanupImages();
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
         batchSnapshotForLog = { id: batch.id, revision: batch.revision || 1 };
 
         if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
             await t.rollback();
+            cleanupImages();
             return res.status(409).json({
                 message: "Lô này đã được cập nhật vào hệ thống trước đó.",
                 commitCode: batch.commitCode || null,
@@ -1447,6 +2686,7 @@ export const applyAutoFillBatch = async (req, res) => {
 
         if (batch.trangThaiBatch === "BI_TU_CHOI") {
             await t.rollback();
+            cleanupImages();
             return res.status(409).json({
                 message: "Lô đang bị từ chối, vui lòng mở hiệu chỉnh và trình phê duyệt lại trước khi cập nhật.",
             });
@@ -1463,6 +2703,7 @@ export const applyAutoFillBatch = async (req, res) => {
 
         if (isSelfApproved && !canSelfApprove) {
             await t.rollback();
+            cleanupImages();
             return res.status(403).json({
                 message:
                     "Tài khoản nhân viên chưa được tự phê duyệt lô do chính mình trình. Vui lòng chờ Quản lý hoặc Ban giám đốc phê duyệt.",
@@ -1498,6 +2739,7 @@ export const applyAutoFillBatch = async (req, res) => {
         );
         if (blockingItems.length > 0) {
             await t.rollback();
+            cleanupImages();
             return res.status(400).json({
                 message:
                     "Vẫn còn dòng dữ liệu đang lỗi hoặc chưa xác định hướng xử lý. Vui lòng hiệu chỉnh hoặc chọn Bỏ qua trước khi cập nhật.",
@@ -1506,6 +2748,7 @@ export const applyAutoFillBatch = async (req, res) => {
 
         if (items.length === 0) {
             await t.rollback();
+            cleanupImages();
             return res.status(400).json({ message: "Không có dòng hợp lệ nào để cập nhật vào hệ thống." });
         }
 
@@ -1563,6 +2806,7 @@ export const applyAutoFillBatch = async (req, res) => {
 
         if (conflicts.length > 0) {
             await t.rollback();
+            cleanupImages();
             await writeAutoFillAuditLog({
                 batchId: batch.id,
                 revision: batch.revision || 1,
@@ -1710,19 +2954,32 @@ export const applyAutoFillBatch = async (req, res) => {
                     if (guqAction === "CREATED_NEW") autoCreatedGUQsCount += 1;
                 }
 
+                const downloadedLinkAnh = downloadedImageMap.get(item.id) || null;
+                const effectiveLinkAnh = downloadedLinkAnh || (payload.linkAnh !== undefined ? payload.linkAnh : undefined);
+                const failedImgInfo = failedImageMap.get(item.id) || null;
+                const appendImageFailNote = (existingNote) => {
+                    if (!failedImgInfo) return existingNote;
+                    const noteMsg = `Không tải được ảnh mẫu nhãn (${failedImgInfo.reason})`;
+                    return existingNote ? `${existingNote} | ${noteMsg}` : noteMsg;
+                };
+
                 const brandInput =
-                    payload.nhanHieu ||
-                    (payload.tenNhanHieu !== undefined ||
-                    payload.linkAnh !== undefined ||
-                    payload.laNhanHinhThuanTuy !== undefined
+                    payload.nhanHieu
+                        ? {
+                              ...payload.nhanHieu,
+                              ...(downloadedLinkAnh ? { linkAnh: downloadedLinkAnh } : {}),
+                          }
+                        : payload.tenNhanHieu !== undefined ||
+                          effectiveLinkAnh !== undefined ||
+                          payload.laNhanHinhThuanTuy !== undefined
                         ? {
                               tenNhanHieu: payload.tenNhanHieu,
                               phanChuNhanHieu: payload.phanChuNhanHieu,
                               laNhanHinhThuanTuy: payload.laNhanHinhThuanTuy,
                               moTa: payload.moTaNhanHieu,
-                              linkAnh: payload.linkAnh,
+                              ...(effectiveLinkAnh !== undefined ? { linkAnh: effectiveLinkAnh } : {}),
                           }
-                        : null);
+                        : null;
 
                 if (!don) {
                     const prefix =
@@ -1766,6 +3023,9 @@ export const applyAutoFillBatch = async (req, res) => {
                         tongLePhiToKhai: cleanDecimal(payload.tongLePhiToKhai),
                         ngayKyToKhai: cleanDate(payload.ngayKyToKhai),
                         ngayNopDon: cleanDate(payload.ngayNopDon),
+                        soBang: cleanStr(item.soBang || payload.soBang),
+                        ngayCapBang: cleanDate(payload.ngayCapBang),
+                        ngayHetHanBang: cleanDate(payload.ngayHetHanBang),
                         trangThaiDon: cleanStr(payload.trangThaiDon) || "Nộp đơn",
                         trangThaiVuViec: cleanStr(payload.trangThaiVuViec) || "1",
                         maNhanHieu: brandRes.maNhanHieu ?? null,
@@ -1794,7 +3054,8 @@ export const applyAutoFillBatch = async (req, res) => {
                                   thuTu: 1,
                                   laChuDonChinh: true,
                                   tenChuDonTrenDon: payload.chuDon?.tenKhachHang ?? payload.tenChuDonTrenDon,
-                                  diaChiTrenDon: payload.chuDon?.diaChi ?? payload.diaChiTrenDon,
+                                  diaChiTrenDon:
+                                      payload.chuDon?.diaChi ?? payload.diaChiTrenDon ?? payload.diaChi,
                                   maQuocGiaTrenDon:
                                       payload.chuDon?.maQuocGia ?? payload.maQuocGiaTrenDon ?? payload.maQuocGia,
                                   maQuocTichTrenDon:
@@ -1836,11 +3097,24 @@ export const applyAutoFillBatch = async (req, res) => {
                         });
                     }
 
-                    const diff = buildDiffObject({}, newDonPayload);
+                    const gcnSyncRes = await syncGCNForImp04Don({
+                        batch,
+                        don,
+                        existingGcn: gcn,
+                        item,
+                        payload,
+                        overrideMode,
+                        actor,
+                        transaction: t,
+                    });
+
+                    const diff = buildDiffObject({}, don.toJSON());
                     await item.update(
                         {
                             maDonDangKyMatched: don.maDonDangKy,
+                            idGCNMatched: gcnSyncRes.gcn?.id || item.idGCNMatched,
                             trangThaiDoiSoat: "DA_AP_DUNG",
+                            luuYTraSoat: appendImageFailNote(item.luuYTraSoat),
                             diffJson: diff,
                             appliedAt: new Date(),
                             appliedBy: actor,
@@ -1853,7 +3127,7 @@ export const applyAutoFillBatch = async (req, res) => {
                             recordId: don.maDonDangKy,
                             action: "CREATE",
                             oldData: null,
-                            newData: newDonPayload,
+                            newData: don.toJSON(),
                             changedBy: actor,
                         },
                         { transaction: t }
@@ -1862,28 +3136,79 @@ export const applyAutoFillBatch = async (req, res) => {
                         itemId: item.id,
                         action: "TAO_MOI",
                         maDonDangKy: don.maDonDangKy,
+                        idGCN: gcnSyncRes.gcn?.id || null,
+                        gcnAction: gcnSyncRes.action,
                         maKhachHang: resolvedMaKhachHang,
                         customerAction,
                         maHoSoVuViec: resolvedMaHoSoVuViec,
                         soGUQ: resolvedSoGUQ,
                         guqAction,
+                        linkAnh: downloadedLinkAnh || null,
                     });
                     continue;
                 }
 
-                // Cập nhật đơn đã tồn tại (bổ sung idKhachHang, maHoSoVuViec, idGUQ nếu đang trống)
+                // Cập nhật đơn đã tồn tại (bảo vệ dữ liệu hiện hữu: maHoSoVuViec, idKhachHang, idDoiTac, maNguoiXuLy1/2, clientsRef, idGUQ)
                 const beforeSnap = don.toJSON();
                 let nextMaNhanHieu = don.maNhanHieu;
                 if (brandInput) {
-                    const brandRes = await safeUpsertNhanHieuForDon({
-                        existingMaNhanHieu: don.maNhanHieu,
-                        nhanHieuInput: brandInput,
-                        isUpdate: true,
-                        isRelaxedIPACMode: true,
-                        transaction: t,
-                    });
-                    if (brandRes.ok && brandRes.maNhanHieu) nextMaNhanHieu = brandRes.maNhanHieu;
+                    let effectiveBrandInput = brandInput;
+                    if (!overrideMode && don.maNhanHieu) {
+                        const currentNH = await NhanHieu.findByPk(don.maNhanHieu, { transaction: t });
+                        if (currentNH) {
+                            const filtered = {};
+                            if (!hasVal(currentNH.tenNhanHieu) && hasVal(brandInput.tenNhanHieu)) {
+                                filtered.tenNhanHieu = brandInput.tenNhanHieu;
+                            }
+                            if (!hasVal(currentNH.phanChuNhanHieu) && hasVal(brandInput.phanChuNhanHieu)) {
+                                filtered.phanChuNhanHieu = brandInput.phanChuNhanHieu;
+                            }
+                            if (!currentNH.laNhanHinhThuanTuy && brandInput.laNhanHinhThuanTuy === true) {
+                                filtered.laNhanHinhThuanTuy = true;
+                            }
+                            if (!hasVal(currentNH.moTa) && hasVal(brandInput.moTa)) {
+                                filtered.moTa = brandInput.moTa;
+                            }
+                            if (
+                                (!isBrandImageRefPresent(currentNH.linkAnh) ||
+                                    (!isInternalBrandImagePath(currentNH.linkAnh) &&
+                                        !String(currentNH.linkAnh || "").startsWith("data:image/"))) &&
+                                hasVal(brandInput.linkAnh)
+                            ) {
+                                filtered.linkAnh = brandInput.linkAnh;
+                            }
+                            effectiveBrandInput = Object.keys(filtered).length > 0 ? filtered : null;
+                        }
+                    }
+                    if (effectiveBrandInput) {
+                        const brandRes = await safeUpsertNhanHieuForDon({
+                            existingMaNhanHieu: don.maNhanHieu,
+                            nhanHieuInput: effectiveBrandInput,
+                            isUpdate: true,
+                            isRelaxedIPACMode: true,
+                            transaction: t,
+                        });
+                        if (brandRes.ok && brandRes.maNhanHieu) nextMaNhanHieu = brandRes.maNhanHieu;
+                    }
                 }
+
+                const prevTTVV = cleanStr(don.trangThaiVuViec);
+                const nextTTVV = pickTrangThaiVuViecForImp04(don.trangThaiVuViec, payload.trangThaiVuViec, overrideMode);
+                const nextTrangThaiDon = pickTrangThaiDonForImp04(
+                    don.trangThaiDon,
+                    payload.trangThaiDon,
+                    nextTTVV,
+                    prevTTVV,
+                    overrideMode
+                );
+                const incomingKenhNopDon = cleanStr(payload.kenhNopDon);
+                const nextKenhNopDon =
+                    overrideMode && incomingKenhNopDon
+                        ? incomingKenhNopDon
+                        : (!hasVal(don.kenhNopDon) && incomingKenhNopDon) ||
+                          (don.kenhNopDon === "QUOC_GIA" && incomingKenhNopDon === "MADRID" && hasVal(payload.soDangKyQuocTe))
+                        ? incomingKenhNopDon
+                        : don.kenhNopDon;
 
                 const patch = {
                     soDon: pickApplyValue(don.soDon, cleanStr(item.soDon || payload.soDon), overrideMode),
@@ -1893,7 +3218,7 @@ export const applyAutoFillBatch = async (req, res) => {
                         cleanStr(item.maThamChieuToKhai || payload.maThamChieuToKhai),
                         overrideMode
                     ),
-                    kenhNopDon: pickApplyValue(don.kenhNopDon, cleanStr(payload.kenhNopDon), overrideMode),
+                    kenhNopDon: nextKenhNopDon,
                     soDangKyQuocTe: pickApplyValue(don.soDangKyQuocTe, cleanStr(payload.soDangKyQuocTe), overrideMode),
                     loaiNhanHieu: pickApplyValue(don.loaiNhanHieu, cleanStr(payload.loaiNhanHieu), overrideMode),
                     loaiDauHieu: pickApplyValue(don.loaiDauHieu, cleanStr(payload.loaiDauHieu), overrideMode),
@@ -1906,6 +3231,11 @@ export const applyAutoFillBatch = async (req, res) => {
                     tongLePhiToKhai: pickApplyValue(don.tongLePhiToKhai, cleanDecimal(payload.tongLePhiToKhai), overrideMode),
                     ngayKyToKhai: pickApplyValue(don.ngayKyToKhai, cleanDate(payload.ngayKyToKhai), overrideMode),
                     ngayNopDon: pickApplyValue(don.ngayNopDon, cleanDate(payload.ngayNopDon), overrideMode),
+                    soBang: pickApplyValue(don.soBang, cleanStr(item.soBang || payload.soBang), overrideMode),
+                    ngayCapBang: pickApplyValue(don.ngayCapBang, cleanDate(payload.ngayCapBang), overrideMode),
+                    ngayHetHanBang: pickApplyValue(don.ngayHetHanBang, cleanDate(payload.ngayHetHanBang), overrideMode),
+                    trangThaiVuViec: nextTTVV,
+                    trangThaiDon: nextTrangThaiDon,
                     idDaiDienSHTT: pickApplyValue(don.idDaiDienSHTT, resolvedDD.idDaiDienSHTT, overrideMode),
                     daiDienSHTT: pickApplyValue(don.daiDienSHTT, resolvedDD.daiDienSHTT, overrideMode),
                     trangThaiBanGocGUQ: pickApplyValue(don.trangThaiBanGocGUQ, guqNorm.trangThaiBanGocGUQ, overrideMode),
@@ -1940,33 +3270,74 @@ export const applyAutoFillBatch = async (req, res) => {
                 await don.update(patch, { transaction: t });
 
                 const finalKhId = patch.idKhachHang ?? don.idKhachHang ?? null;
-                const chuDonArr = Array.isArray(payload.dongChuDon)
-                    ? payload.dongChuDon
-                    : payload.chuDon || payload.tenChuDonTrenDon || finalKhId
-                    ? [
-                          {
-                              idKhachHang: finalKhId,
-                              thuTu: 1,
-                              laChuDonChinh: true,
-                              tenChuDonTrenDon: payload.chuDon?.tenKhachHang ?? payload.tenChuDonTrenDon,
-                              diaChiTrenDon: payload.chuDon?.diaChi ?? payload.diaChiTrenDon,
-                              maQuocGiaTrenDon:
-                                  payload.chuDon?.maQuocGia ?? payload.maQuocGiaTrenDon ?? payload.maQuocGia,
-                              maQuocTichTrenDon:
-                                  payload.chuDon?.maQuocTich ?? payload.maQuocTichTrenDon ?? payload.maQuocTich,
-                              loaiChuDon: payload.chuDon?.loaiKhachHang ?? payload.loaiChuDon,
-                              maSoThueTrenDon:
-                                  payload.chuDon?.maSoThue ?? payload.maSoThueTrenDon ?? payload.maSoThue,
-                          },
-                      ]
-                    : undefined;
-                if (chuDonArr || finalKhId) {
-                    await syncDonDangKyChuDon({
-                        maDonDangKy: don.maDonDangKy,
-                        idKhachHang: finalKhId,
-                        dongChuDon: chuDonArr,
+                if (overrideMode) {
+                    const chuDonArr = Array.isArray(payload.dongChuDon)
+                        ? payload.dongChuDon
+                        : payload.chuDon || payload.tenChuDonTrenDon || finalKhId
+                        ? [
+                              {
+                                  idKhachHang: finalKhId,
+                                  thuTu: 1,
+                                  laChuDonChinh: true,
+                                  tenChuDonTrenDon: payload.chuDon?.tenKhachHang ?? payload.tenChuDonTrenDon,
+                                  diaChiTrenDon:
+                                      payload.chuDon?.diaChi ?? payload.diaChiTrenDon ?? payload.diaChi,
+                                  maQuocGiaTrenDon:
+                                      payload.chuDon?.maQuocGia ?? payload.maQuocGiaTrenDon ?? payload.maQuocGia,
+                                  maQuocTichTrenDon:
+                                      payload.chuDon?.maQuocTich ?? payload.maQuocTichTrenDon ?? payload.maQuocTich,
+                                  loaiChuDon: payload.chuDon?.loaiKhachHang ?? payload.loaiChuDon,
+                                  maSoThueTrenDon:
+                                      payload.chuDon?.maSoThue ?? payload.maSoThueTrenDon ?? payload.maSoThue,
+                              },
+                          ]
+                        : undefined;
+                    if (chuDonArr || finalKhId) {
+                        await syncDonDangKyChuDon({
+                            maDonDangKy: don.maDonDangKy,
+                            idKhachHang: finalKhId,
+                            dongChuDon: chuDonArr,
+                            transaction: t,
+                        });
+                    }
+                } else if (finalKhId || payload.chuDon || payload.tenChuDonTrenDon || payload.diaChiTrenDon || payload.diaChi) {
+                    const existingPrimaryCD = await DonDangKy_ChuDon.findOne({
+                        where: { maDonDangKy: don.maDonDangKy, thuTu: 1 },
                         transaction: t,
                     });
+                    const incTenCD = cleanStr(payload.chuDon?.tenKhachHang ?? payload.tenChuDonTrenDon);
+                    const incDiaChiCD = cleanStr(payload.chuDon?.diaChi ?? payload.diaChiTrenDon ?? payload.diaChi);
+                    if (existingPrimaryCD) {
+                        const cdPatch = {};
+                        if (!existingPrimaryCD.idKhachHang && finalKhId) cdPatch.idKhachHang = finalKhId;
+                        if (!hasVal(existingPrimaryCD.tenChuDonTrenDon) && incTenCD) cdPatch.tenChuDonTrenDon = incTenCD;
+                        if (!hasVal(existingPrimaryCD.diaChiTrenDon) && incDiaChiCD) cdPatch.diaChiTrenDon = incDiaChiCD;
+                        if (Object.keys(cdPatch).length > 0) {
+                            await existingPrimaryCD.update(cdPatch, { transaction: t });
+                        }
+                    } else if (finalKhId || incTenCD) {
+                        await syncDonDangKyChuDon({
+                            maDonDangKy: don.maDonDangKy,
+                            idKhachHang: finalKhId,
+                            dongChuDon: [
+                                {
+                                    idKhachHang: finalKhId,
+                                    thuTu: 1,
+                                    laChuDonChinh: true,
+                                    tenChuDonTrenDon: incTenCD,
+                                    diaChiTrenDon: incDiaChiCD,
+                                    maQuocGiaTrenDon:
+                                        payload.chuDon?.maQuocGia ?? payload.maQuocGiaTrenDon ?? payload.maQuocGia,
+                                    maQuocTichTrenDon:
+                                        payload.chuDon?.maQuocTich ?? payload.maQuocTichTrenDon ?? payload.maQuocTich,
+                                    loaiChuDon: payload.chuDon?.loaiKhachHang ?? payload.loaiChuDon,
+                                    maSoThueTrenDon:
+                                        payload.chuDon?.maSoThue ?? payload.maSoThueTrenDon ?? payload.maSoThue,
+                                },
+                            ],
+                            transaction: t,
+                        });
+                    }
                 }
 
                 await syncDonDKSPDV({
@@ -1975,6 +3346,7 @@ export const applyAutoFillBatch = async (req, res) => {
                     spdvDetails: payload.spdvDetails,
                     isAutoImport: true,
                     replaceAll: overrideMode,
+                    fillEmptyOnly: !overrideMode,
                     transaction: t,
                 });
                 if (Array.isArray(payload.quyenUuTiens)) {
@@ -1992,11 +3364,24 @@ export const applyAutoFillBatch = async (req, res) => {
                     });
                 }
 
+                const gcnSyncRes = await syncGCNForImp04Don({
+                    batch,
+                    don,
+                    existingGcn: gcn,
+                    item,
+                    payload,
+                    overrideMode,
+                    actor,
+                    transaction: t,
+                });
+
                 const diff = buildDiffObject(beforeSnap, don.toJSON());
                 await item.update(
                     {
                         maDonDangKyMatched: don.maDonDangKy,
+                        idGCNMatched: gcnSyncRes.gcn?.id || item.idGCNMatched,
                         trangThaiDoiSoat: "DA_AP_DUNG",
+                        luuYTraSoat: appendImageFailNote(item.luuYTraSoat),
                         diffJson: diff,
                         appliedAt: new Date(),
                         appliedBy: actor,
@@ -2018,11 +3403,14 @@ export const applyAutoFillBatch = async (req, res) => {
                     itemId: item.id,
                     action: "CAP_NHAT",
                     maDonDangKy: don.maDonDangKy,
+                    idGCN: gcnSyncRes.gcn?.id || null,
+                    gcnAction: gcnSyncRes.action,
                     maKhachHang: resolvedMaKhachHang,
                     customerAction,
                     maHoSoVuViec: don.maHoSoVuViec || don.maHoSo || resolvedMaHoSoVuViec,
                     soGUQ: resolvedSoGUQ,
                     guqAction,
+                    linkAnh: downloadedLinkAnh || null,
                 });
                 continue;
             }
@@ -2404,6 +3792,7 @@ export const applyAutoFillBatch = async (req, res) => {
                 appliedCount: appliedResults.length,
                 autoCreatedCustomersCount,
                 autoCreatedGUQsCount,
+                imageDownloadSummary,
                 appliedResults,
             },
             transaction: t,
@@ -2422,12 +3811,14 @@ export const applyAutoFillBatch = async (req, res) => {
             ngayApDung: now,
             autoCreatedCustomersCount,
             autoCreatedGUQsCount,
+            imageDownloadSummary,
             results: appliedResults,
             appliedResults,
             batch: formatBatchResponse(updatedBatch),
         });
     } catch (error) {
         if (t && !t.finished) await t.rollback();
+        cleanupImages();
         const safeErr = resolveSafeErrorResponse(error, "applyAutoFillBatch");
         await writeAutoFillAuditLog({
             batchId: batchSnapshotForLog.id,
@@ -2444,3 +3835,5 @@ export const applyAutoFillBatch = async (req, res) => {
         return res.status(safeErr.status).json({ message: safeErr.message });
     }
 };
+
+export const applyAutoFillBatch = (req, res) => applyAutoFillBatchWithDeps(req, res);

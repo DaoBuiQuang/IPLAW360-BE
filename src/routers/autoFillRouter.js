@@ -3,6 +3,7 @@ import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.j
 import { uploadMemorySingle } from "../middleware/upload.js";
 import {
     applyAutoFillBatch,
+    bulkReviewAutoFillItems,
     createAutoFillBatch,
     getAutoFillBatchAuditLogs,
     getAutoFillBatchDetail,
@@ -125,6 +126,33 @@ router.put(
     authenticateUser,
     authorizeRoles("admin", "staff", "manager", "ceo"),
     reviewAutoFillItem
+);
+
+/**
+ * @swagger
+ * /autofill/batches/{id}/items/bulk-review:
+ *   put:
+ *     summary: Review hàng loạt các items trong batch AutoFill trong 1 transaction (chặn nếu snapshot đã khóa)
+ *     tags: [AutoFill]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     responses:
+ *       200:
+ *         description: Cập nhật hàng loạt thành công
+ *       409:
+ *         description: Batch đã khóa snapshot (CHO_PHE_DUYET / DA_AP_DUNG)
+ */
+router.put(
+    "/autofill/batches/:id/items/bulk-review",
+    authenticateUser,
+    authorizeRoles("admin", "staff", "manager", "ceo"),
+    bulkReviewAutoFillItems
 );
 
 /**
