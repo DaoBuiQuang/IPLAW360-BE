@@ -85,22 +85,109 @@ export const normalizeTaxCode = (mst) => {
     return /^\d{10}(\d{3})?$/.test(compact) ? compact : null;
 };
 
-/**
- * Chuẩn hóa tên doanh nghiệp/cá nhân (bỏ dấu, bỏ dấu câu, quy đổi viết tắt pháp lý).
- */
-export const normalizeCompanyName = (name) => {
+const COMPANY_STOP_WORDS = new Set([
+    "cong",
+    "ty",
+    "co",
+    "phan",
+    "tnhh",
+    "mtv",
+    "mot",
+    "thanh",
+    "vien",
+    "tmdv",
+    "tmsx",
+    "sx",
+    "tm",
+    "dv",
+    "thuong",
+    "mai",
+    "dich",
+    "vu",
+    "san",
+    "xuat",
+    "dau",
+    "tu",
+    "phat",
+    "trien",
+    "xnk",
+    "nhap",
+    "khau",
+    "va",
+    "doanh",
+    "nghiep",
+    "nhan",
+    "and",
+    "the",
+    "of",
+    "for",
+    "in",
+    "ltd",
+    "limited",
+    "inc",
+    "llc",
+    "corp",
+    "corporation",
+    "company",
+    "pte",
+    "pty",
+    "sdn",
+    "bhd",
+    "gmbh",
+    "sa",
+    "ag",
+    "bv",
+    "nv",
+    "kk",
+    "jsc",
+    "joint",
+    "stock",
+    "group",
+    "holdings",
+    "holding",
+]);
+
+const sanitizeRawCompanyString = (name) => {
     const raw = cleanStr(name);
     if (!raw) return "";
+    return fixMojibake(raw)
+        .normalize("NFC")
+        .replace(/_x000d_/gi, " ")
+        .replace(/[\r\n\t]+/g, " ")
+        .replace(/[，。、；：（）［］]/g, " ")
+        .replace(/[＂＇]/g, " ")
+        .trim();
+};
 
-    let norm = removeVietnameseTones(raw.normalize("NFC"))
+/**
+ * Chuẩn hóa tên doanh nghiệp/cá nhân (bỏ dấu, bỏ ký tự rác/full-width, quy đổi viết tắt pháp lý VN & quốc tế).
+ */
+export const normalizeCompanyName = (name) => {
+    const cleaned = sanitizeRawCompanyString(name);
+    if (!cleaned) return "";
+
+    let norm = removeVietnameseTones(cleaned)
         .toLowerCase()
-        .replace(/[.,()\[\]"'`~!?/\\_-]+/g, " ")
+        // Chuẩn hóa các viết tắt pháp lý quốc tế có dấu chấm/phẩy trước khi xóa dấu câu
+        .replace(/\bco\.?\s*,?\s*ltd\.?\b/g, " co ltd ")
+        .replace(/\bco\.?\s*,?\s*limited\b/g, " co ltd ")
+        .replace(/\bcompany\s+limited\b/g, " co ltd ")
+        .replace(/\bpte\.?\s*,?\s*ltd\.?\b/g, " pte ltd ")
+        .replace(/\bpte\.?\s*,?\s*limited\b/g, " pte ltd ")
+        .replace(/\bl\.?\s*l\.?\s*c\.?\b/g, " llc ")
+        .replace(/\bincorporated\b/g, " inc ")
+        .replace(/\binc\.?\b/g, " inc ")
+        .replace(/\bsdn\.?\s*bhd\.?\b/g, " sdn bhd ")
+        .replace(/[^a-z0-9]+/g, " ")
         .replace(/\s+/g, " ")
         .trim();
 
     norm = norm
-        .replace(/\b(cong ty|cty)\s+cp\b/g, "cong ty co phan")
-        .replace(/\b(cong ty|cty)\s+tnhh\b/g, "cong ty trach nhiem huu han")
+        .replace(/\bctcp\b/g, "cong ty co phan")
+        .replace(/\b(?:cong\s+ty|cty)\s+cp\b/g, "cong ty co phan")
+        .replace(/\b(?:cong\s+ty|cty)\s+tnhh\b/g, "cong ty tnhh")
+        .replace(/\bcong\s+ty\s+trach\s+nhiem\s+huu\s+han\b/g, "cong ty tnhh")
+        .replace(/\btrach\s+nhiem\s+huu\s+han\b/g, "tnhh")
         .replace(/\bdntn\b/g, "doanh nghiep tu nhan")
         .replace(/\bcty\b/g, "cong ty")
         .replace(/\s+/g, " ")
@@ -114,10 +201,225 @@ const extractCoreCompanyName = (name) => {
     if (!norm) return "";
     return norm
         .replace(
-            /^(?:tong\s+cong\s+ty|tap\s+doan|cong\s+ty\s+co\s+phan|cong\s+ty\s+trach\s+nhiem\s+huu\s+han|cong\s+ty\s+tu\s+nhan|cong\s+ty|doanh\s+nghiep\s+tu\s+nhan|ho\s+kinh\s+doanh)\s+/i,
+            /^(?:tong\s+cong\s+ty|tap\s+doan|cong\s+ty\s+co\s+phan|cong\s+ty\s+tnhh|cong\s+ty\s+trach\s+nhiem\s+huu\s+han|cong\s+ty\s+tu\s+nhan|cong\s+ty|doanh\s+nghiep\s+tu\s+nhan|ho\s+kinh\s+doanh)\s+/i,
             ""
         )
         .trim();
+};
+
+const extractCompanyMatchProfile = (rawName) => {
+    const sanitized = sanitizeRawCompanyString(rawName);
+    if (!sanitized) {
+        return {
+            normName: "",
+            normNoParens: "",
+            hasParens: false,
+            words: [],
+            coreTokens: [],
+            coreTokenSet: new Set(),
+            coreTokensNoParens: [],
+            coreTokenNoParensSet: new Set(),
+            sortedShortWords: "",
+        };
+    }
+
+    const normName = normalizeCompanyName(sanitized);
+    const hasParens = /[()]/.test(rawName || "") || /[（）]/.test(rawName || "");
+    const withoutParens = String(fixMojibake(String(rawName || "")))
+        .replace(/\([^)]*\)/g, " ")
+        .replace(/（[^）]*）/g, " ");
+    const normNoParens = hasParens ? normalizeCompanyName(withoutParens) : normName;
+
+    const words = normName ? normName.split(" ").filter(Boolean) : [];
+    const wordsNoParens = normNoParens ? normNoParens.split(" ").filter(Boolean) : [];
+
+    const pickCore = (ws) => {
+        const filtered = ws.filter((w) => !COMPANY_STOP_WORDS.has(w));
+        return filtered.length > 0 ? filtered : ws;
+    };
+
+    const coreTokens = pickCore(words);
+    const coreTokensNoParens = hasParens ? pickCore(wordsNoParens) : coreTokens;
+    const sortedShortWords =
+        words.length >= 2 && words.length <= 4 ? [...words].sort().join(" ") : "";
+
+    return {
+        normName,
+        normNoParens,
+        hasParens,
+        words,
+        coreTokens,
+        coreTokenSet: new Set(coreTokens),
+        coreTokensNoParens,
+        coreTokenNoParensSet: new Set(coreTokensNoParens),
+        sortedShortWords,
+    };
+};
+
+const scoreTokenSets = (setA, setB) => {
+    if (!setA || !setB || setA.size === 0 || setB.size === 0) return 0;
+    let inter = 0;
+    const smaller = setA.size <= setB.size ? setA : setB;
+    const larger = setA.size <= setB.size ? setB : setA;
+    for (const token of smaller) {
+        if (larger.has(token)) inter += 1;
+    }
+    if (inter === 0) return 0;
+    const dice = (2 * inter) / (setA.size + setB.size);
+    const containment = inter / smaller.size;
+    const raw = Math.round((0.7 * dice + 0.3 * containment) * 100);
+    return raw >= 100 ? 98 : raw;
+};
+
+const scoreCompanyProfiles = (profA, profB) => {
+    if (!profA?.normName || !profB?.normName) return 0;
+    if (profA.normName === profB.normName) return 100;
+    if (
+        (profA.hasParens || profB.hasParens) &&
+        profA.normNoParens &&
+        profA.normNoParens === profB.normNoParens
+    ) {
+        return 95;
+    }
+    if (
+        profA.sortedShortWords &&
+        profB.sortedShortWords &&
+        profA.words.length === profB.words.length &&
+        profA.sortedShortWords === profB.sortedShortWords
+    ) {
+        return 96;
+    }
+
+    const baseScore = scoreTokenSets(profA.coreTokenSet, profB.coreTokenSet);
+    const noParensScore =
+        profA.hasParens || profB.hasParens
+            ? scoreTokenSets(profA.coreTokenNoParensSet, profB.coreTokenNoParensSet)
+            : 0;
+    return Math.max(baseScore, noParensScore);
+};
+
+/**
+ * Chấm điểm tương đồng (0..100) giữa 2 tên chủ đơn / khách hàng.
+ */
+export const computeCompanyNameSimilarity = (nameA, nameB) =>
+    scoreCompanyProfiles(extractCompanyMatchProfile(nameA), extractCompanyMatchProfile(nameB));
+
+const buildFuzzyCustomerIndex = (customers = []) => {
+    const entries = [];
+    const tokenToEntries = new Map();
+
+    for (const kh of customers) {
+        const cleanName = kh.tenKhachHang == null ? "" : fixMojibake(kh.tenKhachHang);
+        const profile = extractCompanyMatchProfile(cleanName);
+        if (!profile.normName) continue;
+        const entry = {
+            kh: {
+                ...kh,
+                tenKhachHang: cleanName,
+            },
+            profile,
+        };
+        entries.push(entry);
+
+        const uniqueTokens = new Set([...profile.coreTokens, ...profile.coreTokensNoParens]);
+        for (const token of uniqueTokens) {
+            if (!token || token.length < 1) continue;
+            if (!tokenToEntries.has(token)) tokenToEntries.set(token, []);
+            tokenToEntries.get(token).push(entry);
+        }
+    }
+
+    // Loại bỏ token quá phổ biến (> 15% tổng số KH) khi tập KH đủ lớn (>= 20)
+    if (entries.length >= 20) {
+        const maxFreq = Math.ceil(entries.length * 0.15);
+        for (const [token, list] of tokenToEntries.entries()) {
+            if (list.length > maxFreq) {
+                tokenToEntries.delete(token);
+            }
+        }
+    }
+
+    return {
+        entries,
+        tokenToEntries,
+        fuzzyCache: new Map(),
+    };
+};
+
+const formatCustomerCandidate = (kh, score) => ({
+    id: kh.id,
+    maKhachHang: kh.maKhachHang,
+    tenKhachHang: kh.tenKhachHang,
+    diaChi: kh.diaChi || null,
+    maSoThue: kh.maSoThue || null,
+    score,
+});
+
+/**
+ * Tìm tối đa `limit` (mặc định 3) khách hàng gần giống bằng Inverted Index + cache theo `normName`.
+ */
+export const findFuzzyCustomerCandidates = async (
+    rawName,
+    { context = null, transaction = null, limit = 3, minScore = 65 } = {}
+) => {
+    const queryProfile = extractCompanyMatchProfile(rawName);
+    if (!queryProfile.normName) return [];
+
+    let fuzzyIndex = context?.fuzzyIndex || null;
+    if (!fuzzyIndex) {
+        const khRows = await KhachHangCuoi.findAll({
+            where: { daXoa: false },
+            attributes: ["id", "maKhachHang", "tenKhachHang", "tenVietTatKH", "maSoThue", "diaChi", "maQuocGia"],
+            raw: true,
+            transaction,
+        });
+        fuzzyIndex = buildFuzzyCustomerIndex(khRows);
+        if (context) context.fuzzyIndex = fuzzyIndex;
+    }
+
+    const cacheKey = `${queryProfile.normName}|${limit}|${minScore}`;
+    if (fuzzyIndex.fuzzyCache.has(cacheKey)) {
+        return fuzzyIndex.fuzzyCache.get(cacheKey);
+    }
+
+    const queryTokens = new Set([...queryProfile.coreTokens, ...queryProfile.coreTokensNoParens]);
+    if (queryProfile.words.length >= 2 && queryProfile.words.length <= 4) {
+        for (const w of queryProfile.words) queryTokens.add(w);
+    }
+
+    const hitCounts = new Map();
+    for (const token of queryTokens) {
+        const matchedEntries = fuzzyIndex.tokenToEntries.get(token);
+        if (!matchedEntries) continue;
+        for (const entry of matchedEntries) {
+            hitCounts.set(entry, (hitCounts.get(entry) || 0) + 1);
+        }
+    }
+
+    let candidateEntries = [...hitCounts.keys()];
+    if (candidateEntries.length > 300) {
+        candidateEntries = [...hitCounts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 200)
+            .map(([entry]) => entry);
+    }
+
+    const scored = [];
+    for (const entry of candidateEntries) {
+        const score = scoreCompanyProfiles(queryProfile, entry.profile);
+        if (score >= minScore) {
+            scored.push({ entry, score });
+        }
+    }
+
+    scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (Number(a.entry.kh.id) || 0) - (Number(b.entry.kh.id) || 0);
+    });
+
+    const results = scored.slice(0, limit).map(({ entry, score }) => formatCustomerCandidate(entry.kh, score));
+    fuzzyIndex.fuzzyCache.set(cacheKey, results);
+    return results;
 };
 
 /**
@@ -351,6 +653,7 @@ export const buildBatchResolutionContext = async (itemsInput = [], { transaction
     for (const kh of activeKhRows) {
         indexCustomerRow(kh, { byId, byCodeAll, byCodeActive, byMstActive, byNormNameActive });
     }
+    const fuzzyIndex = buildFuzzyCustomerIndex([...byId.values()]);
     for (const row of allKhCodeRows) {
         const codeUpper = cleanStr(row.maKhachHang)?.toUpperCase();
         if (!codeUpper) continue;
@@ -651,6 +954,7 @@ export const buildBatchResolutionContext = async (itemsInput = [], { transaction
         byCodeActive,
         byMstActive,
         byNormNameActive,
+        fuzzyIndex,
         allCustomerCodesUpper,
         maxCustomerNumByLetter,
         donsByMaDon,
@@ -924,6 +1228,7 @@ export const analyzeCustomerResolution = async ({
                 customerMatchBy: null,
                 matchedCustomer: null,
                 proposedCustomer: null,
+                candidateCustomers: [],
                 hasConflict: true,
                 errorMessage: "Khách hàng / Chủ đơn tham chiếu không tồn tại hoặc đã bị xóa.",
                 warnings: ["Khách hàng tham chiếu không tồn tại hoặc đã bị xóa."],
@@ -931,7 +1236,7 @@ export const analyzeCustomerResolution = async ({
         }
         return {
             customerStatus: "MATCHED_EXISTING",
-            customerMatchBy: "ID",
+            customerMatchBy: "MANUAL_SELECTED",
             matchedCustomer: {
                 id: kh.id,
                 maKhachHang: kh.maKhachHang,
@@ -939,6 +1244,7 @@ export const analyzeCustomerResolution = async ({
                 maSoThue: kh.maSoThue || null,
             },
             proposedCustomer: null,
+            candidateCustomers: [],
             hasConflict: false,
             warnings,
         };
@@ -963,6 +1269,7 @@ export const analyzeCustomerResolution = async ({
                         maSoThue: cachedKh.maSoThue || null,
                     },
                     proposedCustomer: null,
+                    candidateCustomers: [],
                     hasConflict: false,
                     warnings,
                 };
@@ -989,6 +1296,7 @@ export const analyzeCustomerResolution = async ({
                     maSoThue: khByMst.maSoThue || null,
                 },
                 proposedCustomer: null,
+                candidateCustomers: [],
                 hasConflict: false,
                 warnings,
             };
@@ -1012,6 +1320,7 @@ export const analyzeCustomerResolution = async ({
                         maSoThue: khByCode.maSoThue || null,
                     },
                     proposedCustomer: null,
+                    candidateCustomers: [],
                     hasConflict: false,
                     warnings,
                 };
@@ -1030,6 +1339,7 @@ export const analyzeCustomerResolution = async ({
                     maSoThue: khByCode.maSoThue || null,
                 },
                 proposedCustomer: null,
+                candidateCustomers: [formatCustomerCandidate(khByCode, 100)],
                 hasConflict: true,
                 errorMessage: conflictMsg,
                 warnings: [conflictMsg],
@@ -1052,6 +1362,7 @@ export const analyzeCustomerResolution = async ({
                     maSoThue: kh.maSoThue || null,
                 },
                 proposedCustomer: null,
+                candidateCustomers: [],
                 hasConflict: false,
                 warnings,
             };
@@ -1065,6 +1376,7 @@ export const analyzeCustomerResolution = async ({
                 customerMatchBy: null,
                 matchedCustomer: null,
                 proposedCustomer: null,
+                candidateCustomers: nameMatches.map((m) => formatCustomerCandidate(m, 100)),
                 hasConflict: true,
                 errorMessage: multiMsg,
                 warnings: [multiMsg],
@@ -1072,34 +1384,72 @@ export const analyzeCustomerResolution = async ({
         }
     }
 
-    // 5. Không khớp -> Chỉ tự tạo mới cho nguồn IMP-04
+    // 5. Không khớp chính xác -> Chỉ xem xét tạo mới cho nguồn IMP-04 (bắt buộc duyệt tường minh)
     const createNewEnabled = isImp04Source(nguonDuLieu) && parseBool(payload?.createNewCustomerIfMissing, true);
     if (createNewEnabled && incoming.tenKhachHang) {
+        const approvedNew = parseBool(payload?.approveCreateNewCustomer, false);
+        const candidateCustomers = await findFuzzyCustomerCandidates(incoming.tenKhachHang, {
+            context,
+            transaction,
+        });
         const shortName = incoming.tenVietTatKH || buildShortCompanyName(incoming.tenKhachHang);
         const alloc = await allocateCustomerCode({
             preferredCode: codeCandidate,
             tenVietTatKH: shortName,
             tenKhachHang: incoming.tenKhachHang,
             context,
-            txState,
+            txState: approvedNew ? txState : null,
             transaction,
         });
         if (alloc.prefixTakenReason) {
             warnings.push(alloc.prefixTakenReason);
         }
+        const proposedCustomer = {
+            maKhachHang: alloc.maKhachHang,
+            tenKhachHang: incoming.tenKhachHang.slice(0, 500),
+            tenVietTatKH: shortName || alloc.maKhachHang,
+            maSoThue: incoming.maSoThue || null,
+            fromRefPrefix: alloc.fromRefPrefix,
+        };
+
+        if (approvedNew) {
+            return {
+                customerStatus: "WILL_CREATE_NEW",
+                customerMatchBy: null,
+                matchedCustomer: null,
+                proposedCustomer,
+                candidateCustomers,
+                hasConflict: false,
+                warnings,
+            };
+        }
+
+        if (candidateCustomers.length > 0) {
+            const fuzzyMsg =
+                "Chủ đơn gần giống khách hàng đã có trên hệ thống. Vui lòng chọn khách hàng hoặc duyệt tạo mới.";
+            return {
+                customerStatus: "NEEDS_REVIEW_FUZZY",
+                customerMatchBy: null,
+                matchedCustomer: null,
+                proposedCustomer,
+                candidateCustomers,
+                hasConflict: true,
+                errorMessage: fuzzyMsg,
+                warnings: [...warnings, fuzzyMsg],
+            };
+        }
+
+        const pendingMsg =
+            "Chủ đơn chưa có trong danh mục khách hàng. Vui lòng duyệt tạo mới hoặc chọn khách hàng đã có.";
         return {
-            customerStatus: "WILL_CREATE_NEW",
+            customerStatus: "PENDING_NEW_CUSTOMER",
             customerMatchBy: null,
             matchedCustomer: null,
-            proposedCustomer: {
-                maKhachHang: alloc.maKhachHang,
-                tenKhachHang: incoming.tenKhachHang.slice(0, 500),
-                tenVietTatKH: shortName || alloc.maKhachHang,
-                maSoThue: incoming.maSoThue || null,
-                fromRefPrefix: alloc.fromRefPrefix,
-            },
-            hasConflict: false,
-            warnings,
+            proposedCustomer,
+            candidateCustomers: [],
+            hasConflict: true,
+            errorMessage: pendingMsg,
+            warnings: [...warnings, pendingMsg],
         };
     }
 
@@ -1108,6 +1458,7 @@ export const analyzeCustomerResolution = async ({
         customerMatchBy: null,
         matchedCustomer: null,
         proposedCustomer: null,
+        candidateCustomers: [],
         hasConflict: false,
         warnings,
     };
@@ -1122,12 +1473,14 @@ export const resolveOrCreateCustomerForApply = async ({
     soDon = null,
     maBatch = null,
     actor = "SYSTEM",
+    context = null,
     txState = null,
     transaction = null,
 } = {}) => {
     const analysis = await analyzeCustomerResolution({
         nguonDuLieu,
         payload,
+        context,
         txState,
         transaction,
     });
@@ -1156,7 +1509,7 @@ export const resolveOrCreateCustomerForApply = async ({
             if (
                 !hasVal(kh.maSoThue) &&
                 hasVal(incoming.maSoThue) &&
-                (allowFillEmpty || ["ID", "MA_KHACH_HANG", "MA_THAM_CHIEU_PREFIX"].includes(analysis.customerMatchBy))
+                (allowFillEmpty || ["ID", "MANUAL_SELECTED", "MA_KHACH_HANG", "MA_THAM_CHIEU_PREFIX"].includes(analysis.customerMatchBy))
             ) {
                 updates.maSoThue = incoming.maSoThue;
             }
@@ -1179,6 +1532,12 @@ export const resolveOrCreateCustomerForApply = async ({
     }
 
     if (analysis.customerStatus === "WILL_CREATE_NEW" && analysis.proposedCustomer && isImp04Source(nguonDuLieu)) {
+        if (!parseBool(payload?.approveCreateNewCustomer, false)) {
+            throw new BusinessValidationError(
+                `Chủ đơn "${incoming.tenKhachHang || "(không rõ)"}" chưa được duyệt tạo khách hàng mới. Vui lòng chọn khách hàng đã có hoặc duyệt tạo mới trước khi cập nhật.`,
+                400
+            );
+        }
         const candidateMaQG = incoming.maQuocGia || "VN";
         const qgRow = candidateMaQG
             ? await QuocGia.findOne({ where: { maQuocGia: candidateMaQG }, attributes: ["maQuocGia"], transaction })
@@ -1846,6 +2205,7 @@ export const buildResolutionPreview = async ({
         customerMatchBy: cust.customerMatchBy,
         matchedCustomer: cust.matchedCustomer,
         proposedCustomer: cust.proposedCustomer,
+        candidateCustomers: Array.isArray(cust.candidateCustomers) ? cust.candidateCustomers : [],
         proposedMaHoSoVuViec,
         guqStatus: guqRes.guqStatus,
         matchedGUQ: guqRes.matchedGUQ,

@@ -4,10 +4,10 @@ import crypto from "crypto";
 
 export const UPLOAD_ROOT_DIR = path.resolve(process.env.UPLOAD_DIR || "uploads");
 
-export const ALLOWED_CATEGORIES = new Set(["brands", "congvan", "autofill", "tailieu", "uyquyen"]);
+export const ALLOWED_CATEGORIES = new Set(["brands", "congvan", "autofill", "autofill_images", "tailieu", "uyquyen"]);
 export const PRIVATE_CATEGORIES = new Set(["congvan", "autofill", "tailieu"]);
-export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp"]);
-export const ALLOWED_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "pdf", "docx", "xlsx"]);
+export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
+export const ALLOWED_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif", "pdf", "docx", "xlsx"]);
 export const AUTOFILL_EXTENSIONS = new Set(["xlsx", "xls", "csv", "pdf", "docx"]);
 
 const MIME_TO_EXT = {
@@ -15,6 +15,7 @@ const MIME_TO_EXT = {
     "image/jpeg": "jpg",
     "image/jpg": "jpg",
     "image/webp": "webp",
+    "image/gif": "gif",
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
@@ -28,6 +29,7 @@ const EXT_TO_MIME = {
     jpg: "image/jpeg",
     jpeg: "image/jpeg",
     webp: "image/webp",
+    gif: "image/gif",
     pdf: "application/pdf",
     docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -68,6 +70,14 @@ export const detectFileTypeByMagicBytes = (buffer, originalMime = "", originalEx
         buffer.subarray(8, 12).toString("ascii") === "WEBP"
     ) {
         return { ext: "webp", mime: "image/webp" };
+    }
+
+    // GIF: GIF87a / GIF89a
+    if (buffer.length >= 6) {
+        const gifSig = buffer.subarray(0, 6).toString("ascii");
+        if (gifSig === "GIF87a" || gifSig === "GIF89a") {
+            return { ext: "gif", mime: "image/gif" };
+        }
     }
 
     // PDF: %PDF
@@ -248,5 +258,9 @@ export const isBrandImageRefPresent = (value) => {
     if (typeof value !== "string") return false;
     const trimmed = value.trim();
     if (!trimmed) return false;
-    return trimmed.startsWith("data:image/") || /^(brands\/|\/api\/files\/view\/|https?:\/\/)/i.test(trimmed) || /\.(png|jpe?g|webp)$/i.test(trimmed);
+    return (
+        trimmed.startsWith("data:image/") ||
+        /^(brands\/|autofill_images\/|autofill\/|\/api\/files\/view\/|https?:\/\/)/i.test(trimmed) ||
+        /\.(png|jpe?g|webp|gif)$/i.test(trimmed)
+    );
 };

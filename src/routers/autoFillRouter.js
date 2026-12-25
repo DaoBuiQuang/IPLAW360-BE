@@ -1,10 +1,12 @@
 import express from "express";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
-import { uploadMemorySingle } from "../middleware/upload.js";
+import multer from "multer";
+import { uploadAutoFillSingle } from "../middleware/upload.js";
 import {
     applyAutoFillBatch,
     bulkReviewAutoFillItems,
     createAutoFillBatch,
+    deleteAutoFillBatch,
     getAutoFillBatchAuditLogs,
     getAutoFillBatchDetail,
     getAutoFillBatches,
@@ -25,12 +27,30 @@ const authorizeApplyRoles = (req, res, next) => {
 };
 
 // Hỗ trợ cả JSON lẫn multipart/form-data (file Excel/CSV/PDF)
+const MULTER_ERROR_RESPONSES = {
+    LIMIT_FILE_SIZE: [413, "Tệp tải lên vượt quá dung lượng cho phép (tối đa 20 MB)."],
+    LIMIT_FIELD_VALUE: [413, "Dữ liệu gửi lên vượt quá giới hạn cho phép. Vui lòng tải trực tiếp tệp Excel/CSV."],
+    LIMIT_UNEXPECTED_FILE: [400, "Trường tệp tải lên không hợp lệ. Vui lòng gửi tệp trong trường \"file\"."],
+    LIMIT_FILE_COUNT: [400, "Chỉ được tải lên một tệp mỗi lần."],
+};
+
 const optionalMultipartFile = (req, res, next) => {
     const contentType = req.headers["content-type"] || "";
-    if (contentType.includes("multipart/form-data")) {
-        return uploadMemorySingle.single("file")(req, res, next);
+    if (!contentType.includes("multipart/form-data")) {
+        return next();
     }
-    return next();
+    return uploadAutoFillSingle.single("file")(req, res, (err) => {
+        if (!err) return next();
+        console.error("[AutoFill] Upload error:", err?.code || err?.name, err?.message);
+        if (err instanceof multer.MulterError) {
+            const [status, message] = MULTER_ERROR_RESPONSES[err.code] || [
+                400,
+                "Dữ liệu tải lên không hợp lệ. Vui lòng kiểm tra lại tệp và thử lại.",
+            ];
+            return res.status(status).json({ message });
+        }
+        return res.status(400).json({ message: "Không thể đọc dữ liệu tải lên. Vui lòng thử lại." });
+    });
 };
 
 /**
@@ -99,6 +119,39 @@ router.get(
     authenticateUser,
     authorizeRoles("admin", "staff", "manager", "ceo"),
     getAutoFillBatchDetail
+);
+
+/**
+ * @swagger
+ * /autofill/batches/{id}:
+ *   delete:
+ *     summary: Admin/CEO xóa lô staging AutoFill chưa áp dụng vào hệ thống kèm dọn file nguồn
+ *     tags: [AutoFill]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     responses:
+ *       200:
+ *         description: Xóa lô thành công
+ *       400:
+ *         description: Mã lô không hợp lệ
+ *       403:
+ *         description: Không có quyền xóa lô
+ *       404:
+ *         description: Không tìm thấy lô
+ *       409:
+ *         description: Không thể xóa lô đã cập nhật dữ liệu vào hệ thống
+ */
+router.delete(
+    "/autofill/batches/:id",
+    authenticateUser,
+    authorizeRoles("admin", "ceo"),
+    deleteAutoFillBatch
 );
 
 /**

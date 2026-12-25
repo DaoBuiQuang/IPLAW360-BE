@@ -49,6 +49,7 @@ import {
     normalizeIncomingImageUrl,
     mapSourceStatusToTrademarkFields,
 } from "../src/utils/autoFillFileParser.js";
+import { safeUpsertNhanHieuForDon } from "../src/utils/vnTrademarkHelper.js";
 import {
     cleanupSavedBrandImageFiles,
     downloadBatchBrandImages,
@@ -58,8 +59,15 @@ import {
 } from "../src/utils/remoteBrandImageHelper.js";
 import { UPLOAD_ROOT_DIR } from "../src/utils/fileStorageHelper.js";
 import {
+    buildBatchResolutionContext,
+    computeCompanyNameSimilarity,
+    findFuzzyCustomerCandidates,
+    normalizeCompanyName,
+} from "../src/utils/autoFillResolutionHelper.js";
+import {
     applyAutoFillBatchWithDeps,
     bulkReviewAutoFillItems,
+    computeImp04FieldDiffs,
     createAutoFillBatch,
     reviewAutoFillItem,
     submitAutoFillBatch,
@@ -399,6 +407,139 @@ async function runSsrfAndImageHelperTests() {
     assert.equal(poolRes.summary.failed, 1);
 
     console.log("✅ SSRF & remoteBrandImageHelper tests: ĐẠT");
+}
+
+async function runFuzzyMatchAndSeverityUnitTests() {
+    // 1. normalizeCompanyName checks (VN & EN abbreviations, _x000d_, full-width punctuation)
+    assert.equal(normalizeCompanyName("CTCP LEPINE"), "cong ty co phan lepine");
+    assert.equal(normalizeCompanyName("CÔNG TY CỔ PHẦN LEPINE"), "cong ty co phan lepine");
+    assert.equal(normalizeCompanyName("Cty CP ABC"), "cong ty co phan abc");
+    assert.equal(normalizeCompanyName("Công ty Trách Nhiệm Hữu Hạn XYZ"), "cong ty tnhh xyz");
+    assert.equal(normalizeCompanyName("Cty TNHH XYZ"), "cong ty tnhh xyz");
+    assert.equal(normalizeCompanyName("Trách nhiệm hữu hạn ABC"), "tnhh abc");
+    assert.equal(normalizeCompanyName("DNTN Minh Tâm"), "doanh nghiep tu nhan minh tam");
+    assert.equal(normalizeCompanyName("ABC Co., Ltd."), "abc co ltd");
+    assert.equal(normalizeCompanyName("ABC Company Limited"), "abc co ltd");
+    assert.equal(normalizeCompanyName("XYZ Pte. Ltd."), "xyz pte ltd");
+    assert.equal(normalizeCompanyName("Acme L.L.C."), "acme llc");
+    assert.equal(normalizeCompanyName("Foo Incorporated"), "foo inc");
+    assert.equal(normalizeCompanyName("Bar Inc."), "bar inc");
+    assert.equal(normalizeCompanyName("Baz Sdn. Bhd."), "baz sdn bhd");
+    assert.equal(
+        normalizeCompanyName("Công ty_x000d_\n TNHH，Mylan（VN）"),
+        "cong ty tnhh mylan vn"
+    );
+
+    // 2. Similarity scoring checks across real-world pairs
+    assert.equal(computeCompanyNameSimilarity("CTCP LEPINE", "CÔNG TY CỔ PHẦN LEPINE"), 100);
+    assert.ok(
+        computeCompanyNameSimilarity("Công ty TNHH giấy MYLAN", "CÔNG TY TNHH SẢN XUẤT GIẤY MYLAN") >= 95
+    );
+    assert.ok(
+        computeCompanyNameSimilarity("Nguyễn Thị Hiệu", "Nguyễn Thị Hiệu (Nhà thuốc Minh Đường)") >= 90
+    );
+    assert.ok(computeCompanyNameSimilarity("EVER AUSTRALIA PTY LTD", "Ever Australia") >= 95);
+    assert.equal(computeCompanyNameSimilarity("ChangQing, YE", "YE CHANGQING"), 96);
+
+    // 3. Inverted Index & cache in findFuzzyCustomerCandidates
+    const fakeCustomers = [
+        { id: 1, maKhachHang: "L00001", tenKhachHang: "CÔNG TY CỔ PHẦN LEPINE", diaChi: "Hà Nội", maSoThue: "0101" },
+        { id: 2, maKhachHang: "M00001", tenKhachHang: "CÔNG TY TNHH SẢN XUẤT GIẤY MYLAN", diaChi: "Trà Vinh", maSoThue: "0102" },
+        { id: 3, maKhachHang: "N00001", tenKhachHang: "Nguyễn Thị Hiệu (Nhà thuốc Minh Đường)", diaChi: "Hà Nội", maSoThue: null },
+        { id: 4, maKhachHang: "E00001", tenKhachHang: "Ever Australia", diaChi: "Sydney", maSoThue: null },
+        { id: 5, maKhachHang: "Y00001", tenKhachHang: "YE CHANGQING", diaChi: "China", maSoThue: null },
+        { id: 6, maKhachHang: "Z00001", tenKhachHang: "Công ty TNHH Alpha One", diaChi: "HCM", maSoThue: null },
+        { id: 7, maKhachHang: "Z00002", tenKhachHang: "Công ty TNHH Alpha Two", diaChi: "HCM", maSoThue: null },
+        { id: 8, maKhachHang: "Z00003", tenKhachHang: "Công ty TNHH Alpha Three", diaChi: "HCM", maSoThue: null },
+        { id: 9, maKhachHang: "Z00004", tenKhachHang: "Công ty TNHH Alpha Four", diaChi: "HCM", maSoThue: null },
+    ];
+    // Build context via direct fuzzyIndex-less fallback using mock? Wait: reuse real DB test for findFuzzyCustomerCandidates in integration test,
+    // and check computeCompanyNameSimilarity ranking here.
+    assert.ok(computeCompanyNameSimilarity("Alpha One", fakeCustomers[5].tenKhachHang) >= 95);
+    assert.ok(computeCompanyNameSimilarity("Công ty Hoàn Toàn Khác", fakeCustomers[0].tenKhachHang) < 65);
+
+    // 4. computeImp04FieldDiffs severity & normalization checks
+    const baseDon = {
+        maDonDangKy: "TEST_DIFF",
+        soDon: "4-2024-99999",
+        ngayNopDon: "2024-01-10",
+        trangThaiVuViec: "1",
+        daiDienSHTT: "IPAC",
+        soBang: null,
+        ngayCapBang: null,
+        ngayHetHanBang: null,
+    };
+    const baseSnapshot = {
+        tenNhanHieu: "TESTMARK",
+        linkAnh: "brands/existing.jpg",
+        tenKhachHang: "CÔNG TY CỔ PHẦN LEPINE",
+        diaChiKhachHang: "Số 12, Phố Huế, Hà Nội.",
+    };
+    const baseSpdv = [{ maSPDV: "35", danhMucChiTietSPDV: "Quảng cáo, tiếp thị." }];
+
+    // Benign diffs: IPAC vs SHTT IPAC, CTCP LEPINE vs CÔNG TY CỔ PHẦN LEPINE, punctuation-only SPDV & address
+    const benign = computeImp04FieldDiffs({
+        don: baseDon,
+        gcn: null,
+        snapshot: baseSnapshot,
+        spdvRows: baseSpdv,
+        chuDonRow: {
+            tenChuDonTrenDon: "CÔNG TY CỔ PHẦN LEPINE",
+            diaChiTrenDon: "Số 12, Phố Huế, Hà Nội.",
+        },
+        normalized: {
+            daiDienSHTT: "SHTT IPAC",
+            tenChuDonTrenDon: "CTCP LEPINE",
+            diaChiTrenDon: "Số 12 Phố Huế Hà Nội",
+            maSPDVList: ["35"],
+            spdvDetails: [{ maSPDV: "35", danhMucChiTietSPDV: "Quảng cáo; tiếp thị" }],
+        },
+    });
+    assert.equal(benign.fieldDiffs.length, 0, `Benign diffs phải rỗng, nhận: ${JSON.stringify(benign.fieldDiffs)}`);
+    assert.equal(benign.hasCriticalValueDiff, false);
+
+    // INFO-only diffs: different SPDV description, different address, different representative text
+    const infoOnly = computeImp04FieldDiffs({
+        don: baseDon,
+        gcn: null,
+        snapshot: baseSnapshot,
+        spdvRows: baseSpdv,
+        chuDonRow: {
+            tenChuDonTrenDon: "CÔNG TY CỔ PHẦN LEPINE",
+            diaChiTrenDon: "Số 12, Phố Huế, Hà Nội",
+        },
+        normalized: {
+            daiDienSHTT: "Công ty Luật Bình Minh",
+            diaChiTrenDon: "Số 99 Đường Láng, Đống Đa, Hà Nội",
+            maSPDVList: ["35"],
+            spdvDetails: [{ maSPDV: "35", danhMucChiTietSPDV: "Quản lý kinh doanh thương mại" }],
+        },
+    });
+    assert.equal(infoOnly.hasValueDiff, true);
+    assert.equal(infoOnly.hasCriticalValueDiff, false);
+    assert.ok(infoOnly.fieldDiffs.every((d) => d.severity === "INFO"));
+
+    // CRITICAL diffs: ngayNopDon, owner completely different, missing existing class
+    const crit = computeImp04FieldDiffs({
+        don: { ...baseDon, trangThaiVuViec: "2" },
+        gcn: null,
+        snapshot: baseSnapshot,
+        spdvRows: [{ maSPDV: "9", danhMucChiTietSPDV: "A" }, { maSPDV: "35", danhMucChiTietSPDV: "B" }],
+        chuDonRow: { tenChuDonTrenDon: "CÔNG TY CỔ PHẦN LEPINE" },
+        normalized: {
+            ngayNopDon: "2024-02-20",
+            trangThaiVuViec: "1",
+            tenChuDonTrenDon: "TẬP ĐOÀN ĐẠI DƯƠNG XANH",
+            maSPDVList: ["35"],
+        },
+    });
+    assert.equal(crit.hasCriticalValueDiff, true);
+    assert.equal(crit.fieldDiffs.find((d) => d.field === "ngayNopDon").severity, "CRITICAL");
+    assert.equal(crit.fieldDiffs.find((d) => d.field === "trangThaiVuViec").severity, "CRITICAL");
+    assert.equal(crit.fieldDiffs.find((d) => d.field === "tenChuDonTrenDon").severity, "CRITICAL");
+    assert.equal(crit.fieldDiffs.find((d) => d.field === "dsNhomSPDV").severity, "CRITICAL");
+
+    console.log("✅ Fuzzy match & severity unit tests: ĐẠT");
 }
 
 async function runIntegrationTests() {
@@ -977,7 +1118,362 @@ async function runIntegrationTests() {
         assert.equal(donB3ChuDon.idKhachHang, null);
         assert.equal(await KhachHangCuoi.count(), khCountBeforeBulk, "Không được tạo KhachHangCuoi rác");
 
-        console.log("✅ Integration & regression tests (IMP-01/02/03/04, GCN sync, bulk-review payload re-eval, SKIPPED_NO_INFO, sequential codes, rollback cleanup): ĐẠT");
+        // --- Orphan maNhanHieu & inherited GCN_NH FK sanitization + per-item error context ---
+        // 1. Unit test safeUpsertNhanHieuForDon directly with orphan ID
+        const orphanId = 999999991;
+        const clearedRes = await safeUpsertNhanHieuForDon({
+            existingMaNhanHieu: orphanId,
+            nhanHieuInput: null,
+            isUpdate: true,
+            isRelaxedIPACMode: true,
+        });
+        assert.equal(clearedRes.ok, true);
+        assert.equal(clearedRes.maNhanHieu, null);
+        assert.equal(clearedRes.orphanedCleared, true);
+
+        const strictOrphanRes = await safeUpsertNhanHieuForDon({
+            existingMaNhanHieu: orphanId,
+            nhanHieuInput: null,
+            isUpdate: true,
+            isRelaxedIPACMode: false,
+        });
+        assert.equal(strictOrphanRes.ok, false);
+
+        const healedRes = await safeUpsertNhanHieuForDon({
+            existingMaNhanHieu: orphanId,
+            nhanHieuInput: { tenNhanHieu: `VTN_HEAL_UNIT_${stamp}` },
+            isUpdate: true,
+            isRelaxedIPACMode: true,
+        });
+        assert.equal(healedRes.ok, true);
+        assert.equal(healedRes.repairedFromOrphan, true);
+        assert.ok(healedRes.maNhanHieu && healedRes.maNhanHieu !== orphanId);
+        cleanup.maNhanHieuList.push(healedRes.maNhanHieu);
+
+        // 2. Seed synthetic legacy DonDangKy rows with orphan FKs (using a single transaction so FOREIGN_KEY_CHECKS stays scoped)
+        const orphanDon1Code = `VTN_ORPH1_${stamp}`;
+        const orphanDon2Code = `VTN_ORPH2_${stamp}`;
+        const orphanDon3Code = `VTN_ORPH3_${stamp}`;
+        const orphanSoDon1 = `4-2025-O1${String(stamp).slice(-4)}`;
+        const orphanSoDon2 = `4-2025-O2${String(stamp).slice(-4)}`;
+        const orphanSoDon3 = `4-2025-O3${String(stamp).slice(-4)}`;
+        const seedTx = await sequelize.transaction();
+        try {
+            await sequelize.query("SET FOREIGN_KEY_CHECKS = 0", { transaction: seedTx });
+            await DonDangKy.create(
+                {
+                    maDonDangKy: orphanDon1Code,
+                    maHoSo: `HS_${orphanDon1Code}`,
+                    maHoSoVuViec: `HS_${orphanDon1Code}`,
+                    soDon: orphanSoDon1,
+                    idKhachHang: 0,
+                    maNhanHieu: 2470,
+                    trangThaiVuViec: "1",
+                    donGoc: 0,
+                    daXoa: false,
+                },
+                { transaction: seedTx }
+            );
+            await DonDangKy.create(
+                {
+                    maDonDangKy: orphanDon2Code,
+                    maHoSo: `HS_${orphanDon2Code}`,
+                    maHoSoVuViec: `HS_${orphanDon2Code}`,
+                    soDon: orphanSoDon2,
+                    idKhachHang: kh.id,
+                    maNhanHieu: 2470,
+                    trangThaiVuViec: "1",
+                    donGoc: 0,
+                    daXoa: false,
+                },
+                { transaction: seedTx }
+            );
+            await DonDangKy.create(
+                {
+                    maDonDangKy: orphanDon3Code,
+                    maHoSo: `HS_${orphanDon3Code}`,
+                    maHoSoVuViec: `HS_${orphanDon3Code}`,
+                    soDon: orphanSoDon3,
+                    idKhachHang: 0,
+                    idDoiTac: 999999992,
+                    maNhanHieu: 2470,
+                    trangThaiVuViec: "1",
+                    donGoc: 0,
+                    daXoa: false,
+                },
+                { transaction: seedTx }
+            );
+            await sequelize.query("SET FOREIGN_KEY_CHECKS = 1", { transaction: seedTx });
+            await seedTx.commit();
+        } catch (seedErr) {
+            await sequelize.query("SET FOREIGN_KEY_CHECKS = 1", { transaction: seedTx }).catch(() => {});
+            await seedTx.rollback();
+            throw seedErr;
+        }
+        cleanup.maDonList.push(orphanDon1Code, orphanDon2Code, orphanDon3Code);
+
+        const orphanSoBang1 = `4-OP1-${String(stamp).slice(-5)}`;
+        const orphanSoBang2 = `4-OP2-${String(stamp).slice(-5)}`;
+        const orphanSoBang3 = `4-OP3-${String(stamp).slice(-5)}`;
+
+        const orphanBatchRes = await call(createAutoFillBatch, {
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    // With brandInput -> creates new NhanHieu, heals don.maNhanHieu, creates GCN_NH with idKhachHang = null
+                    {
+                        soDon: orphanSoDon1,
+                        soBang: orphanSoBang1,
+                        tenNhanHieu: `VTN_ORPHAN_HEALED_${stamp}`,
+                        ngayCapBang: "2026-02-01",
+                        trangThaiNguon: "Cấp bằng",
+                        trangThaiVuViec: "2",
+                        autoCreateGUQIfMissing: false,
+                    },
+                    // Without brandInput -> clears don.maNhanHieu = null, creates GCN_NH with maNhanHieu = null
+                    {
+                        soDon: orphanSoDon2,
+                        soBang: orphanSoBang2,
+                        ngayCapBang: "2026-02-02",
+                        trangThaiNguon: "Cấp bằng",
+                        trangThaiVuViec: "2",
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(orphanBatchRes.status, 201, JSON.stringify(orphanBatchRes.body));
+        const orphanBatchId = orphanBatchRes.body.data.id;
+        cleanup.batchIds.push(orphanBatchId);
+        await call(submitAutoFillBatch, { params: { id: String(orphanBatchId) } });
+
+        const applyOrphanRes = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(orphanBatchId) },
+        });
+        assert.equal(applyOrphanRes.status, 200, JSON.stringify(applyOrphanRes.body));
+
+        const healedDon1 = await DonDangKy.findByPk(orphanDon1Code);
+        assert.ok(healedDon1.maNhanHieu && healedDon1.maNhanHieu !== 2470, "don1.maNhanHieu phải được chữa bằng ID mới");
+        cleanup.maNhanHieuList.push(healedDon1.maNhanHieu);
+        assert.ok(healedDon1.idGCN_NH);
+        const orphanGcn1 = await GCN_NH.findByPk(healedDon1.idGCN_NH);
+        cleanup.gcnIds.push(orphanGcn1.id);
+        assert.equal(orphanGcn1.maNhanHieu, healedDon1.maNhanHieu);
+        assert.equal(orphanGcn1.idKhachHang, null);
+
+        const healedDon2 = await DonDangKy.findByPk(orphanDon2Code);
+        assert.equal(healedDon2.maNhanHieu, null, "don2.maNhanHieu mồ côi không có brandInput phải được làm sạch về null");
+        assert.ok(healedDon2.idGCN_NH);
+        const orphanGcn2 = await GCN_NH.findByPk(healedDon2.idGCN_NH);
+        cleanup.gcnIds.push(orphanGcn2.id);
+        assert.equal(orphanGcn2.maNhanHieu, null);
+        assert.equal(orphanGcn2.idKhachHang, kh.id);
+
+        // 3. CONG_BAO_B creates GCN_NH from legacy DonDangKy with orphan idKhachHang=0, idDoiTac, maNhanHieu=2470
+        const cbBatchRes = await call(createAutoFillBatch, {
+            body: {
+                loaiImportCode: "IMP-02",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: orphanSoDon3,
+                        soBang: orphanSoBang3,
+                        soCongBao: "460",
+                        ngayCongBo: "2026-03-01",
+                    },
+                ],
+            },
+        });
+        assert.equal(cbBatchRes.status, 201, JSON.stringify(cbBatchRes.body));
+        const cbBatchId = cbBatchRes.body.data.id;
+        cleanup.batchIds.push(cbBatchId);
+        await call(submitAutoFillBatch, { params: { id: String(cbBatchId) } });
+        const applyCbRes = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(cbBatchId) },
+        });
+        assert.equal(applyCbRes.status, 200, JSON.stringify(applyCbRes.body));
+        const orphanGcn3 = await GCN_NH.findOne({ where: { soBang: orphanSoBang3 } });
+        assert.ok(orphanGcn3);
+        cleanup.gcnIds.push(orphanGcn3.id);
+        assert.equal(orphanGcn3.maNhanHieu, null);
+        assert.equal(orphanGcn3.idKhachHang, null);
+        assert.equal(orphanGcn3.idDoiTac, null);
+
+        // 4. Per-item error context on applyAutoFillBatch failure (invalid Nice class)
+        const errBatchRes = await call(createAutoFillBatch, {
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        dongSo: 7,
+                        soDon: `4-2025-ERR${String(stamp).slice(-4)}`,
+                        tenNhanHieu: `VTN_ERR_${stamp}`,
+                        maSPDVList: ["999"],
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(errBatchRes.status, 201);
+        const errBatchId = errBatchRes.body.data.id;
+        cleanup.batchIds.push(errBatchId);
+        await call(submitAutoFillBatch, { params: { id: String(errBatchId) } });
+        const errApplyRes = await call(applyAutoFillBatchWithDeps, { params: { id: String(errBatchId) } });
+        assert.equal(errApplyRes.status, 400);
+        assert.ok(
+            errApplyRes.body.message.startsWith(`Dòng 7 (Số đơn 4-2025-ERR${String(stamp).slice(-4)}):`),
+            `Thông báo lỗi phải gắn ngữ cảnh dòng/số đơn, nhận: ${errApplyRes.body.message}`
+        );
+        const failLog = await AutoFillAuditLog.findOne({
+            where: { batchId: errBatchId, action: "APPLY_FAILED" },
+        });
+        assert.ok(failLog);
+        assert.equal(failLog.detailJson.failedItem.dongSo, 7);
+
+        // --- Fuzzy Match + Mandatory New Customer Approval Gate (IMP-04) ---
+        const fuzzyTargetKH = await KhachHangCuoi.create({
+            maKhachHang: `FZ${String(stamp).slice(-5)}`,
+            tenVietTatKH: `LEPINE_${String(stamp).slice(-4)}`,
+            tenKhachHang: `CÔNG TY TNHH SẢN XUẤT GIẤY MYLAN ${stamp}`,
+            diaChi: "Hà Nội",
+            daXoa: false,
+        });
+        cleanup.khIds.push(fuzzyTargetKH.id);
+
+        const khCountBeforeGate = await KhachHangCuoi.count();
+        const gateSoDonFuzzy = `4-2025-F1${String(stamp).slice(-4)}`;
+        const gateSoDonNew = `4-2025-N1${String(stamp).slice(-4)}`;
+        const gateBatchRes = await call(createAutoFillBatch, {
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: gateSoDonFuzzy,
+                        tenNhanHieu: `VTN_FUZZY_${stamp}`,
+                        tenChuDonTrenDon: `Công ty TNHH giấy MYLAN ${stamp}`,
+                        diaChiTrenDon: "Hà Nội",
+                        autoCreateGUQIfMissing: false,
+                    },
+                    {
+                        soDon: gateSoDonNew,
+                        tenNhanHieu: `VTN_BRANDNEW_${stamp}`,
+                        tenChuDonTrenDon: `ZORBAX QUANTUM ENTERPRISE ${stamp}`,
+                        diaChiTrenDon: "Đà Nẵng",
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(gateBatchRes.status, 201, JSON.stringify(gateBatchRes.body));
+        const gateBatchId = gateBatchRes.body.data.id;
+        cleanup.batchIds.push(gateBatchId);
+
+        const gItemFuzzy = gateBatchRes.body.data.items.find((i) => i.soDon === gateSoDonFuzzy);
+        const gItemNew = gateBatchRes.body.data.items.find((i) => i.soDon === gateSoDonNew);
+        const rpFuzzy = gItemFuzzy.currentDbSnapshotJson.resolutionPreview;
+        const rpNew = gItemNew.currentDbSnapshotJson.resolutionPreview;
+
+        assert.equal(rpFuzzy.customerStatus, "NEEDS_REVIEW_FUZZY");
+        assert.ok(rpFuzzy.candidateCustomers.length >= 1 && rpFuzzy.candidateCustomers.length <= 3);
+        assert.equal(rpFuzzy.candidateCustomers[0].id, fuzzyTargetKH.id);
+        assert.ok(rpFuzzy.candidateCustomers[0].score >= 90);
+        assert.equal(gItemFuzzy.trangThaiDoiSoat, "CAN_TRA_SOAT");
+
+        assert.equal(rpNew.customerStatus, "PENDING_NEW_CUSTOMER");
+        assert.deepEqual(rpNew.candidateCustomers, []);
+        assert.equal(gItemNew.trangThaiDoiSoat, "CAN_TRA_SOAT");
+
+        // Submit AND Apply MUST return 400 while unapproved
+        const blockedSubmit = await call(submitAutoFillBatch, { params: { id: String(gateBatchId) } });
+        assert.equal(blockedSubmit.status, 400, JSON.stringify(blockedSubmit.body));
+        assert.equal(blockedSubmit.body.unapprovedCustomerItems.length, 2);
+
+        const blockedApply = await call(applyAutoFillBatchWithDeps, { params: { id: String(gateBatchId) } });
+        assert.equal(blockedApply.status, 400, JSON.stringify(blockedApply.body));
+        assert.equal(await KhachHangCuoi.count(), khCountBeforeGate, "Không được tạo KH mới khi chưa duyệt");
+
+        // Direct findFuzzyCustomerCandidates with preloaded context + caching check
+        const testCtx = await buildBatchResolutionContext([{ soDon: gateSoDonFuzzy }]);
+        const firstFuzzy = await findFuzzyCustomerCandidates(`Công ty TNHH giấy MYLAN ${stamp}`, { context: testCtx });
+        const secondFuzzy = await findFuzzyCustomerCandidates(`Công ty TNHH giấy MYLAN ${stamp}`, { context: testCtx });
+        assert.equal(firstFuzzy[0].id, fuzzyTargetKH.id);
+        assert.deepEqual(firstFuzzy, secondFuzzy);
+
+        // Bulk-review: select existing KH for fuzzy item, approveCreateNewCustomer=true for brand-new item
+        const approveBulkRes = await call(bulkReviewAutoFillItems, {
+            params: { id: String(gateBatchId) },
+            user: { maNhanSu: "STAFF_VTN", role: "staff" },
+            body: {
+                items: [
+                    {
+                        id: gItemFuzzy.id,
+                        normalizedPayloadJson: { idKhachHang: fuzzyTargetKH.id },
+                    },
+                    {
+                        id: gItemNew.id,
+                        normalizedPayloadJson: { approveCreateNewCustomer: true },
+                    },
+                ],
+            },
+        });
+        assert.equal(approveBulkRes.status, 200, JSON.stringify(approveBulkRes.body));
+        const appItemFuzzy = approveBulkRes.body.items.find((i) => i.id === gItemFuzzy.id);
+        const appItemNew = approveBulkRes.body.items.find((i) => i.id === gItemNew.id);
+        assert.equal(appItemFuzzy.currentDbSnapshotJson.resolutionPreview.customerStatus, "MATCHED_EXISTING");
+        assert.equal(appItemFuzzy.currentDbSnapshotJson.resolutionPreview.customerMatchBy, "MANUAL_SELECTED");
+        assert.equal(appItemFuzzy.normalizedPayloadJson.approveCreateNewCustomer, false);
+        assert.equal(appItemFuzzy.trangThaiDoiSoat, "CHO_DUYET");
+
+        assert.equal(appItemNew.currentDbSnapshotJson.resolutionPreview.customerStatus, "WILL_CREATE_NEW");
+        assert.equal(appItemNew.trangThaiDoiSoat, "CHO_DUYET");
+
+        // Now submit & apply succeed, creating EXACTLY 1 new KhachHangCuoi
+        const okSubmit = await call(submitAutoFillBatch, { params: { id: String(gateBatchId) } });
+        assert.equal(okSubmit.status, 200, JSON.stringify(okSubmit.body));
+        const okApply = await call(applyAutoFillBatchWithDeps, { params: { id: String(gateBatchId) } });
+        assert.equal(okApply.status, 200, JSON.stringify(okApply.body));
+        assert.equal(await KhachHangCuoi.count(), khCountBeforeGate + 1, "Chỉ được tạo đúng 1 KH đã duyệt tạo mới");
+
+        const gateDonFuzzy = await DonDangKy.findOne({ where: { soDon: gateSoDonFuzzy, daXoa: false } });
+        const gateDonNew = await DonDangKy.findOne({ where: { soDon: gateSoDonNew, daXoa: false } });
+        assert.ok(gateDonFuzzy && gateDonNew);
+        cleanup.maDonList.push(gateDonFuzzy.maDonDangKy, gateDonNew.maDonDangKy);
+        if (gateDonFuzzy.maNhanHieu) cleanup.maNhanHieuList.push(gateDonFuzzy.maNhanHieu);
+        if (gateDonNew.maNhanHieu) cleanup.maNhanHieuList.push(gateDonNew.maNhanHieu);
+        assert.equal(gateDonFuzzy.idKhachHang, fuzzyTargetKH.id);
+        assert.ok(gateDonNew.idKhachHang && gateDonNew.idKhachHang !== fuzzyTargetKH.id);
+        cleanup.khIds.push(gateDonNew.idKhachHang);
+
+        // Verify benign existing-don diffs do NOT push to CAN_TRA_SOAT
+        const benignBatchRes = await call(createAutoFillBatch, {
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: donUnchanged.soDon,
+                        tenNhanHieu: nhUnchanged.tenNhanHieu,
+                        ngayNopDon: "2024-02-01",
+                        trangThaiVuViec: "1",
+                        daiDienSHTT: "SHTT IPAC",
+                        tenChuDonTrenDon: kh.tenKhachHang,
+                        diaChiTrenDon: (kh.diaChi || "Hà Nội") + "...",
+                        maSPDVList: [c1],
+                        spdvDetails: [{ maSPDV: c1, danhMucChiTietSPDV: "Mô tả cũ giữ nguyên!!!" }],
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(benignBatchRes.status, 201, JSON.stringify(benignBatchRes.body));
+        cleanup.batchIds.push(benignBatchRes.body.data.id);
+        assert.equal(benignBatchRes.body.data.items[0].matchStatus, "MATCH_UNCHANGED");
+        assert.notEqual(benignBatchRes.body.data.items[0].trangThaiDoiSoat, "CAN_TRA_SOAT");
+
+        console.log("✅ Integration & regression tests (IMP-01/02/03/04, GCN sync, bulk-review, orphan FK self-heal, fuzzy gate, benign diff suppression, error context, rollback cleanup): ĐẠT");
     } finally {
         for (const fp of cleanup.files) {
             if (fs.existsSync(fp)) {
@@ -1024,6 +1520,7 @@ async function runIntegrationTests() {
 async function main() {
     await runParserUnitTests();
     await runSsrfAndImageHelperTests();
+    await runFuzzyMatchAndSeverityUnitTests();
     await runIntegrationTests();
     console.log("🎉 Tất cả kiểm thử AutoFill IMP-04 (VietnamTrademarkNet) đều ĐẠT!");
 }
