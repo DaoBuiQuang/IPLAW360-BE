@@ -24,6 +24,25 @@ const toDateString = (val) => {
     return parsed.format("YYYY-MM-DD");
 };
 
+export const KH_ECERT_MANDATORY_DATE = "2025-09-30";
+
+/**
+ * Xác định hình thức văn bằng KH (false = Bản giấy, true = Bản điện tử):
+ * - Nếu client chủ động truyền giá trị (true/false/1/0/'true'/'false'), tôn trọng tuyệt đối.
+ * - Nếu không truyền và có fallbackValue (khi edit GCN đã tồn tại), giữ nguyên giá trị cũ.
+ * - Mặc định khi tạo mới: ngayCapBang >= '2025-09-30' -> true, ngược lại -> false.
+ */
+export const resolveLaVanBangDienTuKH = (rawValue, ngayCapBang, fallbackValue = undefined) => {
+    if (rawValue !== undefined && rawValue !== null && rawValue !== "") {
+        return rawValue === true || rawValue === "true" || rawValue === 1 || rawValue === "1";
+    }
+    if (fallbackValue !== undefined) {
+        return Boolean(fallbackValue);
+    }
+    const capStr = toDateString(ngayCapBang);
+    return Boolean(capStr && capStr >= KH_ECERT_MANDATORY_DATE);
+};
+
 export const todayKH = () => {
     return new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
 };
@@ -114,7 +133,7 @@ export const computeHanTraLoiTuChoiKH = (ngayNhanTB, loaiThongBao = "NOI_DUNG_60
 };
 
 /**
- * 3b. Gia hạn trả lời từ chối tạm thời (tối đa 01 lần) = hanHienTai + soNgayGiaHan (mặc định 60 ngày)
+ * 3b. Gia hạn trả lời từ chối tạm thời (không giới hạn số lần) = hanHienTai + soNgayGiaHan (mặc định 60 ngày)
  */
 export const computeHanGiaHanTuChoiKH = (hanHienTai, soNgayGiaHan = 60) => {
     if (isEmptyDate(hanHienTai)) return null;

@@ -39,6 +39,10 @@ export const LichSuGiaHan_KH = sequelize.define("LichSuGiaHan_KH", {
         type: DataTypes.DATEONLY,
         allowNull: true,
     },
+    soNgayGiaHan: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
     hanTraLoiGiaHan: {
         type: DataTypes.DATEONLY,
         allowNull: true,

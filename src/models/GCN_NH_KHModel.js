@@ -216,7 +216,7 @@ export const GCN_NH_KH = sequelize.define("GCN_NH_KH", {
     laVanBangDienTu: {
         type: DataTypes.BOOLEAN,
         allowNull: false,
-        defaultValue: true,
+        defaultValue: false,
     },
     fileVanBangDienTu: {
         type: DataTypes.STRING(500),

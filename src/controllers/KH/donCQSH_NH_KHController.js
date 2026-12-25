@@ -252,11 +252,20 @@ export const approveDonCQSH_KH = async (record, payload = {}, transaction) => {
         const dsSPDVOverride = payload.dsSPDV || changes.dsSPDV;
         if (Array.isArray(dsSPDVOverride) && dsSPDVOverride.length > 0) {
             await DonDK_SPDV_KH.bulkCreate(
-                dsSPDVOverride.map((sp) => ({
-                    maDonDangKy: maDonDangKyMoi,
-                    maSPDV: typeof sp === "object" ? sp.maSPDV : sp,
-                    isAutoImport: false,
-                })),
+                dsSPDVOverride.map((sp) => {
+                    const isObj = typeof sp === "object" && sp !== null;
+                    const rawDetail = isObj
+                        ? (sp.danhMucChiTietSPDV !== undefined ? sp.danhMucChiTietSPDV : sp.danhSachChiTiet)
+                        : null;
+                    return {
+                        maDonDangKy: maDonDangKyMoi,
+                        maSPDV: isObj ? sp.maSPDV : sp,
+                        danhMucChiTietSPDV: rawDetail !== undefined && rawDetail !== null && String(rawDetail).trim() !== ""
+                            ? String(rawDetail).trim()
+                            : null,
+                        isAutoImport: false,
+                    };
+                }),
                 { transaction }
             );
         } else {
@@ -269,6 +278,7 @@ export const approveDonCQSH_KH = async (record, payload = {}, transaction) => {
                     spdvCuList.map((sp) => ({
                         maDonDangKy: maDonDangKyMoi,
                         maSPDV: sp.maSPDV,
+                        danhMucChiTietSPDV: sp.danhMucChiTietSPDV ?? null,
                         isAutoImport: sp.isAutoImport,
                     })),
                     { transaction }

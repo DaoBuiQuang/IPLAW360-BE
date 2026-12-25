@@ -29,58 +29,8 @@ export const runCambodiaDeadlineMaintenance = async ({ today = todayKH() } = {})
 
     try {
         await sequelize.transaction(async (transaction) => {
-            // 1. Quét thông báo từ chối tạm thời quá hạn chưa trả lời
-            const unansweredExaminations = await LichSuThamDinh_KH.findAll({
-                where: {
-                    ngayTraLoiThongBaoTuChoi: { [Op.is]: null },
-                    daHetHanTuBo: { [Op.ne]: true },
-                },
-                include: [
-                    {
-                        model: LichSuGiaHan_KH,
-                        as: "giaHanList",
-                        required: false,
-                        attributes: ["id", "lanGiaHan", "hanTraLoiGiaHan"],
-                    },
-                ],
-                transaction,
-            });
-
-            const expiredExamIds = [];
-            const expiredMaDonList = new Set();
-
-            for (const ls of unansweredExaminations) {
-                const giaHanDates = (ls.giaHanList || [])
-                    .map((g) => g.hanTraLoiGiaHan)
-                    .filter(Boolean)
-                    .sort();
-                const latestGiaHanDate = giaHanDates.length > 0 ? giaHanDates[giaHanDates.length - 1] : null;
-                const effectiveDeadline = latestGiaHanDate || ls.hanTraLoiGiaHan || ls.hanTraLoi;
-                if (effectiveDeadline && effectiveDeadline < today) {
-                    expiredExamIds.push(ls.id);
-                    if (ls.maDonDangKy) expiredMaDonList.add(ls.maDonDangKy);
-                }
-            }
-
-            if (expiredExamIds.length > 0) {
-                await LichSuThamDinh_KH.update(
-                    { daHetHanTuBo: true },
-                    { where: { id: { [Op.in]: expiredExamIds } }, transaction }
-                );
-                const [updatedApps] = await DonDangKyNhanHieu_KH.update(
-                    { trangThaiHoSoKH: "HET_HIEU_LUC_TU_BO" },
-                    {
-                        where: {
-                            maDonDangKy: { [Op.in]: [...expiredMaDonList] },
-                            idGCN_NH: { [Op.is]: null },
-                            trangThaiVuViec: { [Op.ne]: "5" },
-                            trangThaiHoSoKH: { [Op.notIn]: ["HET_HIEU_LUC_TU_BO", "DA_CAP_VAN_BANG_DIEN_TU"] },
-                        },
-                        transaction,
-                    }
-                );
-                summary.expiredApplicationsCount = Number(updatedApps) || 0;
-            }
+            // 1. TẮT tự động chuyển HET_HIEU_LUC_TU_BO / daHetHanTuBo khi quá hạn trả lời TB từ chối:
+            //    Campuchia cho phép gia hạn không giới hạn và nhân viên chủ động quyết định bỏ/đóng đơn.
 
             // 2. Văn bằng KH hết hạn phản đối (90 ngày) không có phản đối đang giải quyết -> DANG_CO_HIEU_LUC_ON_DINH
             const candidatePublishedGCNs = await GCN_NH_KH.findAll({
@@ -117,36 +67,8 @@ export const runCambodiaDeadlineMaintenance = async ({ today = todayKH() } = {})
                 }
             }
 
-            // 3. Phản đối quá hạn nộp phản biện (45 ngày) -> TU_BO_DO_QUA_HAN + hủy văn bằng
-            const expiredOppositions = await PhanDoiGCN_NH_KH.findAll({
-                where: {
-                    ketQuaPhanDoi: "DANG_GIAI_QUYET",
-                    ngayNopPhanBien: { [Op.is]: null },
-                    hanNopPhanBien: { [Op.lt]: today },
-                },
-                attributes: ["id", "idGCN_NH"],
-                raw: true,
-                transaction,
-            });
-
-            if (expiredOppositions.length > 0) {
-                const oppIds = expiredOppositions.map((o) => o.id);
-                const gcnIdsToCancel = [...new Set(expiredOppositions.map((o) => o.idGCN_NH))];
-                await PhanDoiGCN_NH_KH.update(
-                    { ketQuaPhanDoi: "TU_BO_DO_QUA_HAN", ngayQuyetDinh: today },
-                    { where: { id: { [Op.in]: oppIds } }, transaction }
-                );
-                await GCN_NH_KH.update(
-                    {
-                        trangThaiHieuLucKH: "BI_HUY_BO",
-                        tinhTrangPhapLy: "BI_HUY_BO",
-                        lyDoChamDutHuyBo: "BI_HUY_BO_BEN_THU_BA",
-                        ngayChamDutHuyBo: today,
-                    },
-                    { where: { id: { [Op.in]: gcnIdsToCancel } }, transaction }
-                );
-                summary.expiredOppositionsCount = oppIds.length;
-            }
+            // 3. TẮT tự động hủy bỏ văn bằng khi phản đối quá hạn nộp phản biện:
+            //    Nhân viên tự cập nhật quyết định thực tế từ Cục SHTT Campuchia.
 
             // 4. Đồng bộ tinhTrangAffidavit cho văn bằng active chưa nộp/chưa ghi nhận
             const activeUnfiledGCNs = await GCN_NH_KH.findAll({
@@ -273,8 +195,7 @@ export const computeCambodiaAlertsSummary = async ({
     const aheadDate = dayjs(today).add(safeDays, "day").format("YYYY-MM-DD");
 
     const counts = {
-        banGocGUQ: initAlertBucket(),
-        banGocUuTien: initAlertBucket(),
+        hoanThanhTaiLieu: initAlertBucket(),
         traLoiTuChoiTamThoi: initAlertBucket(),
         phanDoiSauCapBang: initAlertBucket(),
         phanBienPhanDoi: initAlertBucket(),
@@ -285,7 +206,10 @@ export const computeCambodiaAlertsSummary = async ({
     const items = [];
 
     const activeDonWhere = {
-        trangThaiVuViec: { [Op.ne]: "5" },
+        [Op.or]: [
+            { trangThaiVuViec: { [Op.is]: null } },
+            { trangThaiVuViec: { [Op.ne]: "5" } },
+        ],
         trangThaiHoSoKH: { [Op.ne]: "HET_HIEU_LUC_TU_BO" },
     };
 
@@ -296,8 +220,7 @@ export const computeCambodiaAlertsSummary = async ({
     };
 
     const [
-        guqDons,
-        prioDons,
+        docCompletionDons,
         officeActionDons,
         oppositionWindowGcns,
         oppositionDefenseList,
@@ -308,20 +231,19 @@ export const computeCambodiaAlertsSummary = async ({
         DonDangKyNhanHieu_KH.findAll({
             where: {
                 ...activeDonWhere,
-                trangThaiBanGocGUQ: { [Op.ne]: "DA_NOP_BAN_GOC" },
-                hanNopBanGocGUQ: { [Op.lte]: aheadDate },
+                idGCN_NH: { [Op.is]: null },
+                [Op.and]: [
+                    {
+                        [Op.or]: [
+                            { soBang: { [Op.is]: null } },
+                            { soBang: "" },
+                        ],
+                    },
+                ],
+                ngayHoanThanhHoSoTaiLieu: { [Op.is]: null },
+                ngayHoanThanhHoSoTaiLieu_DuKien: { [Op.lte]: aheadDate },
             },
-            attributes: ["maDonDangKy", "soDon", "maHoSo", "hanNopBanGocGUQ", "trangThaiBanGocGUQ"],
-            raw: true,
-        }),
-        DonDangKyNhanHieu_KH.findAll({
-            where: {
-                ...activeDonWhere,
-                coQuyenUuTien: true,
-                daNopBanGocUuTien: { [Op.ne]: true },
-                hanNopBanGocUuTien: { [Op.lte]: aheadDate },
-            },
-            attributes: ["maDonDangKy", "soDon", "maHoSo", "hanNopBanGocUuTien"],
+            attributes: ["maDonDangKy", "soDon", "maHoSo", "ngayHoanThanhHoSoTaiLieu_DuKien"],
             raw: true,
         }),
         DonDangKyNhanHieu_KH.findAll({
@@ -396,15 +318,8 @@ export const computeCambodiaAlertsSummary = async ({
         }
     };
 
-    for (const d of guqDons) {
-        pushAlert("banGocGUQ", d.hanNopBanGocGUQ, {
-            maDonDangKy: d.maDonDangKy,
-            soDon: d.soDon,
-            maHoSo: d.maHoSo,
-        });
-    }
-    for (const d of prioDons) {
-        pushAlert("banGocUuTien", d.hanNopBanGocUuTien, {
+    for (const d of docCompletionDons) {
+        pushAlert("hoanThanhTaiLieu", d.ngayHoanThanhHoSoTaiLieu_DuKien, {
             maDonDangKy: d.maDonDangKy,
             soDon: d.soDon,
             maHoSo: d.maHoSo,

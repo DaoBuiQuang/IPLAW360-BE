@@ -38,6 +38,7 @@ import * as vnDates from "../src/utils/gcnDateHelper.js";
 import {
     createApplication_KH,
     updateApplication_KH,
+    getAllApplication_KH,
     getApplicationById_KH,
     getFullApplicationDetail_KH,
     tinhHanTraLoi,
@@ -46,6 +47,7 @@ import { addGiayUyQuyen, updateGiayUyQuyen } from "../src/controllers/giayUyQuye
 import { addAffidavit, editAffidavit } from "../src/controllers/KH/affidavitController.js";
 import { createApplication_GH_KH, updateApplication_GH_KH } from "../src/controllers/KH/giaHanNhanHieu_KHController.js";
 import {
+    addGCN_NH_Cam,
     createGCNFromApplication_CAM,
     getGCN_NHsCAM,
     getGCN_NH_CAMDetail,
@@ -191,7 +193,15 @@ async function runUnitDateFormulaTests() {
     // 7. General POA KH 10 years
     assert.equal(camDates.computeGeneralPOAKHExpiry("2024-02-29"), "2034-02-28");
 
-    console.log("✅ Unit test: 8 công thức thời hạn Campuchia + năm nhuận/cuối tháng ĐẠT");
+    // 8. Paper vs e-cert default rule (mandatory e-cert from 2025-09-30)
+    assert.equal(camDates.resolveLaVanBangDienTuKH(undefined, "2025-09-29"), false);
+    assert.equal(camDates.resolveLaVanBangDienTuKH(undefined, "2025-09-30"), true);
+    assert.equal(camDates.resolveLaVanBangDienTuKH(undefined, null), false);
+    assert.equal(camDates.resolveLaVanBangDienTuKH(false, "2026-01-01"), false);
+    assert.equal(camDates.resolveLaVanBangDienTuKH(true, "2020-01-01"), true);
+    assert.equal(camDates.resolveLaVanBangDienTuKH(undefined, "2026-01-01", false), false);
+
+    console.log("✅ Unit test: 9 công thức thời hạn & hình thức văn bằng Campuchia + năm nhuận/cuối tháng ĐẠT");
 }
 
 async function main() {
@@ -238,9 +248,9 @@ async function main() {
         cleanup.hoSoMaList.push(hsMa);
 
         // =========================================================================
-        // 1. KIỂM TRA VALIDATION PHÁP LÝ ĐƠN ĐK KH + GUQ 10 NĂM
+        // 1. KIỂM TRA QUY TRÌNH THỰC TẾ ĐƠN ĐK KH + GUQ (KHÔNG ÉP +10 NĂM)
         // =========================================================================
-        // 1a. GUQ chung KH tự tính 10 năm; GUQ VN KHÔNG tự tính
+        // 1a. GUQ chung KH bỏ trống ngayHetHan -> giữ null (không tự ép +10 năm); truyền tay -> lưu đúng; GUQ VN giữ nguyên
         let r = await call(addGiayUyQuyen, {
             soGUQ: `GUQ-KH-${stamp}`,
             idKhachHang: khForeign.id,
@@ -250,7 +260,19 @@ async function main() {
         });
         assert.equal(r.status, 201, JSON.stringify(r.body));
         cleanup.guqIds.push(r.body.id);
-        assert.equal(r.body.ngayHetHan, "2034-03-01", "GUQ chung KH phải tự tính +10 năm");
+        assert.equal(r.body.ngayHetHan ?? null, null, "GUQ chung KH không được tự ép +10 năm");
+
+        r = await call(addGiayUyQuyen, {
+            soGUQ: `GUQ-KH-EXP-${stamp}`,
+            idKhachHang: khForeign.id,
+            maQuocGia: "KH",
+            loaiGUQ: 1,
+            ngayUyQuyen: "2024-03-01",
+            ngayHetHan: "2026-03-01",
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.guqIds.push(r.body.id);
+        assert.equal(r.body.ngayHetHan, "2026-03-01", "GUQ KH phải lưu đúng ngày hết hạn do nhân viên nhập");
 
         r = await call(addGiayUyQuyen, {
             soGUQ: `GUQ-VN-${stamp}`,
@@ -263,38 +285,32 @@ async function main() {
         cleanup.guqIds.push(r.body.id);
         assert.equal(r.body.ngayHetHan ?? null, null, "GUQ VN tuyệt đối không được tự tính 10 năm");
 
-        // 1b. Chặn dấu hiệu không nhìn thấy / màu đơn lẻ (INVALID_MARK_TYPE)
+        // 1b & 1c. KHÔNG còn chặn cứng INVALID_MARK_TYPE & LOCAL_AGENT_REQUIRED
         r = await call(createApplication_KH, {
-            maHoSo: hsMa,
-            soDon: `KH-INV-MARK-${stamp}`,
-            idKhachHang: khForeign.id,
-            daiDienSHTT: "IPAC",
-            diaChiGiaoDichDaiDienKH: "Phnom Penh, Cambodia",
-            loaiDauHieu: "AM_THANH",
-            nhanHieu: { tenNhanHieu: `NH Test ${stamp}` },
-        });
-        assert.equal(r.status, 400);
-        assert.equal(r.body.code, "INVALID_MARK_TYPE");
-
-        // 1c. Chặn chủ đơn nước ngoài thiếu đại diện KH (LOCAL_AGENT_REQUIRED)
-        r = await call(createApplication_KH, {
-            maHoSo: hsMa,
+            maHoSo: `${hsMa}_NO_AGENT`,
             soDon: `KH-NO-AGENT-${stamp}`,
             idKhachHang: khForeign.id,
-            loaiDauHieu: "CHU",
-            nhanHieu: { tenNhanHieu: `NH Test ${stamp}` },
+            nhanHieu: { tenNhanHieu: `NH NoAgent ${stamp}` },
         });
-        assert.equal(r.status, 400);
-        assert.equal(r.body.code, "LOCAL_AGENT_REQUIRED");
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.maDonList.push(r.body.don.maDonDangKy);
+        cleanup.nhanHieuIds.push(r.body.don.maNhanHieu);
 
-        // 1d. Chặn quá hạn quyền ưu tiên 6 tháng (PRIORITY_EXPIRED)
+        // Chặn trùng maHoSoVuViec trong createApplication_KH trả HTTP 400 tiếng Việt
         r = await call(createApplication_KH, {
-            maHoSo: hsMa,
+            maHoSo: `${hsMa}_NO_AGENT`,
+            soDon: `KH-DUP-HS-${stamp}`,
+            idKhachHang: khForeign.id,
+            nhanHieu: { tenNhanHieu: `NH DupHS ${stamp}` },
+        });
+        assert.equal(r.status, 400, JSON.stringify(r.body));
+        assert.ok(r.body.message.includes("đã tồn tại trong hệ thống"), JSON.stringify(r.body));
+
+        // 1d. Giữ lại kiểm tra quá hạn quyền ưu tiên 6 tháng (PRIORITY_EXPIRED)
+        r = await call(createApplication_KH, {
+            maHoSo: `${hsMa}_PRIO_EXP`,
             soDon: `KH-PRIO-EXP-${stamp}`,
             idKhachHang: khForeign.id,
-            daiDienSHTT: "IPAC",
-            diaChiGiaoDichDaiDienKH: "Phnom Penh, Cambodia",
-            loaiDauHieu: "CHU",
             coQuyenUuTien: true,
             ngayUuTien: "2024-01-01",
             ngayNopDon: "2024-08-01",
@@ -305,50 +321,187 @@ async function main() {
 
         // 1e. Chặn tiêu đề nhóm Nice chung chung (GENERIC_CLASS_HEADING_NOT_ALLOWED)
         r = await call(createApplication_KH, {
-            maHoSo: hsMa,
+            maHoSo: `${hsMa}_GEN_NICE`,
             soDon: `KH-GEN-NICE-${stamp}`,
             idKhachHang: khForeign.id,
-            daiDienSHTT: "IPAC",
-            diaChiGiaoDichDaiDienKH: "Phnom Penh, Cambodia",
-            loaiDauHieu: "CHU",
             spdvDetails: [{ maSPDV: spdv.maSPDV, danhMucChiTietSPDV: spdv.tenSPDV }],
             nhanHieu: { tenNhanHieu: `NH Test ${stamp}` },
         });
         assert.equal(r.status, 400);
         assert.equal(r.body.code, "GENERIC_CLASS_HEADING_NOT_ALLOWED");
 
-        // 1f. Chặn gia hạn từ chối lần 2 (MAX_EXTENSION_EXCEEDED)
+        // 1f. Validate soNgayGiaHan không hợp lệ (INVALID_EXTENSION_DAYS)
         r = await call(createApplication_KH, {
-            maHoSo: hsMa,
-            soDon: `KH-MAX-EXT-${stamp}`,
+            maHoSo: `${hsMa}_INV_EXT`,
+            soDon: `KH-INV-EXT-${stamp}`,
             idKhachHang: khForeign.id,
-            daiDienSHTT: "IPAC",
-            diaChiGiaoDichDaiDienKH: "Phnom Penh, Cambodia",
-            loaiDauHieu: "CHU",
             nhanHieu: { tenNhanHieu: `NH Test ${stamp}` },
             lichSuThamDinh: [
                 {
                     lanThamDinh: 1,
                     ngayNhanThongBaoTuChoiTD: "2025-01-01",
                     loaiThongBao: "NOI_DUNG_60_NGAY",
-                    giaHanList: [
-                        { lanGiaHan: 1, ngayYeuCauGiaHan: "2025-02-01" },
-                        { lanGiaHan: 2, ngayYeuCauGiaHan: "2025-03-01" },
-                    ],
+                    giaHanList: [{ lanGiaHan: 1, ngayYeuCauGiaHan: "2025-02-01", soNgayGiaHan: 0 }],
                 },
             ],
         });
         assert.equal(r.status, 400);
-        assert.equal(r.body.code, "MAX_EXTENSION_EXCEEDED");
+        assert.equal(r.body.code, "INVALID_EXTENSION_DAYS");
 
-        // 1g. Tạo đơn KH hợp lệ với spdvDetails, bản quét GUQ, quyền ưu tiên & 1 lần gia hạn từ chối
+        // 1f-b. Cho phép gia hạn liên tiếp 3 lần (ưu tiên ngayCapGiaHan + soNgayGiaHan, fallback nối tiếp) & xóa sạch gia hạn không lỗi FK
+        r = await call(createApplication_KH, {
+            maHoSo: `${hsMa}_MULTI_EXT`,
+            soDon: `KH-MULTI-EXT-${stamp}`,
+            idKhachHang: khForeign.id,
+            trangThaiDon: "Thông báo từ chối tạm thời / Yêu cầu sửa đổi",
+            trangThaiHoSoKH: "THONG_BAO_TU_CHOI_TAM_THOI",
+            trangThaiVuViec: "1",
+            nhanHieu: { tenNhanHieu: `NH MultiExt ${stamp}` },
+            lichSuThamDinh: [
+                {
+                    lanThamDinh: 1,
+                    ngayNhanThongBaoTuChoiTD: "2025-01-01",
+                    loaiThongBao: "NOI_DUNG_60_NGAY",
+                    giaHanList: [
+                        // Lần 1 có ngayCapGiaHan: 2025-03-10 + 60 = 2025-05-09
+                        { ngayYeuCauGiaHan: "2025-02-20", ngayCapGiaHan: "2025-03-10", soNgayGiaHan: 60 },
+                        // Lần 2 không có ngayCapGiaHan: nối tiếp 2025-05-09 + 60 = 2025-07-08
+                        { ngayYeuCauGiaHan: "2025-05-01", soNgayGiaHan: 60 },
+                        // Lần 3 có ngayCapGiaHan: 2025-07-15 + 30 = 2025-08-14
+                        { ngayYeuCauGiaHan: "2025-07-01", ngayCapGiaHan: "2025-07-15", soNgayGiaHan: 30 },
+                    ],
+                },
+            ],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        const donMultiExt = r.body.don;
+        cleanup.maDonList.push(donMultiExt.maDonDangKy);
+        cleanup.nhanHieuIds.push(donMultiExt.maNhanHieu);
+
+        assert.equal(donMultiExt.hanTraLoi, "2025-08-14", "tinhHanTraLoi phải trả đúng hạn lần gia hạn thứ 3");
+        assert.equal(await tinhHanTraLoi(donMultiExt), "2025-08-14");
+
+        const multiDetail = await call(getApplicationById_KH, { maDonDangKy: donMultiExt.maDonDangKy });
+        assert.equal(multiDetail.status, 200);
+        const ghSaved = multiDetail.body.lichSuThamDinh[0].giaHanList;
+        assert.equal(ghSaved.length, 3);
+        assert.deepEqual(ghSaved.map((g) => g.lanGiaHan), [1, 2, 3]);
+        assert.deepEqual(ghSaved.map((g) => g.soNgayGiaHan), [60, 60, 30]);
+        assert.deepEqual(ghSaved.map((g) => g.hanTraLoiGiaHan), ["2025-05-09", "2025-07-08", "2025-08-14"]);
+        assert.equal(multiDetail.body.laVanBangDienTu, false, "Đơn chưa có GCN phải trả laVanBangDienTu: false");
+
+        // Xóa sạch toàn bộ gia hạn -> không lỗi FK, hanTraLoi quay về hạn gốc 2025-03-02
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donMultiExt.maDonDangKy,
+            lichSuThamDinh: [
+                {
+                    lanThamDinh: 1,
+                    ngayNhanThongBaoTuChoiTD: "2025-01-01",
+                    loaiThongBao: "NOI_DUNG_60_NGAY",
+                    giaHanList: [],
+                },
+            ],
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.hanTraLoi, "2025-03-02", "Sau khi xóa hết gia hạn, hanTraLoi phải quay về hạn gốc");
+        assert.equal(await LichSuGiaHan_KH.count({ where: { maDonDangKy: donMultiExt.maDonDangKy } }), 0);
+
+        // Phục hồi trạng thái khi gia hạn tiếp vượt qua hôm nay trên đơn HET_HIEU_LUC_TU_BO
+        const futureDate = camDates.todayKH().replace(/^\d{4}/, (y) => String(Number(y) + 1));
+        await DonDangKyNhanHieu_KH.update(
+            { trangThaiHoSoKH: "HET_HIEU_LUC_TU_BO" },
+            { where: { maDonDangKy: donMultiExt.maDonDangKy } }
+        );
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donMultiExt.maDonDangKy,
+            lichSuThamDinh: [
+                {
+                    lanThamDinh: 1,
+                    ngayNhanThongBaoTuChoiTD: "2025-01-01",
+                    loaiThongBao: "NOI_DUNG_60_NGAY",
+                    daHetHanTuBo: true,
+                    giaHanList: [{ ngayYeuCauGiaHan: camDates.todayKH(), soNgayGiaHan: 30, hanTraLoiGiaHan: futureDate }],
+                },
+            ],
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.trangThaiHoSoKH, "THONG_BAO_TU_CHOI_TAM_THOI");
+        const recoveredLS = await LichSuThamDinh_KH.findOne({ where: { maDonDangKy: donMultiExt.maDonDangKy } });
+        assert.equal(Boolean(recoveredLS.daHetHanTuBo), false);
+
+        // 1f-c. Quá hạn TB từ chối với trạng thái viết khác hoa/thường & sắp xếp NULLS LAST + filter + chống SQLi
+        r = await call(createApplication_KH, {
+            laDonTiepNhan: true,
+            soDon: `KH-OVERDUE-${stamp}`,
+            kenhNopDon: "MADRID",
+            trangThaiDon: "Đang thẩm định (Hình thức & Nội dung)",
+            trangThaiHoSoKH: "DANG_THAM_DINH",
+            trangThaiVuViec: "1",
+            nhanHieu: { tenNhanHieu: `NH Overdue ${stamp}` },
+            lichSuThamDinh: [
+                {
+                    lanThamDinh: 1,
+                    ngayNhanThongBaoTuChoiTD: "2020-01-01",
+                    loaiThongBao: "NOI_DUNG_60_NGAY",
+                },
+            ],
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        const donOverdue = r.body.don;
+        cleanup.maDonList.push(donOverdue.maDonDangKy);
+        cleanup.nhanHieuIds.push(donOverdue.maNhanHieu);
+        assert.equal(donOverdue.hanTraLoi, "2020-03-01", "Không phụ thuộc chữ hoa/thường trạng thái đơn");
+        assert.equal(donOverdue.hanXuLy, null, "Đang chờ trả lời TB từ chối thì hanXuLy phải null");
+
+        const listSortRes = await call(getAllApplication_KH, {
+            searchText: `KH-OVERDUE-${stamp}`,
+            fields: ["maDonDangKy", "soDon", "hanTraLoi", "trangThaiHoSoKH", "kenhNopDon"],
+            filterCondition: { sortByHanTraLoi: true },
+            pageIndex: 1,
+            pageSize: 10,
+        });
+        assert.equal(listSortRes.status, 200, JSON.stringify(listSortRes.body));
+        assert.equal(listSortRes.body.data[0].maDonDangKy, donOverdue.maDonDangKy);
+
+        // Kiểm tra sắp xếp NULLS LAST trên tập chứa cả đơn quá hạn lẫn đơn hanTraLoi = NULL
+        const listNullsLastRes = await call(getAllApplication_KH, {
+            searchText: String(stamp),
+            fields: ["maDonDangKy", "hanTraLoi", "trangThaiHoSoKH", "kenhNopDon"],
+            filterCondition: { sortByHanTraLoi: true },
+            pageIndex: 1,
+            pageSize: 20,
+        });
+        assert.equal(listNullsLastRes.status, 200, JSON.stringify(listNullsLastRes.body));
+        const firstNonNullIdx = listNullsLastRes.body.data.findIndex((x) => x.maDonDangKy === donOverdue.maDonDangKy);
+        assert.equal(firstNonNullIdx, 0, "Đơn quá hạn TB từ chối phải nổi lên đầu danh sách trước các dòng NULL");
+
+        // Filter trangThaiHoSoKH & kenhNopDon
+        const listFilterRes = await call(getAllApplication_KH, {
+            trangThaiHoSoKH: "DANG_THAM_DINH",
+            kenhNopDon: "MADRID",
+            searchText: String(stamp),
+            fields: ["maDonDangKy", "trangThaiHoSoKH", "kenhNopDon"],
+            pageIndex: 1,
+            pageSize: 10,
+        });
+        assert.equal(listFilterRes.status, 200, JSON.stringify(listFilterRes.body));
+        assert.equal(listFilterRes.body.data.length, 1);
+        assert.equal(listFilterRes.body.data[0].maDonDangKy, donOverdue.maDonDangKy);
+
+        // Chống SQL Injection trong searchText
+        const sqliRes = await call(getAllApplication_KH, {
+            searchText: "1' OR '1'='1",
+            pageIndex: 1,
+            pageSize: 5,
+        });
+        assert.ok([200, 404].includes(sqliRes.status), "searchText chứa nháy đơn không được gây lỗi SQL 500");
+
+        // 1g. Tạo đơn KH hợp lệ với spdvDetails, bản quét GUQ (KHÔNG tự tính hạn +1 tháng), quyền ưu tiên & 1 lần gia hạn từ chối
         r = await call(createApplication_KH, {
             maHoSo: hsMa,
             soDon: `KH-VALID-${stamp}`,
             idKhachHang: khForeign.id,
             daiDienSHTT: "IPAC Cambodia",
-            diaChiGiaoDichDaiDienKH: "No. 10, Street 240, Phnom Penh",
-            loaiDauHieu: "KET_HOP",
             ngayNopDon: "2020-05-10",
             trangThaiDon: "Thẩm định nội dung",
             trangThaiVuViec: "1",
@@ -376,8 +529,8 @@ async function main() {
         cleanup.maDonList.push(donKH.maDonDangKy);
         cleanup.nhanHieuIds.push(donKH.maNhanHieu);
 
-        assert.equal(donKH.hanNopBanGocGUQ, "2020-06-10");
-        assert.equal(donKH.hanNopBanGocUuTien, "2020-06-10");
+        assert.equal(donKH.hanNopBanGocGUQ ?? null, null, "Không tự sinh hạn bản gốc GUQ +1 tháng");
+        assert.equal(donKH.hanNopBanGocUuTien ?? null, null, "Không tự sinh hạn bản gốc ưu tiên +1 tháng");
         assert.equal(donKH.soLuongNhomNice, 1);
         assert.equal(donKH.hanTraLoi, "2025-05-01", "tinhHanTraLoi phải lấy từ LichSuGiaHan_KH.hanTraLoiGiaHan");
 
@@ -387,8 +540,126 @@ async function main() {
         const detailDon = await call(getFullApplicationDetail_KH, { maDonDangKy: donKH.maDonDangKy });
         assert.equal(detailDon.status, 200);
         assert.equal(detailDon.body.spdvDetails.length, 1);
+        assert.equal(detailDon.body.spdvDetails[0].tenSPDV, spdv.tenSPDV, "spdvDetails phải kèm tenSPDV");
+        assert.equal(detailDon.body.spdvDetails[0].danhMucChiTietSPDV, "Roasted coffee beans; coffee-based beverages");
         assert.equal(detailDon.body.lichSuThamDinh[0].giaHanList.length, 1);
         assert.equal(donKH.ngayHoanThanhHoSoTaiLieu_DuKien, "2020-07-10", "Đơn ĐK KH phải tự tính hạn hoàn thành tài liệu +2 tháng");
+
+        // 1g-b. Tương thích ngược spdvDetails[].danhSachChiTiet & không chặn 400 khi để trống ở DA_NOP_DON
+        r = await call(createApplication_KH, {
+            maHoSo: `${hsMa}_SPDV_COMPAT`,
+            soDon: `KH-SPDV-COMPAT-${stamp}`,
+            idKhachHang: khForeign.id,
+            trangThaiHoSoKH: "DA_NOP_DON",
+            soBang: `KH-PAPER-${stamp}`,
+            ngayCapBang: "2024-06-15",
+            ngayNopDon: "2023-06-15",
+            laVanBangDienTu: false,
+            soCongBao: `CB-PAPER-${stamp}`,
+            ngayCongBo: "2024-07-01",
+            spdvDetails: [{ maSPDV: spdv.maSPDV, danhSachChiTiet: "Packaged instant noodles" }],
+            nhanHieu: { tenNhanHieu: `NH Paper SPDV ${stamp}` },
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        const donPaper = r.body.don;
+        cleanup.maDonList.push(donPaper.maDonDangKy);
+        cleanup.nhanHieuIds.push(donPaper.maNhanHieu);
+        assert.ok(donPaper.idGCN_NH, "Tạo đơn kèm soBang phải tạo GCN_NH_KH");
+        cleanup.gcnKhIds.push(donPaper.idGCN_NH);
+
+        const paperGcn = await GCN_NH_KH.findByPk(donPaper.idGCN_NH);
+        assert.equal(Boolean(paperGcn.laVanBangDienTu), false, "ngayCapBang < 2025-09-30 & client truyền false phải lưu false");
+        assert.equal(paperGcn.dsNhomSPDV, spdv.maSPDV);
+        assert.equal(paperGcn.chiTietNhomSPDV, `Nhóm ${spdv.maSPDV}: Packaged instant noodles`);
+        assert.equal(paperGcn.ngayMoNopTuyenThe, "2029-06-15");
+        assert.equal(paperGcn.hanChotNopTuyenThe, "2030-06-15");
+        assert.equal(paperGcn.soCongBao, `CB-PAPER-${stamp}`);
+
+        // Kiểm tra getApplicationById_KH & getFullApplicationDetail_KH trả phẳng metadata GCN (không kéo anhBang)
+        const paperDetailById = await call(getApplicationById_KH, { maDonDangKy: donPaper.maDonDangKy });
+        assert.equal(paperDetailById.status, 200);
+        assert.equal(paperDetailById.body.laVanBangDienTu, false);
+        assert.equal(paperDetailById.body.ngayMoNopTuyenThe, "2029-06-15");
+        assert.equal(paperDetailById.body.hanChotNopTuyenThe, "2030-06-15");
+        assert.equal(paperDetailById.body.soCongBao, `CB-PAPER-${stamp}`);
+        assert.equal("anhBang" in paperDetailById.body, false, "Không được select anhBang base64 vào chi tiết đơn");
+        assert.equal(paperDetailById.body.spdvDetails[0].tenSPDV, spdv.tenSPDV);
+        assert.equal(paperDetailById.body.spdvDetails[0].danhMucChiTietSPDV, "Packaged instant noodles");
+
+        const paperFullDetail = await call(getFullApplicationDetail_KH, { maDonDangKy: donPaper.maDonDangKy });
+        assert.equal(paperFullDetail.status, 200);
+        assert.equal(paperFullDetail.body.laVanBangDienTu, false);
+        assert.equal(paperFullDetail.body.ngayMoNopTuyenThe, "2029-06-15");
+        assert.equal(paperFullDetail.body.hanChotNopTuyenThe, "2030-06-15");
+        assert.equal("anhBang" in paperFullDetail.body, false);
+
+        // Kiểm tra getAllApplication_KH batch trả hanNopTuyenThe / ngayMoNopTuyenThe / laVanBangDienTu
+        const paperListRes = await call(getAllApplication_KH, {
+            searchText: `KH-SPDV-COMPAT-${stamp}`,
+            fields: ["maDonDangKy", "ngayMoNopTuyenThe", "hanChotNopTuyenThe", "hanNopTuyenThe", "laVanBangDienTu"],
+            pageIndex: 1,
+            pageSize: 5,
+        });
+        assert.equal(paperListRes.status, 200);
+        assert.equal(paperListRes.body.data[0].ngayMoNopTuyenThe, "2029-06-15");
+        assert.equal(paperListRes.body.data[0].hanChotNopTuyenThe, "2030-06-15");
+        assert.equal(paperListRes.body.data[0].hanNopTuyenThe, "2030-06-15");
+        assert.equal(paperListRes.body.data[0].laVanBangDienTu, false);
+
+        // Đổi ngayCapBang khi CHƯA từng gia hạn -> tự tính lại mốc Affidavit
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donPaper.maDonDangKy,
+            soBang: `KH-PAPER-${stamp}`,
+            ngayCapBang: "2024-08-20",
+            laVanBangDienTu: false,
+            spdvDetails: [{ maSPDV: spdv.maSPDV, danhMucChiTietSPDV: "Dried rice noodles" }],
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        const paperGcnRecomputed = await GCN_NH_KH.findByPk(donPaper.idGCN_NH);
+        assert.equal(paperGcnRecomputed.ngayMoNopTuyenThe, "2029-08-20");
+        assert.equal(paperGcnRecomputed.hanChotNopTuyenThe, "2030-08-20");
+        assert.equal(paperGcnRecomputed.chiTietNhomSPDV, `Nhóm ${spdv.maSPDV}: Dried rice noodles`);
+
+        // Khi ĐÃ có ngayGiaHanGanNhat -> KHÔNG được ghi đè ngược về ngayCapBang
+        await paperGcnRecomputed.update({
+            ngayGiaHanGanNhat: "2034-01-10",
+            ngayMoNopTuyenThe: "2039-01-10",
+            hanChotNopTuyenThe: "2040-01-10",
+            hanNopTuyenThe: "2040-01-10",
+        });
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donPaper.maDonDangKy,
+            soBang: `KH-PAPER-${stamp}`,
+            ngayCapBang: "2024-09-01",
+            laVanBangDienTu: false,
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        const paperGcnProtected = await GCN_NH_KH.findByPk(donPaper.idGCN_NH);
+        assert.equal(paperGcnProtected.ngayMoNopTuyenThe, "2039-01-10", "Không được ghi đè Affidavit khi đã có ngayGiaHanGanNhat");
+        assert.equal(paperGcnProtected.hanChotNopTuyenThe, "2040-01-10");
+
+        // Không chặn 400 khi để trống danhMucChiTietSPDV ở trạng thái DA_NOP_DON
+        r = await call(createApplication_KH, {
+            maHoSo: `${hsMa}_SPDV_EMPTY`,
+            soDon: `KH-SPDV-EMPTY-${stamp}`,
+            idKhachHang: khForeign.id,
+            trangThaiHoSoKH: "DA_NOP_DON",
+            spdvDetails: [{ maSPDV: spdv.maSPDV, danhMucChiTietSPDV: "" }],
+            nhanHieu: { tenNhanHieu: `NH Empty SPDV ${stamp}` },
+        });
+        assert.equal(r.status, 201, "Để trống danhMucChiTietSPDV ở DA_NOP_DON phải lưu được, không chặn 400");
+        cleanup.maDonList.push(r.body.don.maDonDangKy);
+        cleanup.nhanHieuIds.push(r.body.don.maNhanHieu);
+
+        // Kiểm tra addGCN_NH_Cam mặc định bản giấy cho ngayCapBang < 2025-09-30
+        r = await call(addGCN_NH_Cam, {
+            soBang: `KH-ADD-PAPER-${stamp}`,
+            ngayCapBang: "2024-01-10",
+            ngayNopDon: "2023-01-10",
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        cleanup.gcnKhIds.push(r.body.data.id);
+        assert.equal(Boolean(r.body.data.laVanBangDienTu), false);
 
         // 1h. Kiểm tra createApplication_KH, updateApplication_KH và tachDonDangKy_KH với quy tắc +2 tháng & đồng bộ hanXuLy
         r = await call(createApplication_KH, {
@@ -415,6 +686,23 @@ async function main() {
         assert.equal(r.status, 200, JSON.stringify(r.body));
         assert.equal(r.body.data.ngayHoanThanhHoSoTaiLieu_DuKien, "2024-02-29");
         assert.equal(r.body.data.hanXuLy, "2024-02-29");
+
+        // Kiểm tra quy tắc tinhHanXuLy: đã hoàn thành tài liệu + có ngayKQThamDinh_DuKien -> lấy soft deadline; xóa null -> null
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donDoc2M.maDonDangKy,
+            ngayHoanThanhHoSoTaiLieu: "2024-02-15",
+            ngayKQThamDinh_DuKien: "2024-09-15",
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.hanXuLy, "2024-09-15");
+
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donDoc2M.maDonDangKy,
+            ngayKQThamDinh_DuKien: null,
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.ngayKQThamDinh_DuKien, null);
+        assert.equal(r.body.data.hanXuLy, null);
 
         r = await call(tachDonDangKy_KH, {
             maDonDangKyCu: donKH.maDonDangKy,
@@ -632,15 +920,25 @@ async function main() {
         const alertsRes = await call(getCambodiaAlertsSummary, {}, {}, { daysAhead: 30 });
         assert.equal(alertsRes.status, 200);
         assert.ok(alertsRes.body.counts && "affidavit" in alertsRes.body.counts);
+        assert.ok("hoanThanhTaiLieu" in alertsRes.body.counts, "Phải có cảnh báo hoanThanhTaiLieu (+2 tháng)");
+        assert.equal("banGocGUQ" in alertsRes.body.counts, false, "Đã bỏ cảnh báo giả banGocGUQ (+1 tháng)");
+        assert.equal("banGocUuTien" in alertsRes.body.counts, false, "Đã bỏ cảnh báo giả banGocUuTien (+1 tháng)");
 
         const dashRes = await call(getDeadlineDashboard);
         assert.equal(dashRes.status, 200);
-        assert.ok(dashRes.body.khAlerts && "banGocGUQ" in dashRes.body.khAlerts);
+        assert.ok(dashRes.body.khAlerts && "hoanThanhTaiLieu" in dashRes.body.khAlerts);
+        assert.equal("banGocGUQ" in dashRes.body.khAlerts, false);
         assert.ok(dashRes.body.vanBang.VN && dashRes.body.vanBang.VN.hanGiaHan);
 
-        // Kiểm tra cron maintenance không lỗi
+        // Kiểm tra cron maintenance KHÔNG tự đổi đơn quá hạn sang HET_HIEU_LUC_TU_BO
         const cronSummary = await runCambodiaDeadlineMaintenance();
         assert.ok(cronSummary && cronSummary.today);
+        assert.equal(cronSummary.expiredApplicationsCount, 0);
+        assert.equal(cronSummary.expiredOppositionsCount, 0);
+        const donOverdueAfterCron = await DonDangKyNhanHieu_KH.findByPk(donOverdue.maDonDangKy);
+        assert.notEqual(donOverdueAfterCron.trangThaiHoSoKH, "HET_HIEU_LUC_TU_BO", "Cron không được tự hủy đơn quá hạn");
+        const lsOverdueAfterCron = await LichSuThamDinh_KH.findOne({ where: { maDonDangKy: donOverdue.maDonDangKy } });
+        assert.equal(Boolean(lsOverdueAfterCron.daHetHanTuBo), false);
 
         console.log("✅ P1 & P3 Phản đối, Chuyển nhượng VB KH, Li-xăng VB KH, Alerts, Dashboard, Cron ĐẠT");
 
