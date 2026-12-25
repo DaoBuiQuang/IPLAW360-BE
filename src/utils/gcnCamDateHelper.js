@@ -327,13 +327,3 @@ export const isLateRenewal = (ngayNopYCGiaHan, ngayHetHanBang) => {
         hanAnHanGiaHan,
     };
 };
-
-/**
- * 9. Thời hạn Giấy ủy quyền chung tại Campuchia (10 năm kể từ ngày ký)
- */
-export const computeGeneralPOAKHExpiry = (ngayUyQuyen) => {
-    if (isEmptyDate(ngayUyQuyen)) return null;
-    const parsed = dayjs(ngayUyQuyen);
-    if (!parsed.isValid()) return null;
-    return parsed.add(10, "year").format("YYYY-MM-DD");
-};

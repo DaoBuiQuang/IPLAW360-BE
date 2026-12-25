@@ -190,8 +190,8 @@ async function runUnitDateFormulaTests() {
     });
     assert.equal(camDates.isLateRenewal("2026-08-01", "2026-01-31").expiredBeyondGrace, true);
 
-    // 7. General POA KH 10 years
-    assert.equal(camDates.computeGeneralPOAKHExpiry("2024-02-29"), "2034-02-28");
+    // 7. Đã gỡ logic tự tính hạn POA +10 năm của Campuchia
+    assert.equal(typeof camDates.computeGeneralPOAKHExpiry, "undefined", "Không còn helper computeGeneralPOAKHExpiry");
 
     // 8. Paper vs e-cert default rule (mandatory e-cert from 2025-09-30)
     assert.equal(camDates.resolveLaVanBangDienTuKH(undefined, "2025-09-29"), false);
@@ -259,8 +259,19 @@ async function main() {
             ngayUyQuyen: "2024-03-01",
         });
         assert.equal(r.status, 201, JSON.stringify(r.body));
-        cleanup.guqIds.push(r.body.id);
+        const guqKhId = r.body.id;
+        cleanup.guqIds.push(guqKhId);
         assert.equal(r.body.ngayHetHan ?? null, null, "GUQ chung KH không được tự ép +10 năm");
+
+        r = await call(updateGiayUyQuyen, {
+            id: guqKhId,
+            maQuocGia: "KH",
+            loaiGUQ: 1,
+            ngayUyQuyen: "2024-06-15",
+            ngayHetHan: "",
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.giayUyQuyen.ngayHetHan ?? null, null, "updateGiayUyQuyen KH bỏ trống ngayHetHan phải giữ null");
 
         r = await call(addGiayUyQuyen, {
             soGUQ: `GUQ-KH-EXP-${stamp}`,
@@ -651,15 +662,68 @@ async function main() {
         cleanup.maDonList.push(r.body.don.maDonDangKy);
         cleanup.nhanHieuIds.push(r.body.don.maNhanHieu);
 
-        // Kiểm tra addGCN_NH_Cam mặc định bản giấy cho ngayCapBang < 2025-09-30
+        // Kiểm tra addGCN_NH_Cam mặc định bản giấy cho ngayCapBang < 2025-09-30 & quyetDinhSo tùy chọn
         r = await call(addGCN_NH_Cam, {
             soBang: `KH-ADD-PAPER-${stamp}`,
             ngayCapBang: "2024-01-10",
             ngayNopDon: "2023-01-10",
         });
         assert.equal(r.status, 201, JSON.stringify(r.body));
-        cleanup.gcnKhIds.push(r.body.data.id);
+        const addedPaperGcnId = r.body.data.id;
+        cleanup.gcnKhIds.push(addedPaperGcnId);
         assert.equal(Boolean(r.body.data.laVanBangDienTu), false);
+        assert.equal(r.body.data.quyetDinhSo, null, "Không gửi quyetDinhSo khi thêm mới GCN KH phải lưu null");
+
+        // editGCN_NH_CAM: lưu giá trị cũ nếu không gửi quyetDinhSo; chuẩn hóa "" -> null
+        r = await call(editGCN_NH_CAM, { id: addedPaperGcnId, quyetDinhSo: `QD-OLD-${stamp}` });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.quyetDinhSo, `QD-OLD-${stamp}`);
+
+        r = await call(editGCN_NH_CAM, { id: addedPaperGcnId, ghiChu: "Không gửi quyetDinhSo" });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.quyetDinhSo, `QD-OLD-${stamp}`, "Không truyền quyetDinhSo phải giữ nguyên giá trị cũ");
+
+        r = await call(editGCN_NH_CAM, { id: addedPaperGcnId, quyetDinhSo: "   " });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.quyetDinhSo, null, "Gửi quyetDinhSo rỗng phải chuẩn hóa thành null");
+
+        // Kiểm tra chống lỗi NOT NULL cho kenhNopDon (thiếu / null / "") & alias ngayKQThamDinhND_DuKien
+        r = await call(createApplication_KH, {
+            maHoSo: `${hsMa}_KENH_NULL`,
+            soDon: `KH-KENH-NULL-${stamp}`,
+            idKhachHang: khForeign.id,
+            kenhNopDon: null,
+            ngayNopDon: "2026-01-10",
+            ngayKQThamDinhND_DuKien: "2026-10-10",
+            nhanHieu: { tenNhanHieu: `NH KenhNull ${stamp}` },
+        });
+        assert.equal(r.status, 201, JSON.stringify(r.body));
+        const donKenhNull = r.body.don;
+        cleanup.maDonList.push(donKenhNull.maDonDangKy);
+        cleanup.nhanHieuIds.push(donKenhNull.maNhanHieu);
+        assert.equal(donKenhNull.kenhNopDon, "QUOC_GIA", "kenhNopDon: null phải fallback QUOC_GIA");
+        assert.equal(donKenhNull.ngayKQThamDinh_DuKien, "2026-10-10", "Phải hỗ trợ alias ngayKQThamDinhND_DuKien");
+
+        // Cập nhật với kenhNopDon: "" và gửi cả 2 key (ưu tiên ngayKQThamDinh_DuKien)
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donKenhNull.maDonDangKy,
+            kenhNopDon: "",
+            ngayKQThamDinh_DuKien: "2026-11-20",
+            ngayKQThamDinhND_DuKien: "2026-12-30",
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.kenhNopDon, "QUOC_GIA", "updateApplication_KH không được ghi rỗng vào kenhNopDon");
+        assert.equal(r.body.data.ngayKQThamDinh_DuKien, "2026-11-20", "Phải ưu tiên ngayKQThamDinh_DuKien khi gửi cả 2");
+
+        // Xóa ngayKQThamDinh_DuKien về null -> không tự cộng +3/+9 tháng
+        r = await call(updateApplication_KH, {
+            maDonDangKy: donKenhNull.maDonDangKy,
+            ngayHoanThanhHoSoTaiLieu: "2026-02-01",
+            ngayKQThamDinh_DuKien: "",
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.data.ngayKQThamDinh_DuKien, null);
+        assert.equal(r.body.data.hanXuLy, null);
 
         // 1h. Kiểm tra createApplication_KH, updateApplication_KH và tachDonDangKy_KH với quy tắc +2 tháng & đồng bộ hanXuLy
         r = await call(createApplication_KH, {

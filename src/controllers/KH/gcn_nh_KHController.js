@@ -33,6 +33,12 @@ const parseBoolFlag = (val, defaultVal = false) => {
     return val === true || val === "true" || val === 1 || val === "1";
 };
 
+const cleanOptionalString = (val) => {
+    if (val === undefined || val === null) return null;
+    const trimmed = String(val).trim();
+    return trimmed === "" ? null : trimmed;
+};
+
 const buildActiveSoBangWhere = (soBang, excludeId = null) => {
     const where = {
         soBang,
@@ -958,7 +964,7 @@ export const addGCN_NH_Cam = async (req, res) => {
                 ngayGiaHanGanNhat: ngayGiaHanGanNhat || null,
                 trangThaiHieuLucKH: computedDates.trangThaiHieuLucKH,
                 trangThaiBang: trangThaiBang || null,
-                quyetDinhSo: quyetDinhSo || null,
+                quyetDinhSo: cleanOptionalString(quyetDinhSo),
                 clientsRef: clientsRef ?? clientRef ?? null,
                 maQuocGia: "KH",
                 idKhachHang: idKhachHang || null,
@@ -1203,7 +1209,7 @@ export const editGCN_NH_CAM = async (req, res) => {
                 idDoiTac: normalizeOptionalInt(idDoiTac, record.idDoiTac),
                 maNhanHieu: normalizeOptionalInt(maNhanHieu, record.maNhanHieu),
                 maQuocGia: maQuocGia !== undefined ? maQuocGia : record.maQuocGia,
-                quyetDinhSo: quyetDinhSo !== undefined ? quyetDinhSo : record.quyetDinhSo,
+                quyetDinhSo: quyetDinhSo !== undefined ? cleanOptionalString(quyetDinhSo) : record.quyetDinhSo,
                 ngayHetHanBang: computedDates.ngayHetHanBang,
                 idGUQ: normalizeOptionalInt(idGUQ, record.idGUQ),
                 clientsRef: incomingClientsRef !== undefined ? incomingClientsRef : record.clientsRef,
@@ -1510,7 +1516,7 @@ export const createGCNFromApplication_CAM = async (req, res) => {
                 maXacThucDienTu: maXacThucDienTu || null,
                 thongTinChuKySo: thongTinChuKySo || null,
                 trangThaiHieuLucKH: computedDates.trangThaiHieuLucKH,
-                quyetDinhSo: quyetDinhSo ?? don.quyetDinhSo ?? null,
+                quyetDinhSo: quyetDinhSo !== undefined ? cleanOptionalString(quyetDinhSo) : cleanOptionalString(don.quyetDinhSo),
                 ghiChu: ghiChu ?? don.ghiChu ?? null,
                 dsNhomSPDV: resolvedDsNhomSPDV,
                 chiTietNhomSPDV: resolvedChiTietNhomSPDV,

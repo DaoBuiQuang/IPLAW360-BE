@@ -37,6 +37,37 @@ import { autoRejectExpiredDonSuaDoi_KH, getDonKHLineageGraph } from "./donSuaDoi
 import { autoRejectExpiredDonCQSH_KH } from "./donCQSH_NH_KHController.js";
 import { safeUpsertNhanHieuForDon } from "../../utils/vnTrademarkHelper.js";
 
+const hasNonEmptyValue = (val) =>
+    val !== undefined && val !== null && String(val).trim() !== "";
+
+const cleanString = (val) => (hasNonEmptyValue(val) ? String(val).trim() : null);
+
+const cleanInt = (val) => {
+    if (!hasNonEmptyValue(val)) return null;
+    const n = Number(val);
+    return Number.isInteger(n) ? n : null;
+};
+
+const cleanDateOnly = (val) => {
+    if (!hasNonEmptyValue(val)) return null;
+    const d = dayjs(val);
+    return d.isValid() ? d.format("YYYY-MM-DD") : null;
+};
+
+const resolveNgayKQThamDinhDuKienKH = (source = {}) => {
+    const hasMain =
+        Object.prototype.hasOwnProperty.call(source, "ngayKQThamDinh_DuKien") &&
+        source.ngayKQThamDinh_DuKien !== undefined;
+    const hasAlias =
+        Object.prototype.hasOwnProperty.call(source, "ngayKQThamDinhND_DuKien") &&
+        source.ngayKQThamDinhND_DuKien !== undefined;
+    if (!hasMain && !hasAlias) return { provided: false, value: null };
+    const raw = hasNonEmptyValue(source.ngayKQThamDinh_DuKien)
+        ? source.ngayKQThamDinh_DuKien
+        : (hasAlias ? source.ngayKQThamDinhND_DuKien : source.ngayKQThamDinh_DuKien);
+    return { provided: true, value: cleanDateOnly(raw) };
+};
+
 const toIsoDateOnly = (val) => {
     if (!val) return null;
     if (typeof val === "string" && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
@@ -1117,6 +1148,7 @@ export const createApplication_KH = async (req, res) => {
             hanChotNopTuyenThe,
             hanNopTuyenThe,
             hanGiaHan,
+            ngayKQThamDinhND_DuKien: _ngayKQThamDinhND_DuKienAlias,
             ...donData
         } = req.body;
 
@@ -1261,11 +1293,16 @@ export const createApplication_KH = async (req, res) => {
             donData.ngayHoanThanhHoSoTaiLieu_DuKien = computeHanHoanThanhTaiLieuKH(donData.ngayNopDon);
         }
 
+        const resolvedKQTD = resolveNgayKQThamDinhDuKienKH(req.body);
+        const cleanQuyetDinhSo = cleanString(donData.quyetDinhSo);
         const newDon = await DonDangKyNhanHieu_KH.create(
             {
                 ...donData,
                 ...khDates,
                 loaiDon: donData.loaiDon || 1,
+                kenhNopDon: cleanString(donData.kenhNopDon) || "QUOC_GIA",
+                ngayKQThamDinh_DuKien: resolvedKQTD.provided ? resolvedKQTD.value : null,
+                quyetDinhSo: cleanQuyetDinhSo,
                 maDonDangKy,
                 soDon: cleanSoDon,
                 maHoSoVuViec: cleanMaHoSo,
@@ -1302,7 +1339,7 @@ export const createApplication_KH = async (req, res) => {
             const gcnData = {
                 maDonDangKy: newDon.maDonDangKy,
                 soBang: donData.soBang || null,
-                quyetDinhSo: donData.quyetDinhSo || null,
+                quyetDinhSo: cleanQuyetDinhSo,
                 ngayNopDon: effectiveNgayNopDon,
                 ngayCapBang: donData.ngayCapBang || null,
                 ngayHetHanBang: resolvedCamDates.ngayHetHanBang,
@@ -1489,6 +1526,7 @@ export const updateApplication_KH = async (req, res) => {
             hanChotNopTuyenThe,
             hanNopTuyenThe,
             hanGiaHan,
+            ngayKQThamDinhND_DuKien: _ngayKQThamDinhND_DuKienAlias,
             ...updateData
         } = req.body;
 
@@ -1585,6 +1623,17 @@ export const updateApplication_KH = async (req, res) => {
             (!don.ngayHoanThanhHoSoTaiLieu_DuKien || (isNgayNopDonChanged && !effectiveNgayHoanThanhForDoc))
         ) {
             updateData.ngayHoanThanhHoSoTaiLieu_DuKien = computeHanHoanThanhTaiLieuKH(effectiveNgayNopDonForDoc);
+        }
+
+        if (updateData.kenhNopDon !== undefined) {
+            updateData.kenhNopDon = cleanString(updateData.kenhNopDon) || don.kenhNopDon || "QUOC_GIA";
+        }
+        const resolvedUpdateKQTD = resolveNgayKQThamDinhDuKienKH(req.body);
+        if (resolvedUpdateKQTD.provided) {
+            updateData.ngayKQThamDinh_DuKien = resolvedUpdateKQTD.value;
+        }
+        if (updateData.quyetDinhSo !== undefined) {
+            updateData.quyetDinhSo = cleanString(updateData.quyetDinhSo);
         }
 
         const previousNgayCapBang = don.ngayCapBang;
@@ -1754,7 +1803,7 @@ export const updateApplication_KH = async (req, res) => {
 
                     await gcn.update({
                         soBang: updateData.soBang || gcn.soBang,
-                        quyetDinhSo: updateData.quyetDinhSo !== undefined ? (updateData.quyetDinhSo || null) : gcn.quyetDinhSo,
+                        quyetDinhSo: updateData.quyetDinhSo !== undefined ? updateData.quyetDinhSo : gcn.quyetDinhSo,
                         ngayCapBang: effectiveNgayCapBang,
                         ngayHetHanBang: renewalWin.ngayHetHanBang || null,
                         hanGiaHan: (hanGiaHan !== undefined ? hanGiaHan : gcn.hanGiaHan) || renewalWin.hanGiaHan || null,
@@ -1802,7 +1851,7 @@ export const updateApplication_KH = async (req, res) => {
                 const newGCN = await GCN_NH_KH.create({
                     maDonDangKy: maDonDangKy,
                     soBang: updateData.soBang || null,
-                    quyetDinhSo: updateData.quyetDinhSo || don.quyetDinhSo || null,
+                    quyetDinhSo: cleanString(updateData.quyetDinhSo !== undefined ? updateData.quyetDinhSo : don.quyetDinhSo),
                     ngayCapBang: effectiveNgayCapBang,
                     ngayHetHanBang: resolvedCamDates.ngayHetHanBang,
                     hanGiaHan: resolvedCamDates.hanGiaHan,
@@ -3020,23 +3069,6 @@ export const exportApplicationsToExcel_KH = async (req, res) => {
  * Endpoint: POST /application_kh/batch-clone
  * ========================================================================= */
 
-const hasNonEmptyValue = (val) =>
-    val !== undefined && val !== null && String(val).trim() !== "";
-
-const cleanString = (val) => (hasNonEmptyValue(val) ? String(val).trim() : null);
-
-const cleanInt = (val) => {
-    if (!hasNonEmptyValue(val)) return null;
-    const n = Number(val);
-    return Number.isInteger(n) ? n : null;
-};
-
-const cleanDateOnly = (val) => {
-    if (!hasNonEmptyValue(val)) return null;
-    const d = dayjs(val);
-    return d.isValid() ? d.format("YYYY-MM-DD") : null;
-};
-
 const normalizeSoDonKey = (val) => {
     const cleaned = cleanString(val);
     if (!cleaned) return null;
@@ -3494,7 +3526,7 @@ export const batchCloneApplications_KH = async (req, res) => {
                 ? cleanString(sharedData.diaChiGiaoDichDaiDienKH)
                 : (sourceDon?.diaChiGiaoDichDaiDienKH ?? null);
         const sharedKenhNopDon =
-            cleanString(sharedData.kenhNopDon) || sourceDon?.kenhNopDon || "QUOC_GIA";
+            cleanString(sharedData.kenhNopDon) || cleanString(sourceDon?.kenhNopDon) || "QUOC_GIA";
         const sharedSoDangKyQuocTe =
             sharedData.soDangKyQuocTe !== undefined
                 ? cleanString(sharedData.soDangKyQuocTe)
@@ -3572,10 +3604,11 @@ export const batchCloneApplications_KH = async (req, res) => {
                 item.ngayHoanThanhHoSoTaiLieu !== undefined
                     ? cleanDateOnly(item.ngayHoanThanhHoSoTaiLieu)
                     : (sharedData.ngayHoanThanhHoSoTaiLieu !== undefined ? cleanDateOnly(sharedData.ngayHoanThanhHoSoTaiLieu) : null);
-            const ngayKQThamDinh_DuKien =
-                item.ngayKQThamDinh_DuKien !== undefined
-                    ? cleanDateOnly(item.ngayKQThamDinh_DuKien)
-                    : (sharedData.ngayKQThamDinh_DuKien !== undefined ? cleanDateOnly(sharedData.ngayKQThamDinh_DuKien) : null);
+            const itemKQTD = resolveNgayKQThamDinhDuKienKH(item);
+            const sharedKQTD = resolveNgayKQThamDinhDuKienKH(sharedData);
+            const ngayKQThamDinh_DuKien = itemKQTD.provided
+                ? itemKQTD.value
+                : (sharedKQTD.provided ? sharedKQTD.value : null);
 
             const effectiveTrangThaiDon =
                 cleanString(item.trangThaiDon) ??
@@ -3625,7 +3658,7 @@ export const batchCloneApplications_KH = async (req, res) => {
                 trangThaiBanGocGUQ: cleanString(item.trangThaiBanGocGUQ) || sharedTrangThaiBanGocGUQ,
                 hanNopBanGocGUQ,
                 ngayNopBanGocGUQ: item.ngayNopBanGocGUQ !== undefined ? cleanDateOnly(item.ngayNopBanGocGUQ) : sharedNgayNopBanGocGUQ,
-                kenhNopDon: cleanString(item.kenhNopDon) || sharedKenhNopDon,
+                kenhNopDon: cleanString(item.kenhNopDon) || sharedKenhNopDon || "QUOC_GIA",
                 soDangKyQuocTe: item.soDangKyQuocTe !== undefined ? cleanString(item.soDangKyQuocTe) : sharedSoDangKyQuocTe,
                 loaiDauHieu: item.loaiDauHieu !== undefined ? cleanString(item.loaiDauHieu) : sharedLoaiDauHieu,
                 mauSacYeuCauBaoHo: item.mauSacYeuCauBaoHo !== undefined ? cleanString(item.mauSacYeuCauBaoHo) : sharedMauSac,

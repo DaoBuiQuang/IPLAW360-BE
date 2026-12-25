@@ -208,12 +208,15 @@ async function main() {
                 {
                     maHoSoVuViec: `${batchPrefix}-001`,
                     soDon: `KH-LOT1-${stamp}`,
+                    kenhNopDon: null,
+                    ngayKQThamDinhND_DuKien: "2027-09-15",
                     spdvDetails: [{ maSPDV: sp1, danhMucChiTietSPDV: "Sparkling mineral water" }],
                     clientsRef: "KH-REF-1",
                 },
                 {
                     maHoSoVuViec: `${batchPrefix}-002`,
                     soDon: `KH-LOT2-${stamp}`,
+                    kenhNopDon: "",
                     spdvDetails: [
                         { maSPDV: sp1, danhSachChiTiet: "Fruit juices" },
                         ...(sp2 !== sp1 ? [{ maSPDV: sp2, danhMucChiTietSPDV: "" }] : []),
@@ -262,7 +265,11 @@ async function main() {
             assert.equal(d.mauSacYeuCauBaoHo, srcDon.mauSacYeuCauBaoHo);
             assert.equal(d.tuyenBoLoaiTruBaoHo, srcDon.tuyenBoLoaiTruBaoHo);
             assert.equal(d.trangThaiHoSoKH, "DA_NOP_DON");
+            assert.equal(d.kenhNopDon, "QUOC_GIA", "kenhNopDon null/rỗng trong batch-clone phải lưu QUOC_GIA");
         }
+        assert.equal(dbDons[0].ngayKQThamDinh_DuKien, "2027-09-15", "batch-clone phải hỗ trợ alias ngayKQThamDinhND_DuKien");
+        assert.equal(dbDons[1].ngayKQThamDinh_DuKien, null, "batch-clone không truyền ngayKQThamDinh_DuKien phải lưu null");
+        assert.equal(dbDons[2].kenhNopDon, "QUOC_GIA");
         assert.equal(dbDons[2].soDon, null);
         assert.equal(dbDons[2].ngayHoanThanhHoSoTaiLieu_DuKien, null);
         assert.equal(dbDons[2].ngayKQThamDinh_DuKien, null);
