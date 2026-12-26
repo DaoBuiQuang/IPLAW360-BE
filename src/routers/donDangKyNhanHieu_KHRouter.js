@@ -1,7 +1,7 @@
 import express from "express";
 import { authenticateUser, authorizeRoles } from "../middleware/authMiddleware.js";
 import { authorizeExportOrTraineeRequest } from "../controllers/traineeRequestController.js";
-import { createApplication_KH, deleteApplication_KH, getAllApplication_KH, getApplicationById_KH, getApplicationsByMaKhachHang_KH, getFullApplicationDetail_KH, getMaKhachHangByMaHoSoVuViec_KH, updateApplication_KH, exportApplicationsToExcel_KH } from "../controllers/KH/donDangKyNhanHieu_KHController.js";
+import { createApplication_KH, deleteApplication_KH, getAllApplication_KH, getApplicationById_KH, getApplicationsByMaKhachHang_KH, getFullApplicationDetail_KH, getMaKhachHangByMaHoSoVuViec_KH, updateApplication_KH, exportApplicationsToExcel_KH, batchCloneApplications_KH } from "../controllers/KH/donDangKyNhanHieu_KHController.js";
 const router = express.Router();
 
 /**
@@ -71,6 +71,8 @@ router.post("/application_kh/list", authenticateUser, getAllApplication_KH);
  *         description: Không có quyền truy cập
  */
 router.post("/application_kh/add", authenticateUser, authorizeRoles("admin", "staff"), createApplication_KH);
+
+router.post("/application_kh/batch-clone", authenticateUser, authorizeRoles("admin", "staff"), batchCloneApplications_KH);
 
 /**
  * @swagger

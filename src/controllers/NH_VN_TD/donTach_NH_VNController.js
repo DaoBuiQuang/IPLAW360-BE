@@ -394,6 +394,7 @@ export const tachDonDangKy_KH = async (req, res) => {
                     spdvMoi = matchedFromParent.map((sp) => ({
                         maDonDangKy: maDonDangKyMoi,
                         maSPDV: sp.maSPDV,
+                        danhMucChiTietSPDV: sp.danhMucChiTietSPDV ?? null,
                         isAutoImport: sp.isAutoImport,
                     }));
                 } else {

@@ -325,13 +325,37 @@ export const safeUpsertNhanHieuForDon = async ({
         return { ok: true, maNhanHieu: created.maNhanHieu, nhanHieu: created };
     }
 
-    if (!input) {
-        return { ok: true, maNhanHieu: existingMaNhanHieu };
-    }
-
     const current = await NhanHieu.findByPk(existingMaNhanHieu, { transaction });
     if (!current) {
-        return { ok: true, maNhanHieu: existingMaNhanHieu };
+        // existingMaNhanHieu là ID mồ côi không tồn tại trong bảng NhanHieu -> TUYỆT ĐỐI không trả lại ID cũ
+        if (!input) {
+            if (isRelaxedIPACMode) return { ok: true, maNhanHieu: null, orphanedCleared: true };
+            return { ok: false, message: "Nhãn hiệu tham chiếu không tồn tại trong hệ thống" };
+        }
+
+        const effectiveTen = rawTen ?? rawPhanChu ?? (isPureImage ? "" : null);
+        const hasImage = isBrandImageRefPresent(resolvedLinkAnh);
+
+        if (hasVal(effectiveTen) || (isPureImage && hasImage) || (isRelaxedIPACMode && hasImage)) {
+            const created = await NhanHieu.create(
+                {
+                    tenNhanHieu: effectiveTen ?? "",
+                    phanChuNhanHieu: rawPhanChu ?? (hasVal(effectiveTen) ? effectiveTen : null),
+                    laNhanHinhThuanTuy: Boolean(isPureImage || (!hasVal(effectiveTen) && hasImage)),
+                    moTa: rawMoTa ?? null,
+                    linkAnh: resolvedLinkAnh ?? null,
+                },
+                { transaction }
+            );
+            return { ok: true, maNhanHieu: created.maNhanHieu, nhanHieu: created, repairedFromOrphan: true };
+        }
+
+        if (isRelaxedIPACMode) return { ok: true, maNhanHieu: null, orphanedCleared: true };
+        return { ok: false, message: "Vui lòng điền tên nhãn hiệu hoặc đính kèm hình mẫu cho nhãn thuần hình" };
+    }
+
+    if (!input) {
+        return { ok: true, maNhanHieu: current.maNhanHieu, nhanHieu: current };
     }
 
     const nextTen = rawTen !== undefined ? rawTen : current.tenNhanHieu;
@@ -570,6 +594,7 @@ export const syncDonDKSPDV = async ({
     spdvDetails = undefined,
     isAutoImport = false,
     replaceAll = true,
+    fillEmptyOnly = false,
     transaction = null,
 } = {}) => {
     const itemsMap = new Map();
@@ -639,14 +664,30 @@ export const syncDonDKSPDV = async ({
             transaction,
         });
         if (existing) {
-            await existing.update(
-                {
-                    ...(row.danhMucChiTietSPDV !== null ? { danhMucChiTietSPDV: row.danhMucChiTietSPDV } : {}),
-                    ...(row.danhMucSPDV_EN !== null ? { danhMucSPDV_EN: row.danhMucSPDV_EN } : {}),
-                    ...(row.soLuongSPDV !== null ? { soLuongSPDV: row.soLuongSPDV } : {}),
-                },
-                { transaction }
-            );
+            if (fillEmptyOnly) {
+                const spdvPatch = {};
+                if (!hasVal(existing.danhMucChiTietSPDV) && hasVal(row.danhMucChiTietSPDV)) {
+                    spdvPatch.danhMucChiTietSPDV = row.danhMucChiTietSPDV;
+                }
+                if (!hasVal(existing.danhMucSPDV_EN) && hasVal(row.danhMucSPDV_EN)) {
+                    spdvPatch.danhMucSPDV_EN = row.danhMucSPDV_EN;
+                }
+                if ((existing.soLuongSPDV === null || existing.soLuongSPDV === undefined) && row.soLuongSPDV !== null) {
+                    spdvPatch.soLuongSPDV = row.soLuongSPDV;
+                }
+                if (Object.keys(spdvPatch).length > 0) {
+                    await existing.update(spdvPatch, { transaction });
+                }
+            } else {
+                await existing.update(
+                    {
+                        ...(row.danhMucChiTietSPDV !== null ? { danhMucChiTietSPDV: row.danhMucChiTietSPDV } : {}),
+                        ...(row.danhMucSPDV_EN !== null ? { danhMucSPDV_EN: row.danhMucSPDV_EN } : {}),
+                        ...(row.soLuongSPDV !== null ? { soLuongSPDV: row.soLuongSPDV } : {}),
+                    },
+                    { transaction }
+                );
+            }
         } else {
             await DonDK_SPDV.create(row, { transaction });
         }

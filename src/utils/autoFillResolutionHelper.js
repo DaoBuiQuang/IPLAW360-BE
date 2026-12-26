@@ -3,11 +3,16 @@ import dayjs from "dayjs";
 import { Op, Sequelize } from "sequelize";
 import { AuditLog } from "../models/auditLogModel.js";
 import { DonDangKy } from "../models/donDangKyModel.js";
+import { DonDangKy_ChuDon } from "../models/donDangKyChuDonModel.js";
+import { DonDK_SPDV } from "../models/donDK_SPDVMolel.js";
+import { GCN_NH } from "../models/GCN_NHModel.js";
+import { NhanHieu } from "../models/nhanHieuModel.js";
 import { DonGiaHan_NH_VN } from "../models/VN_GiaHan_NH/donGiaHanNH_VNModel.js";
 import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DonDangKyNhanHieu_KH } from "../models/KH/donDangKyNhanHieu_KHModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
 import { QuocGia } from "../models/quocGiaModel.js";
+import { fixMojibake } from "./fixEncoding.js";
 import { BusinessValidationError } from "./vnTrademarkHelper.js";
 
 const IMP04_SOURCES = new Set(["TO_KHAI_EFILING", "TO_KHAI_CU", "EXCEL"]);
@@ -80,22 +85,109 @@ export const normalizeTaxCode = (mst) => {
     return /^\d{10}(\d{3})?$/.test(compact) ? compact : null;
 };
 
-/**
- * Chuẩn hóa tên doanh nghiệp/cá nhân (bỏ dấu, bỏ dấu câu, quy đổi viết tắt pháp lý).
- */
-export const normalizeCompanyName = (name) => {
+const COMPANY_STOP_WORDS = new Set([
+    "cong",
+    "ty",
+    "co",
+    "phan",
+    "tnhh",
+    "mtv",
+    "mot",
+    "thanh",
+    "vien",
+    "tmdv",
+    "tmsx",
+    "sx",
+    "tm",
+    "dv",
+    "thuong",
+    "mai",
+    "dich",
+    "vu",
+    "san",
+    "xuat",
+    "dau",
+    "tu",
+    "phat",
+    "trien",
+    "xnk",
+    "nhap",
+    "khau",
+    "va",
+    "doanh",
+    "nghiep",
+    "nhan",
+    "and",
+    "the",
+    "of",
+    "for",
+    "in",
+    "ltd",
+    "limited",
+    "inc",
+    "llc",
+    "corp",
+    "corporation",
+    "company",
+    "pte",
+    "pty",
+    "sdn",
+    "bhd",
+    "gmbh",
+    "sa",
+    "ag",
+    "bv",
+    "nv",
+    "kk",
+    "jsc",
+    "joint",
+    "stock",
+    "group",
+    "holdings",
+    "holding",
+]);
+
+const sanitizeRawCompanyString = (name) => {
     const raw = cleanStr(name);
     if (!raw) return "";
+    return fixMojibake(raw)
+        .normalize("NFC")
+        .replace(/_x000d_/gi, " ")
+        .replace(/[\r\n\t]+/g, " ")
+        .replace(/[，。、；：（）［］]/g, " ")
+        .replace(/[＂＇]/g, " ")
+        .trim();
+};
 
-    let norm = removeVietnameseTones(raw.normalize("NFC"))
+/**
+ * Chuẩn hóa tên doanh nghiệp/cá nhân (bỏ dấu, bỏ ký tự rác/full-width, quy đổi viết tắt pháp lý VN & quốc tế).
+ */
+export const normalizeCompanyName = (name) => {
+    const cleaned = sanitizeRawCompanyString(name);
+    if (!cleaned) return "";
+
+    let norm = removeVietnameseTones(cleaned)
         .toLowerCase()
-        .replace(/[.,()\[\]"'`~!?/\\_-]+/g, " ")
+        // Chuẩn hóa các viết tắt pháp lý quốc tế có dấu chấm/phẩy trước khi xóa dấu câu
+        .replace(/\bco\.?\s*,?\s*ltd\.?\b/g, " co ltd ")
+        .replace(/\bco\.?\s*,?\s*limited\b/g, " co ltd ")
+        .replace(/\bcompany\s+limited\b/g, " co ltd ")
+        .replace(/\bpte\.?\s*,?\s*ltd\.?\b/g, " pte ltd ")
+        .replace(/\bpte\.?\s*,?\s*limited\b/g, " pte ltd ")
+        .replace(/\bl\.?\s*l\.?\s*c\.?\b/g, " llc ")
+        .replace(/\bincorporated\b/g, " inc ")
+        .replace(/\binc\.?\b/g, " inc ")
+        .replace(/\bsdn\.?\s*bhd\.?\b/g, " sdn bhd ")
+        .replace(/[^a-z0-9]+/g, " ")
         .replace(/\s+/g, " ")
         .trim();
 
     norm = norm
-        .replace(/\b(cong ty|cty)\s+cp\b/g, "cong ty co phan")
-        .replace(/\b(cong ty|cty)\s+tnhh\b/g, "cong ty trach nhiem huu han")
+        .replace(/\bctcp\b/g, "cong ty co phan")
+        .replace(/\b(?:cong\s+ty|cty)\s+cp\b/g, "cong ty co phan")
+        .replace(/\b(?:cong\s+ty|cty)\s+tnhh\b/g, "cong ty tnhh")
+        .replace(/\bcong\s+ty\s+trach\s+nhiem\s+huu\s+han\b/g, "cong ty tnhh")
+        .replace(/\btrach\s+nhiem\s+huu\s+han\b/g, "tnhh")
         .replace(/\bdntn\b/g, "doanh nghiep tu nhan")
         .replace(/\bcty\b/g, "cong ty")
         .replace(/\s+/g, " ")
@@ -109,10 +201,225 @@ const extractCoreCompanyName = (name) => {
     if (!norm) return "";
     return norm
         .replace(
-            /^(?:tong\s+cong\s+ty|tap\s+doan|cong\s+ty\s+co\s+phan|cong\s+ty\s+trach\s+nhiem\s+huu\s+han|cong\s+ty\s+tu\s+nhan|cong\s+ty|doanh\s+nghiep\s+tu\s+nhan|ho\s+kinh\s+doanh)\s+/i,
+            /^(?:tong\s+cong\s+ty|tap\s+doan|cong\s+ty\s+co\s+phan|cong\s+ty\s+tnhh|cong\s+ty\s+trach\s+nhiem\s+huu\s+han|cong\s+ty\s+tu\s+nhan|cong\s+ty|doanh\s+nghiep\s+tu\s+nhan|ho\s+kinh\s+doanh)\s+/i,
             ""
         )
         .trim();
+};
+
+const extractCompanyMatchProfile = (rawName) => {
+    const sanitized = sanitizeRawCompanyString(rawName);
+    if (!sanitized) {
+        return {
+            normName: "",
+            normNoParens: "",
+            hasParens: false,
+            words: [],
+            coreTokens: [],
+            coreTokenSet: new Set(),
+            coreTokensNoParens: [],
+            coreTokenNoParensSet: new Set(),
+            sortedShortWords: "",
+        };
+    }
+
+    const normName = normalizeCompanyName(sanitized);
+    const hasParens = /[()]/.test(rawName || "") || /[（）]/.test(rawName || "");
+    const withoutParens = String(fixMojibake(String(rawName || "")))
+        .replace(/\([^)]*\)/g, " ")
+        .replace(/（[^）]*）/g, " ");
+    const normNoParens = hasParens ? normalizeCompanyName(withoutParens) : normName;
+
+    const words = normName ? normName.split(" ").filter(Boolean) : [];
+    const wordsNoParens = normNoParens ? normNoParens.split(" ").filter(Boolean) : [];
+
+    const pickCore = (ws) => {
+        const filtered = ws.filter((w) => !COMPANY_STOP_WORDS.has(w));
+        return filtered.length > 0 ? filtered : ws;
+    };
+
+    const coreTokens = pickCore(words);
+    const coreTokensNoParens = hasParens ? pickCore(wordsNoParens) : coreTokens;
+    const sortedShortWords =
+        words.length >= 2 && words.length <= 4 ? [...words].sort().join(" ") : "";
+
+    return {
+        normName,
+        normNoParens,
+        hasParens,
+        words,
+        coreTokens,
+        coreTokenSet: new Set(coreTokens),
+        coreTokensNoParens,
+        coreTokenNoParensSet: new Set(coreTokensNoParens),
+        sortedShortWords,
+    };
+};
+
+const scoreTokenSets = (setA, setB) => {
+    if (!setA || !setB || setA.size === 0 || setB.size === 0) return 0;
+    let inter = 0;
+    const smaller = setA.size <= setB.size ? setA : setB;
+    const larger = setA.size <= setB.size ? setB : setA;
+    for (const token of smaller) {
+        if (larger.has(token)) inter += 1;
+    }
+    if (inter === 0) return 0;
+    const dice = (2 * inter) / (setA.size + setB.size);
+    const containment = inter / smaller.size;
+    const raw = Math.round((0.7 * dice + 0.3 * containment) * 100);
+    return raw >= 100 ? 98 : raw;
+};
+
+const scoreCompanyProfiles = (profA, profB) => {
+    if (!profA?.normName || !profB?.normName) return 0;
+    if (profA.normName === profB.normName) return 100;
+    if (
+        (profA.hasParens || profB.hasParens) &&
+        profA.normNoParens &&
+        profA.normNoParens === profB.normNoParens
+    ) {
+        return 95;
+    }
+    if (
+        profA.sortedShortWords &&
+        profB.sortedShortWords &&
+        profA.words.length === profB.words.length &&
+        profA.sortedShortWords === profB.sortedShortWords
+    ) {
+        return 96;
+    }
+
+    const baseScore = scoreTokenSets(profA.coreTokenSet, profB.coreTokenSet);
+    const noParensScore =
+        profA.hasParens || profB.hasParens
+            ? scoreTokenSets(profA.coreTokenNoParensSet, profB.coreTokenNoParensSet)
+            : 0;
+    return Math.max(baseScore, noParensScore);
+};
+
+/**
+ * Chấm điểm tương đồng (0..100) giữa 2 tên chủ đơn / khách hàng.
+ */
+export const computeCompanyNameSimilarity = (nameA, nameB) =>
+    scoreCompanyProfiles(extractCompanyMatchProfile(nameA), extractCompanyMatchProfile(nameB));
+
+const buildFuzzyCustomerIndex = (customers = []) => {
+    const entries = [];
+    const tokenToEntries = new Map();
+
+    for (const kh of customers) {
+        const cleanName = kh.tenKhachHang == null ? "" : fixMojibake(kh.tenKhachHang);
+        const profile = extractCompanyMatchProfile(cleanName);
+        if (!profile.normName) continue;
+        const entry = {
+            kh: {
+                ...kh,
+                tenKhachHang: cleanName,
+            },
+            profile,
+        };
+        entries.push(entry);
+
+        const uniqueTokens = new Set([...profile.coreTokens, ...profile.coreTokensNoParens]);
+        for (const token of uniqueTokens) {
+            if (!token || token.length < 1) continue;
+            if (!tokenToEntries.has(token)) tokenToEntries.set(token, []);
+            tokenToEntries.get(token).push(entry);
+        }
+    }
+
+    // Loại bỏ token quá phổ biến (> 15% tổng số KH) khi tập KH đủ lớn (>= 20)
+    if (entries.length >= 20) {
+        const maxFreq = Math.ceil(entries.length * 0.15);
+        for (const [token, list] of tokenToEntries.entries()) {
+            if (list.length > maxFreq) {
+                tokenToEntries.delete(token);
+            }
+        }
+    }
+
+    return {
+        entries,
+        tokenToEntries,
+        fuzzyCache: new Map(),
+    };
+};
+
+const formatCustomerCandidate = (kh, score) => ({
+    id: kh.id,
+    maKhachHang: kh.maKhachHang,
+    tenKhachHang: kh.tenKhachHang,
+    diaChi: kh.diaChi || null,
+    maSoThue: kh.maSoThue || null,
+    score,
+});
+
+/**
+ * Tìm tối đa `limit` (mặc định 3) khách hàng gần giống bằng Inverted Index + cache theo `normName`.
+ */
+export const findFuzzyCustomerCandidates = async (
+    rawName,
+    { context = null, transaction = null, limit = 3, minScore = 65 } = {}
+) => {
+    const queryProfile = extractCompanyMatchProfile(rawName);
+    if (!queryProfile.normName) return [];
+
+    let fuzzyIndex = context?.fuzzyIndex || null;
+    if (!fuzzyIndex) {
+        const khRows = await KhachHangCuoi.findAll({
+            where: { daXoa: false },
+            attributes: ["id", "maKhachHang", "tenKhachHang", "tenVietTatKH", "maSoThue", "diaChi", "maQuocGia"],
+            raw: true,
+            transaction,
+        });
+        fuzzyIndex = buildFuzzyCustomerIndex(khRows);
+        if (context) context.fuzzyIndex = fuzzyIndex;
+    }
+
+    const cacheKey = `${queryProfile.normName}|${limit}|${minScore}`;
+    if (fuzzyIndex.fuzzyCache.has(cacheKey)) {
+        return fuzzyIndex.fuzzyCache.get(cacheKey);
+    }
+
+    const queryTokens = new Set([...queryProfile.coreTokens, ...queryProfile.coreTokensNoParens]);
+    if (queryProfile.words.length >= 2 && queryProfile.words.length <= 4) {
+        for (const w of queryProfile.words) queryTokens.add(w);
+    }
+
+    const hitCounts = new Map();
+    for (const token of queryTokens) {
+        const matchedEntries = fuzzyIndex.tokenToEntries.get(token);
+        if (!matchedEntries) continue;
+        for (const entry of matchedEntries) {
+            hitCounts.set(entry, (hitCounts.get(entry) || 0) + 1);
+        }
+    }
+
+    let candidateEntries = [...hitCounts.keys()];
+    if (candidateEntries.length > 300) {
+        candidateEntries = [...hitCounts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 200)
+            .map(([entry]) => entry);
+    }
+
+    const scored = [];
+    for (const entry of candidateEntries) {
+        const score = scoreCompanyProfiles(queryProfile, entry.profile);
+        if (score >= minScore) {
+            scored.push({ entry, score });
+        }
+    }
+
+    scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (Number(a.entry.kh.id) || 0) - (Number(b.entry.kh.id) || 0);
+    });
+
+    const results = scored.slice(0, limit).map(({ entry, score }) => formatCustomerCandidate(entry.kh, score));
+    fuzzyIndex.fuzzyCache.set(cacheKey, results);
+    return results;
 };
 
 /**
@@ -177,7 +484,11 @@ const extractIncomingCustomerData = (payload = {}) => {
     const primaryDongChuDon =
         Array.isArray(payload?.dongChuDon) && payload.dongChuDon.length > 0 ? payload.dongChuDon[0] : {};
 
-    const idKhachHang = cleanInt(payload?.idKhachHang ?? chuDonInput.idKhachHang ?? primaryDongChuDon.idKhachHang);
+    const explicitNullKh =
+        Object.prototype.hasOwnProperty.call(payload || {}, "idKhachHang") && payload.idKhachHang === null;
+    const idKhachHang = explicitNullKh
+        ? null
+        : cleanInt(payload?.idKhachHang ?? chuDonInput.idKhachHang ?? primaryDongChuDon.idKhachHang);
     const maKhachHang = cleanStr(payload?.maKhachHang ?? chuDonInput.maKhachHang);
     const tenKhachHang = cleanStr(
         chuDonInput.tenKhachHang ??
@@ -221,13 +532,64 @@ export const createApplyTxState = () => ({
     createdGuqIds: new Set(),
 });
 
+const chunkArray = (arr, size = 500) => {
+    if (!Array.isArray(arr) || arr.length === 0) return [];
+    const chunks = [];
+    for (let i = 0; i < arr.length; i += size) {
+        chunks.push(arr.slice(i, i + size));
+    }
+    return chunks;
+};
+
+const normalizedSoDonExpr = Sequelize.fn(
+    "REPLACE",
+    Sequelize.fn(
+        "REPLACE",
+        Sequelize.fn("UPPER", Sequelize.fn("TRIM", Sequelize.col("soDon"))),
+        "-",
+        ""
+    ),
+    " ",
+    ""
+);
+
+const indexCustomerRow = (kh, { byId, byCodeAll, byCodeActive, byMstActive, byNormNameActive }) => {
+    const plain = {
+        ...kh,
+        tenKhachHang: kh.tenKhachHang == null ? kh.tenKhachHang : fixMojibake(kh.tenKhachHang),
+    };
+    const codeKey = cleanStr(plain.maKhachHang)?.toUpperCase();
+    if (codeKey) byCodeAll.set(codeKey, plain);
+    if (!plain.daXoa) {
+        byId.set(Number(plain.id), plain);
+        if (codeKey) byCodeActive.set(codeKey, plain);
+        const normMst = normalizeTaxCode(plain.maSoThue);
+        if (normMst && !byMstActive.has(normMst)) {
+            byMstActive.set(normMst, plain);
+        }
+        const normName = normalizeCompanyName(plain.tenKhachHang);
+        if (normName) {
+            if (!byNormNameActive.has(normName)) byNormNameActive.set(normName, []);
+            const list = byNormNameActive.get(normName);
+            if (!list.some((x) => Number(x.id) === Number(plain.id))) {
+                list.push(plain);
+            }
+        }
+    }
+    return plain;
+};
+
 /**
- * Tải sẵn dữ liệu CRM & GUQ cho cả lô để tránh N+1 query khi đối chiếu 100-500 dòng.
+ * Tải sẵn dữ liệu Đơn, Văn bằng, Nhãn hiệu, SPDV, Chủ đơn, CRM, GUQ & chỉ mục mã hồ sơ
+ * cho cả lô bằng truy vấn WHERE ... IN (...) theo chunk để loại bỏ N+1 query (600-2.000 dòng).
  */
 export const buildBatchResolutionContext = async (itemsInput = [], { transaction = null } = {}) => {
-    const ids = new Set();
-    const codes = new Set();
-    const msts = new Set();
+    const soDonRawSet = new Set();
+    const soDonNormSet = new Set();
+    const maHoSoTTHCSet = new Set();
+    const maDonDangKySet = new Set();
+    const soBangSet = new Set();
+    const idGCNSet = new Set();
 
     for (const rawItem of itemsInput || []) {
         const raw = rawItem && typeof rawItem === "object" ? rawItem : {};
@@ -235,76 +597,382 @@ export const buildBatchResolutionContext = async (itemsInput = [], { transaction
             raw.normalizedPayloadJson && typeof raw.normalizedPayloadJson === "object"
                 ? raw.normalizedPayloadJson
                 : raw;
-        const incoming = extractIncomingCustomerData(payload);
-        if (incoming.idKhachHang) ids.add(incoming.idKhachHang);
-        if (incoming.maKhachHang) codes.add(incoming.maKhachHang.toUpperCase());
-        const refPrefix = extractCustomerPrefixFromRef(raw.maThamChieuToKhai ?? payload.maThamChieuToKhai);
-        if (refPrefix) codes.add(refPrefix.toUpperCase());
-        if (incoming.maSoThueNormalized) msts.add(incoming.maSoThueNormalized);
-        if (incoming.maSoThue) msts.add(incoming.maSoThue);
+
+        const soDon = cleanStr(raw.soDon ?? payload.soDon);
+        if (soDon) {
+            soDonRawSet.add(soDon);
+            const normSoDon = normalizeSoDon(soDon);
+            if (normSoDon) soDonNormSet.add(normSoDon);
+        }
+        const maHoSoTTHC = cleanStr(raw.maHoSoTTHC ?? payload.maHoSoTTHC);
+        if (maHoSoTTHC) maHoSoTTHCSet.add(maHoSoTTHC);
+        const maDonDangKy = cleanStr(raw.maDonDangKyMatched ?? payload.maDonDangKy);
+        if (maDonDangKy) maDonDangKySet.add(maDonDangKy);
+        const soBang = cleanStr(raw.soBang ?? payload.soBang);
+        if (soBang) soBangSet.add(soBang);
+        const idGCN = cleanInt(raw.idGCNMatched ?? payload.idGCN);
+        if (idGCN) idGCNSet.add(idGCN);
     }
 
+    // 1. Preload toàn bộ KhachHangCuoi active + mã lịch sử (đã xóa) cho đối chiếu O(1)
     const byId = new Map();
-    const byCodeAll = new Map(); // bao gồm cả daXoa = true để tránh trùng mã lịch sử
+    const byCodeAll = new Map();
     const byCodeActive = new Map();
     const byMstActive = new Map();
+    const byNormNameActive = new Map();
+    const allCustomerCodesUpper = new Set();
+    const maxCustomerNumByLetter = new Map();
 
-    const orConds = [];
-    if (ids.size > 0) orConds.push({ id: { [Op.in]: [...ids] } });
-    if (codes.size > 0) orConds.push({ maKhachHang: { [Op.in]: [...codes] } });
-    if (msts.size > 0) {
-        orConds.push({ maSoThue: { [Op.in]: [...msts] } });
-        orConds.push(
-            Sequelize.where(
-                Sequelize.fn("REPLACE", Sequelize.fn("REPLACE", Sequelize.fn("TRIM", Sequelize.col("maSoThue")), "-", ""), " ", ""),
-                { [Op.in]: [...msts] }
-            )
-        );
-    }
-
-    if (orConds.length > 0) {
-        const khRows = await KhachHangCuoi.findAll({
-            where: { [Op.or]: orConds },
-            attributes: ["id", "maKhachHang", "tenVietTatKH", "tenKhachHang", "diaChi", "maSoThue", "email", "sdt", "maQuocGia", "maQuocTich", "loaiKhachHang", "daXoa"],
+    const [activeKhRows, allKhCodeRows] = await Promise.all([
+        KhachHangCuoi.findAll({
+            where: { daXoa: false },
+            attributes: [
+                "id",
+                "maKhachHang",
+                "tenVietTatKH",
+                "tenKhachHang",
+                "diaChi",
+                "maSoThue",
+                "email",
+                "sdt",
+                "maQuocGia",
+                "maQuocTich",
+                "loaiKhachHang",
+                "daXoa",
+            ],
             raw: true,
             transaction,
-        });
-        for (const kh of khRows) {
-            const codeKey = cleanStr(kh.maKhachHang)?.toUpperCase();
-            if (codeKey) byCodeAll.set(codeKey, kh);
-            if (!kh.daXoa) {
-                byId.set(Number(kh.id), kh);
-                if (codeKey) byCodeActive.set(codeKey, kh);
-                const normMst = normalizeTaxCode(kh.maSoThue);
-                if (normMst && !byMstActive.has(normMst)) {
-                    byMstActive.set(normMst, kh);
-                }
+        }),
+        KhachHangCuoi.findAll({
+            attributes: ["maKhachHang"],
+            raw: true,
+            transaction,
+        }),
+    ]);
+
+    for (const kh of activeKhRows) {
+        indexCustomerRow(kh, { byId, byCodeAll, byCodeActive, byMstActive, byNormNameActive });
+    }
+    const fuzzyIndex = buildFuzzyCustomerIndex([...byId.values()]);
+    for (const row of allKhCodeRows) {
+        const codeUpper = cleanStr(row.maKhachHang)?.toUpperCase();
+        if (!codeUpper) continue;
+        allCustomerCodesUpper.add(codeUpper);
+        const match = codeUpper.match(/^([A-Z])(\d+)$/);
+        if (match && !codeUpper.startsWith("IPAC")) {
+            const letter = match[1];
+            const num = Number.parseInt(match[2], 10);
+            if (Number.isFinite(num) && num > (maxCustomerNumByLetter.get(letter) || 0)) {
+                maxCustomerNumByLetter.set(letter, num);
             }
         }
     }
 
+    // 2. Preload DonDangKy active khớp theo maDonDangKy / soDon / normalized soDon / maHoSoTTHC
+    const donsByMaDon = new Map();
+    const donsByNormSoDon = new Map();
+    const donsByMaHoSoTTHC = new Map();
+    const indexDonRow = (don) => {
+        if (!don || !don.maDonDangKy) return;
+        donsByMaDon.set(String(don.maDonDangKy), don);
+        const norm = normalizeSoDon(don.soDon);
+        if (norm && !donsByNormSoDon.has(norm)) donsByNormSoDon.set(norm, don);
+        const tthc = cleanStr(don.maHoSoTTHC);
+        if (tthc && !donsByMaHoSoTTHC.has(tthc)) donsByMaHoSoTTHC.set(tthc, don);
+        if (don.idGCN_NH) idGCNSet.add(Number(don.idGCN_NH));
+    };
+
+    const donQueries = [];
+    for (const chunk of chunkArray([...maDonDangKySet], 500)) {
+        donQueries.push(
+            DonDangKy.findAll({
+                where: { daXoa: false, donGoc: 0, maDonDangKy: { [Op.in]: chunk } },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    for (const chunk of chunkArray([...soDonRawSet], 500)) {
+        donQueries.push(
+            DonDangKy.findAll({
+                where: { daXoa: false, donGoc: 0, soDon: { [Op.in]: chunk } },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    for (const chunk of chunkArray([...soDonNormSet], 500)) {
+        donQueries.push(
+            DonDangKy.findAll({
+                where: {
+                    daXoa: false,
+                    donGoc: 0,
+                    [Op.and]: [Sequelize.where(normalizedSoDonExpr, { [Op.in]: chunk })],
+                },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    for (const chunk of chunkArray([...maHoSoTTHCSet], 500)) {
+        donQueries.push(
+            DonDangKy.findAll({
+                where: { daXoa: false, donGoc: 0, maHoSoTTHC: { [Op.in]: chunk } },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    if (donQueries.length > 0) {
+        const donResults = await Promise.all(donQueries);
+        for (const list of donResults) {
+            for (const don of list) indexDonRow(don);
+        }
+    }
+
+    // 3. Preload GCN_NH active khớp theo id (kể cả idGCN_NH trên DonDangKy đã khớp) / soBang / soDon
+    const gcnsById = new Map();
+    const gcnsBySoBang = new Map();
+    const gcnsByNormSoDon = new Map();
+    const indexGcnRow = (gcn) => {
+        if (!gcn || gcn.id === undefined || gcn.id === null) return;
+        gcnsById.set(Number(gcn.id), gcn);
+        const sb = cleanStr(gcn.soBang)?.toUpperCase();
+        if (sb && !gcnsBySoBang.has(sb)) gcnsBySoBang.set(sb, gcn);
+        const norm = normalizeSoDon(gcn.soDon);
+        if (norm && !gcnsByNormSoDon.has(norm)) gcnsByNormSoDon.set(norm, gcn);
+    };
+
+    const gcnQueries = [];
+    for (const chunk of chunkArray([...idGCNSet], 500)) {
+        gcnQueries.push(
+            GCN_NH.findAll({
+                where: { daXoa: { [Op.ne]: true }, id: { [Op.in]: chunk } },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    for (const chunk of chunkArray([...soBangSet], 500)) {
+        gcnQueries.push(
+            GCN_NH.findAll({
+                where: {
+                    daXoa: { [Op.ne]: true },
+                    [Op.or]: [{ bangGoc: null }, { bangGoc: 0 }, { bangGoc: false }],
+                    soBang: { [Op.in]: chunk },
+                },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    for (const chunk of chunkArray([...soDonRawSet], 500)) {
+        gcnQueries.push(
+            GCN_NH.findAll({
+                where: {
+                    daXoa: { [Op.ne]: true },
+                    [Op.or]: [{ bangGoc: null }, { bangGoc: 0 }, { bangGoc: false }],
+                    soDon: { [Op.in]: chunk },
+                },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    for (const chunk of chunkArray([...soDonNormSet], 500)) {
+        gcnQueries.push(
+            GCN_NH.findAll({
+                where: {
+                    daXoa: { [Op.ne]: true },
+                    [Op.or]: [{ bangGoc: null }, { bangGoc: 0 }, { bangGoc: false }],
+                    [Op.and]: [Sequelize.where(normalizedSoDonExpr, { [Op.in]: chunk })],
+                },
+                raw: true,
+                transaction,
+            })
+        );
+    }
+    if (gcnQueries.length > 0) {
+        const gcnResults = await Promise.all(gcnQueries);
+        for (const list of gcnResults) {
+            for (const gcn of list) indexGcnRow(gcn);
+        }
+    }
+
+    // 4. Preload NhanHieu, DonDK_SPDV, DonDangKy_ChuDon của các đơn/văn bằng đã khớp
+    const maNhanHieuSet = new Set();
+    for (const don of donsByMaDon.values()) {
+        if (don.maNhanHieu) maNhanHieuSet.add(Number(don.maNhanHieu));
+    }
+    for (const gcn of gcnsById.values()) {
+        if (gcn.maNhanHieu) maNhanHieuSet.add(Number(gcn.maNhanHieu));
+    }
+
+    const nhanHieuById = new Map();
+    const spdvByMaDon = new Map();
+    const chuDonByMaDon = new Map();
+    const matchedMaDonList = [...donsByMaDon.keys()];
+
+    const detailTasks = [];
+    for (const chunk of chunkArray([...maNhanHieuSet], 500)) {
+        detailTasks.push(
+            NhanHieu.findAll({
+                where: { maNhanHieu: { [Op.in]: chunk } },
+                attributes: ["maNhanHieu", "tenNhanHieu", "phanChuNhanHieu", "laNhanHinhThuanTuy", "linkAnh", "moTa"],
+                raw: true,
+                transaction,
+            }).then((rows) => {
+                for (const nh of rows) {
+                    nhanHieuById.set(Number(nh.maNhanHieu), {
+                        ...nh,
+                        tenNhanHieu: nh.tenNhanHieu == null ? nh.tenNhanHieu : fixMojibake(nh.tenNhanHieu),
+                    });
+                }
+            })
+        );
+    }
+    for (const chunk of chunkArray(matchedMaDonList, 500)) {
+        detailTasks.push(
+            DonDK_SPDV.findAll({
+                where: { maDonDangKy: { [Op.in]: chunk } },
+                attributes: ["maDonDangKy", "maSPDV", "danhMucChiTietSPDV", "danhMucSPDV_EN", "soLuongSPDV"],
+                raw: true,
+                transaction,
+            }).then((rows) => {
+                for (const row of rows) {
+                    const k = String(row.maDonDangKy);
+                    if (!spdvByMaDon.has(k)) spdvByMaDon.set(k, []);
+                    spdvByMaDon.get(k).push(row);
+                }
+            })
+        );
+        detailTasks.push(
+            DonDangKy_ChuDon.findAll({
+                where: { maDonDangKy: { [Op.in]: chunk }, thuTu: 1 },
+                attributes: [
+                    "maDonDangKy",
+                    "idKhachHang",
+                    "thuTu",
+                    "laChuDonChinh",
+                    "tenChuDonTrenDon",
+                    "diaChiTrenDon",
+                    "maQuocGiaTrenDon",
+                    "maQuocTichTrenDon",
+                    "loaiChuDon",
+                    "maSoThueTrenDon",
+                ],
+                raw: true,
+                transaction,
+            }).then((rows) => {
+                for (const row of rows) {
+                    chuDonByMaDon.set(String(row.maDonDangKy), row);
+                }
+            })
+        );
+    }
+    if (detailTasks.length > 0) {
+        await Promise.all(detailTasks);
+    }
+
+    // 5. Preload GiayUyQuyen + chỉ mục mã hồ sơ vụ việc (2 query nhẹ cho toàn bộ batch)
     const guqsByKhId = new Map();
-    const activeKhIds = [...byId.keys()];
-    if (activeKhIds.length > 0) {
-        const guqRows = await GiayUyQuyen.findAll({
-            where: { idKhachHang: { [Op.in]: activeKhIds } },
+    const allSoGUQUpper = new Set();
+    const donTable = tblName(DonDangKy);
+    const donKhTable = tblName(DonDangKyNhanHieu_KH);
+    const donGhTable = tblName(DonGiaHan_NH_VN);
+
+    const [guqRows, caseCountRows, caseCodeRows] = await Promise.all([
+        GiayUyQuyen.findAll({
             order: [["ngayUyQuyen", "DESC"], ["id", "DESC"]],
             raw: true,
             transaction,
-        });
-        for (const g of guqRows) {
-            const k = Number(g.idKhachHang);
+        }),
+        DonDangKy.sequelize.query(
+            `SELECT idKhachHang, SUM(cnt) AS totalCnt FROM (
+                SELECT idKhachHang, COUNT(*) AS cnt FROM \`${donTable}\` WHERE idKhachHang IS NOT NULL GROUP BY idKhachHang
+                UNION ALL
+                SELECT idKhachHang, COUNT(*) AS cnt FROM \`${donKhTable}\` WHERE idKhachHang IS NOT NULL GROUP BY idKhachHang
+                UNION ALL
+                SELECT idKhachHang, COUNT(*) AS cnt FROM \`${donGhTable}\` WHERE idKhachHang IS NOT NULL GROUP BY idKhachHang
+            ) t GROUP BY idKhachHang`,
+            { type: Sequelize.QueryTypes.SELECT, transaction }
+        ),
+        DonDangKy.sequelize.query(
+            `SELECT CONVERT(maHoSoVuViec USING utf8mb4) COLLATE utf8mb4_unicode_ci AS code
+             FROM \`${donTable}\` WHERE maHoSoVuViec IS NOT NULL AND maHoSoVuViec <> ''
+             UNION ALL
+             SELECT CONVERT(maHoSoVuViec USING utf8mb4) COLLATE utf8mb4_unicode_ci AS code
+             FROM \`${donKhTable}\` WHERE maHoSoVuViec IS NOT NULL AND maHoSoVuViec <> ''
+             UNION ALL
+             SELECT CONVERT(maHoSoTTHC USING utf8mb4) COLLATE utf8mb4_unicode_ci AS code
+             FROM \`${donGhTable}\` WHERE maHoSoTTHC IS NOT NULL AND maHoSoTTHC <> ''`,
+            { type: Sequelize.QueryTypes.SELECT, transaction }
+        ),
+    ]);
+
+    for (const g of guqRows) {
+        const k = Number(g.idKhachHang);
+        if (k) {
             if (!guqsByKhId.has(k)) guqsByKhId.set(k, []);
             guqsByKhId.get(k).push(g);
+        }
+        const soUpper = cleanStr(g.soGUQ)?.toUpperCase();
+        if (soUpper) allSoGUQUpper.add(soUpper);
+    }
+
+    const countByKhId = new Map();
+    for (const r of caseCountRows) {
+        const khId = Number(r.idKhachHang);
+        const cnt = Number(r.totalCnt || 0);
+        if (khId) countByKhId.set(khId, cnt);
+    }
+
+    const allCodesUpper = new Set();
+    const maxSuffixByPrefix = new Map();
+    for (const r of caseCodeRows) {
+        const code = cleanStr(r.code);
+        if (!code) continue;
+        const upper = code.toUpperCase();
+        allCodesUpper.add(upper);
+        const dashMatch = upper.match(/^(.+)-(\d+)$/);
+        if (dashMatch) {
+            const prefix = dashMatch[1];
+            const num = Number.parseInt(dashMatch[2], 10);
+            if (Number.isFinite(num) && num > (maxSuffixByPrefix.get(prefix) || 0)) {
+                maxSuffixByPrefix.set(prefix, num);
+            }
         }
     }
 
     return {
+        customersPreloaded: true,
+        donPreloaded: true,
+        gcnPreloaded: true,
+        guqsPreloaded: true,
         byId,
         byCodeAll,
         byCodeActive,
         byMstActive,
+        byNormNameActive,
+        fuzzyIndex,
+        allCustomerCodesUpper,
+        maxCustomerNumByLetter,
+        donsByMaDon,
+        donsByNormSoDon,
+        donsByMaHoSoTTHC,
+        gcnsById,
+        gcnsBySoBang,
+        gcnsByNormSoDon,
+        nhanHieuById,
+        spdvByMaDon,
+        chuDonByMaDon,
         guqsByKhId,
+        allSoGUQUpper,
+        caseCodeIndex: {
+            countByKhId,
+            allCodesUpper,
+            maxSuffixByPrefix,
+        },
     };
 };
 
@@ -312,6 +980,7 @@ const findCustomerById = async (idKhachHang, { context, transaction }) => {
     const cleanId = cleanInt(idKhachHang);
     if (!cleanId) return null;
     if (context?.byId?.has(cleanId)) return context.byId.get(cleanId);
+    if (context?.customersPreloaded) return null;
     const kh = await KhachHangCuoi.findOne({ where: { id: cleanId, daXoa: false }, raw: true, transaction });
     if (kh && context?.byId) context.byId.set(cleanId, kh);
     return kh || null;
@@ -320,6 +989,7 @@ const findCustomerById = async (idKhachHang, { context, transaction }) => {
 const findCustomerByMst = async (normMst, { context, transaction }) => {
     if (!normMst) return null;
     if (context?.byMstActive?.has(normMst)) return context.byMstActive.get(normMst);
+    if (context?.customersPreloaded) return null;
     const kh = await KhachHangCuoi.findOne({
         where: {
             daXoa: false,
@@ -343,6 +1013,7 @@ const findCustomerByCode = async (code, { includeDeleted = false, context, trans
     if (!cleanCode) return null;
     if (includeDeleted && context?.byCodeAll?.has(cleanCode)) return context.byCodeAll.get(cleanCode);
     if (!includeDeleted && context?.byCodeActive?.has(cleanCode)) return context.byCodeActive.get(cleanCode);
+    if (context?.customersPreloaded) return null;
 
     const where = includeDeleted ? { maKhachHang: cleanCode } : { maKhachHang: cleanCode, daXoa: false };
     const kh = await KhachHangCuoi.findOne({ where, raw: true, transaction });
@@ -353,9 +1024,13 @@ const findCustomerByCode = async (code, { includeDeleted = false, context, trans
     return kh || null;
 };
 
-const findActiveCustomersByName = async (fullName, { transaction }) => {
+const findActiveCustomersByName = async (fullName, { context, transaction }) => {
     const targetNorm = normalizeCompanyName(fullName);
     if (!targetNorm || targetNorm.length < 3) return [];
+
+    if (context?.customersPreloaded && context?.byNormNameActive) {
+        return context.byNormNameActive.get(targetNorm) || [];
+    }
 
     const core = extractCoreCompanyName(fullName);
     const rawTokens = (core || targetNorm)
@@ -394,6 +1069,9 @@ const isCustomerCodeTaken = async (code, { context, txState, transaction }) => {
     const upper = cleanStr(code)?.toUpperCase();
     if (!upper) return true;
     if (txState?.reservedCustomerCodes?.has(upper)) return true;
+    if (context?.customersPreloaded && context?.allCustomerCodesUpper) {
+        return context.allCustomerCodesUpper.has(upper);
+    }
     const existing = await findCustomerByCode(upper, { includeDeleted: true, context, transaction });
     return Boolean(existing);
 };
@@ -426,6 +1104,35 @@ const allocateCustomerCode = async ({
     const firstAsciiChar = removeVietnameseTones(shortName).trim().charAt(0).toUpperCase();
     const letter = /^[A-Z]$/.test(firstAsciiChar) ? firstAsciiChar : "K";
 
+    const codeRegex = new RegExp(`^${letter}(\\d+)$`, "i");
+
+    if (context?.customersPreloaded && context?.allCustomerCodesUpper && context?.maxCustomerNumByLetter) {
+        const usedUpper = new Set(txState?.reservedCustomerCodes || []);
+        let maxNumber = context.maxCustomerNumByLetter.get(letter) || 0;
+        for (const reserved of usedUpper) {
+            const m = reserved.match(codeRegex);
+            if (m) {
+                const num = Number.parseInt(m[1], 10);
+                if (Number.isFinite(num) && num > maxNumber) maxNumber = num;
+            }
+        }
+        let nextNum = maxNumber + 1;
+        let allocated = null;
+        while (!allocated) {
+            const cand = `${letter}${String(nextNum).padStart(5, "0")}`;
+            const candUpper = cand.toUpperCase();
+            nextNum += 1;
+            if (!usedUpper.has(candUpper) && !context.allCustomerCodesUpper.has(candUpper)) {
+                allocated = cand;
+            }
+        }
+        return {
+            maKhachHang: allocated,
+            fromRefPrefix: false,
+            prefixTakenReason,
+        };
+    }
+
     const existingRows = await KhachHangCuoi.findAll({
         where: {
             [Op.and]: [
@@ -440,7 +1147,6 @@ const allocateCustomerCode = async ({
 
     const usedUpper = new Set(txState?.reservedCustomerCodes || []);
     let maxNumber = 0;
-    const codeRegex = new RegExp(`^${letter}(\\d+)$`, "i");
 
     for (const r of existingRows) {
         const c = cleanStr(r.maKhachHang)?.toUpperCase();
@@ -522,6 +1228,7 @@ export const analyzeCustomerResolution = async ({
                 customerMatchBy: null,
                 matchedCustomer: null,
                 proposedCustomer: null,
+                candidateCustomers: [],
                 hasConflict: true,
                 errorMessage: "Khách hàng / Chủ đơn tham chiếu không tồn tại hoặc đã bị xóa.",
                 warnings: ["Khách hàng tham chiếu không tồn tại hoặc đã bị xóa."],
@@ -529,7 +1236,7 @@ export const analyzeCustomerResolution = async ({
         }
         return {
             customerStatus: "MATCHED_EXISTING",
-            customerMatchBy: "ID",
+            customerMatchBy: "MANUAL_SELECTED",
             matchedCustomer: {
                 id: kh.id,
                 maKhachHang: kh.maKhachHang,
@@ -537,6 +1244,7 @@ export const analyzeCustomerResolution = async ({
                 maSoThue: kh.maSoThue || null,
             },
             proposedCustomer: null,
+            candidateCustomers: [],
             hasConflict: false,
             warnings,
         };
@@ -561,6 +1269,7 @@ export const analyzeCustomerResolution = async ({
                         maSoThue: cachedKh.maSoThue || null,
                     },
                     proposedCustomer: null,
+                    candidateCustomers: [],
                     hasConflict: false,
                     warnings,
                 };
@@ -587,6 +1296,7 @@ export const analyzeCustomerResolution = async ({
                     maSoThue: khByMst.maSoThue || null,
                 },
                 proposedCustomer: null,
+                candidateCustomers: [],
                 hasConflict: false,
                 warnings,
             };
@@ -610,6 +1320,7 @@ export const analyzeCustomerResolution = async ({
                         maSoThue: khByCode.maSoThue || null,
                     },
                     proposedCustomer: null,
+                    candidateCustomers: [],
                     hasConflict: false,
                     warnings,
                 };
@@ -628,6 +1339,7 @@ export const analyzeCustomerResolution = async ({
                     maSoThue: khByCode.maSoThue || null,
                 },
                 proposedCustomer: null,
+                candidateCustomers: [formatCustomerCandidate(khByCode, 100)],
                 hasConflict: true,
                 errorMessage: conflictMsg,
                 warnings: [conflictMsg],
@@ -637,7 +1349,7 @@ export const analyzeCustomerResolution = async ({
 
     // 4. Tên khách hàng chuẩn hóa
     if (incoming.tenKhachHang) {
-        const nameMatches = await findActiveCustomersByName(incoming.tenKhachHang, { transaction });
+        const nameMatches = await findActiveCustomersByName(incoming.tenKhachHang, { context, transaction });
         if (nameMatches.length === 1) {
             const kh = nameMatches[0];
             return {
@@ -650,6 +1362,7 @@ export const analyzeCustomerResolution = async ({
                     maSoThue: kh.maSoThue || null,
                 },
                 proposedCustomer: null,
+                candidateCustomers: [],
                 hasConflict: false,
                 warnings,
             };
@@ -663,6 +1376,7 @@ export const analyzeCustomerResolution = async ({
                 customerMatchBy: null,
                 matchedCustomer: null,
                 proposedCustomer: null,
+                candidateCustomers: nameMatches.map((m) => formatCustomerCandidate(m, 100)),
                 hasConflict: true,
                 errorMessage: multiMsg,
                 warnings: [multiMsg],
@@ -670,34 +1384,72 @@ export const analyzeCustomerResolution = async ({
         }
     }
 
-    // 5. Không khớp -> Chỉ tự tạo mới cho nguồn IMP-04
+    // 5. Không khớp chính xác -> Chỉ xem xét tạo mới cho nguồn IMP-04 (bắt buộc duyệt tường minh)
     const createNewEnabled = isImp04Source(nguonDuLieu) && parseBool(payload?.createNewCustomerIfMissing, true);
     if (createNewEnabled && incoming.tenKhachHang) {
+        const approvedNew = parseBool(payload?.approveCreateNewCustomer, false);
+        const candidateCustomers = await findFuzzyCustomerCandidates(incoming.tenKhachHang, {
+            context,
+            transaction,
+        });
         const shortName = incoming.tenVietTatKH || buildShortCompanyName(incoming.tenKhachHang);
         const alloc = await allocateCustomerCode({
             preferredCode: codeCandidate,
             tenVietTatKH: shortName,
             tenKhachHang: incoming.tenKhachHang,
             context,
-            txState,
+            txState: approvedNew ? txState : null,
             transaction,
         });
         if (alloc.prefixTakenReason) {
             warnings.push(alloc.prefixTakenReason);
         }
+        const proposedCustomer = {
+            maKhachHang: alloc.maKhachHang,
+            tenKhachHang: incoming.tenKhachHang.slice(0, 500),
+            tenVietTatKH: shortName || alloc.maKhachHang,
+            maSoThue: incoming.maSoThue || null,
+            fromRefPrefix: alloc.fromRefPrefix,
+        };
+
+        if (approvedNew) {
+            return {
+                customerStatus: "WILL_CREATE_NEW",
+                customerMatchBy: null,
+                matchedCustomer: null,
+                proposedCustomer,
+                candidateCustomers,
+                hasConflict: false,
+                warnings,
+            };
+        }
+
+        if (candidateCustomers.length > 0) {
+            const fuzzyMsg =
+                "Chủ đơn gần giống khách hàng đã có trên hệ thống. Vui lòng chọn khách hàng hoặc duyệt tạo mới.";
+            return {
+                customerStatus: "NEEDS_REVIEW_FUZZY",
+                customerMatchBy: null,
+                matchedCustomer: null,
+                proposedCustomer,
+                candidateCustomers,
+                hasConflict: true,
+                errorMessage: fuzzyMsg,
+                warnings: [...warnings, fuzzyMsg],
+            };
+        }
+
+        const pendingMsg =
+            "Chủ đơn chưa có trong danh mục khách hàng. Vui lòng duyệt tạo mới hoặc chọn khách hàng đã có.";
         return {
-            customerStatus: "WILL_CREATE_NEW",
+            customerStatus: "PENDING_NEW_CUSTOMER",
             customerMatchBy: null,
             matchedCustomer: null,
-            proposedCustomer: {
-                maKhachHang: alloc.maKhachHang,
-                tenKhachHang: incoming.tenKhachHang.slice(0, 500),
-                tenVietTatKH: shortName || alloc.maKhachHang,
-                maSoThue: incoming.maSoThue || null,
-                fromRefPrefix: alloc.fromRefPrefix,
-            },
-            hasConflict: false,
-            warnings,
+            proposedCustomer,
+            candidateCustomers: [],
+            hasConflict: true,
+            errorMessage: pendingMsg,
+            warnings: [...warnings, pendingMsg],
         };
     }
 
@@ -706,6 +1458,7 @@ export const analyzeCustomerResolution = async ({
         customerMatchBy: null,
         matchedCustomer: null,
         proposedCustomer: null,
+        candidateCustomers: [],
         hasConflict: false,
         warnings,
     };
@@ -720,12 +1473,14 @@ export const resolveOrCreateCustomerForApply = async ({
     soDon = null,
     maBatch = null,
     actor = "SYSTEM",
+    context = null,
     txState = null,
     transaction = null,
 } = {}) => {
     const analysis = await analyzeCustomerResolution({
         nguonDuLieu,
         payload,
+        context,
         txState,
         transaction,
     });
@@ -754,7 +1509,7 @@ export const resolveOrCreateCustomerForApply = async ({
             if (
                 !hasVal(kh.maSoThue) &&
                 hasVal(incoming.maSoThue) &&
-                (allowFillEmpty || ["ID", "MA_KHACH_HANG", "MA_THAM_CHIEU_PREFIX"].includes(analysis.customerMatchBy))
+                (allowFillEmpty || ["ID", "MANUAL_SELECTED", "MA_KHACH_HANG", "MA_THAM_CHIEU_PREFIX"].includes(analysis.customerMatchBy))
             ) {
                 updates.maSoThue = incoming.maSoThue;
             }
@@ -777,6 +1532,12 @@ export const resolveOrCreateCustomerForApply = async ({
     }
 
     if (analysis.customerStatus === "WILL_CREATE_NEW" && analysis.proposedCustomer && isImp04Source(nguonDuLieu)) {
+        if (!parseBool(payload?.approveCreateNewCustomer, false)) {
+            throw new BusinessValidationError(
+                `Chủ đơn "${incoming.tenKhachHang || "(không rõ)"}" chưa được duyệt tạo khách hàng mới. Vui lòng chọn khách hàng đã có hoặc duyệt tạo mới trước khi cập nhật.`,
+                400
+            );
+        }
         const candidateMaQG = incoming.maQuocGia || "VN";
         const qgRow = candidateMaQG
             ? await QuocGia.findOne({ where: { maQuocGia: candidateMaQG }, attributes: ["maQuocGia"], transaction })
@@ -890,6 +1651,7 @@ export const resolveOrGenerateCaseCode = async ({
     explicitMaHoSo = null,
     maThamChieuToKhai = null,
     existingDon = null,
+    context = null,
     txState = null,
     reserve = false,
     transaction = null,
@@ -900,11 +1662,17 @@ export const resolveOrGenerateCaseCode = async ({
         return { maHoSoVuViec: existingCase, source: "EXISTING_DON" };
     }
 
+    const idx = context?.caseCodeIndex || null;
+    const checkExistsInDb = async (code) => {
+        if (idx?.allCodesUpper) return idx.allCodesUpper.has(code.toUpperCase());
+        return await isCaseCodeExistsInDB(code, transaction);
+    };
+
     const cleanExplicit = cleanStr(explicitMaHoSo);
     if (cleanExplicit) {
         const upperExp = cleanExplicit.toUpperCase();
         const usedInTx = txState?.reservedCaseCodes?.has(upperExp);
-        const existsInDb = existingDon ? false : await isCaseCodeExistsInDB(cleanExplicit, transaction);
+        const existsInDb = existingDon ? false : await checkExistsInDb(cleanExplicit);
         if (!usedInTx && !existsInDb) {
             if (reserve && txState) txState.reservedCaseCodes.add(upperExp);
             return { maHoSoVuViec: cleanExplicit, source: "EXPLICIT" };
@@ -924,11 +1692,40 @@ export const resolveOrGenerateCaseCode = async ({
         const normalizedRef = `${cleanMaKH}-${cleanRef.slice(prefix.length)}`;
         const upperRef = normalizedRef.toUpperCase();
         const inTx = txState?.reservedCaseCodes?.has(upperRef);
-        const inDb = await isCaseCodeExistsInDB(normalizedRef, transaction);
+        const inDb = await checkExistsInDb(normalizedRef);
         if (!inTx && !inDb) {
             if (reserve && txState) txState.reservedCaseCodes.add(upperRef);
             return { maHoSoVuViec: normalizedRef, source: "MA_THAM_CHIEU" };
         }
+    }
+
+    if (idx) {
+        const totalCount = idKhachHang ? (idx.countByKhId.get(Number(idKhachHang)) || 0) : 0;
+        let maxExistingSuffix = idx.maxSuffixByPrefix.get(cleanMaKH.toUpperCase()) || 0;
+        const reservedUpper = txState?.reservedCaseCodes || new Set();
+        for (const reserved of reservedUpper) {
+            if (reserved.startsWith(prefixUpper)) {
+                const suffix = reserved.slice(prefix.length);
+                if (/^\d+$/.test(suffix)) {
+                    const num = Number.parseInt(suffix, 10);
+                    if (Number.isFinite(num) && num > maxExistingSuffix) maxExistingSuffix = num;
+                }
+            }
+        }
+        let nextNumber = Math.max(totalCount, maxExistingSuffix) + 1;
+        let generated = null;
+        while (!generated) {
+            const candidate = `${cleanMaKH}-${String(nextNumber).padStart(5, "0")}`;
+            const candUpper = candidate.toUpperCase();
+            nextNumber += 1;
+            if (!reservedUpper.has(candUpper) && !idx.allCodesUpper.has(candUpper)) {
+                generated = candidate;
+            }
+        }
+        if (reserve && txState) {
+            txState.reservedCaseCodes.add(generated.toUpperCase());
+        }
+        return { maHoSoVuViec: generated, source: "GENERATED" };
     }
 
     const donTable = tblName(DonDangKy);
@@ -1018,11 +1815,14 @@ export const resolveOrGenerateCaseCode = async ({
     return { maHoSoVuViec: generated, source: "GENERATED" };
 };
 
-const isSoGUQTaken = async (soGUQ, txState = null, transaction = null) => {
+const isSoGUQTaken = async (soGUQ, { context = null, txState = null, transaction = null } = {}) => {
     const clean = cleanStr(soGUQ);
     if (!clean) return true;
     const upper = clean.toUpperCase();
     if (txState?.reservedSoGUQ?.has(upper)) return true;
+    if (context?.guqsPreloaded && context?.allSoGUQUpper) {
+        return context.allSoGUQUpper.has(upper);
+    }
     const existing = await GiayUyQuyen.findOne({
         where: { soGUQ: clean },
         attributes: ["id"],
@@ -1032,29 +1832,36 @@ const isSoGUQTaken = async (soGUQ, txState = null, transaction = null) => {
     return Boolean(existing);
 };
 
-const allocateUniqueSoGUQ = async ({ maKhachHang, soDon, explicitSoGUQ = null, txState = null, transaction = null }) => {
+const allocateUniqueSoGUQ = async ({
+    maKhachHang,
+    soDon,
+    explicitSoGUQ = null,
+    context = null,
+    txState = null,
+    transaction = null,
+}) => {
     const custom = cleanStr(explicitSoGUQ);
     if (custom) {
-        const taken = await isSoGUQTaken(custom, txState, transaction);
+        const taken = await isSoGUQTaken(custom, { context, txState, transaction });
         if (!taken) return custom;
     }
 
     const cleanMaKH = cleanStr(maKhachHang) || "KH";
     const base1 = `${cleanMaKH}-POA`;
-    if (!(await isSoGUQTaken(base1, txState, transaction))) {
+    if (!(await isSoGUQTaken(base1, { context, txState, transaction }))) {
         return base1;
     }
 
     const cleanDon = cleanStr(soDon)?.replace(/\s+/g, "") || "IMP";
     const base2 = `${cleanMaKH}-POA-${cleanDon}`;
-    if (!(await isSoGUQTaken(base2, txState, transaction))) {
+    if (!(await isSoGUQTaken(base2, { context, txState, transaction }))) {
         return base2;
     }
 
     let seq = 2;
     while (seq < 1000) {
         const cand = `${base2}-${seq}`;
-        if (!(await isSoGUQTaken(cand, txState, transaction))) {
+        if (!(await isSoGUQTaken(cand, { context, txState, transaction }))) {
             return cand;
         }
         seq += 1;
@@ -1119,7 +1926,9 @@ export const analyzeGUQResolution = async ({
     // Tầng 1: Tự liên kết GUQ đã có của khách hàng hiện hữu
     if (resolvedKh?.id) {
         let khGuqs = context?.guqsByKhId?.get(Number(resolvedKh.id));
-        if (!khGuqs) {
+        if (!khGuqs && context?.guqsPreloaded) {
+            khGuqs = [];
+        } else if (!khGuqs) {
             khGuqs = await GiayUyQuyen.findAll({
                 where: { idKhachHang: resolvedKh.id },
                 order: [["ngayUyQuyen", "DESC"], ["id", "DESC"]],
@@ -1190,6 +1999,7 @@ export const analyzeGUQResolution = async ({
             maKhachHang: resolvedKh.maKhachHang,
             soDon: cleanSoDon,
             explicitSoGUQ: payload?.soGUQ,
+            context,
             txState,
             transaction,
         });
@@ -1323,14 +2133,35 @@ export const buildResolutionPreview = async ({
     matchedDon = null,
     guqNorm = null,
     context = null,
+    previewState = null,
     transaction = null,
 } = {}) => {
-    const cust = await analyzeCustomerResolution({
-        nguonDuLieu,
-        payload,
-        context,
-        transaction,
-    });
+    let cust;
+    if (matchedDon?.idKhachHang) {
+        const existingKh = await findCustomerById(matchedDon.idKhachHang, { context, transaction });
+        cust = existingKh
+            ? {
+                  customerStatus: "MATCHED_EXISTING",
+                  customerMatchBy: "EXISTING_DON",
+                  matchedCustomer: {
+                      id: existingKh.id,
+                      maKhachHang: existingKh.maKhachHang,
+                      tenKhachHang: existingKh.tenKhachHang,
+                      maSoThue: existingKh.maSoThue || null,
+                  },
+                  proposedCustomer: null,
+                  hasConflict: false,
+                  warnings: [],
+              }
+            : await analyzeCustomerResolution({ nguonDuLieu, payload, context, transaction });
+    } else {
+        cust = await analyzeCustomerResolution({
+            nguonDuLieu,
+            payload,
+            context,
+            transaction,
+        });
+    }
 
     const effectiveKh = cust.matchedCustomer
         ? { id: cust.matchedCustomer.id, maKhachHang: cust.matchedCustomer.maKhachHang }
@@ -1346,7 +2177,9 @@ export const buildResolutionPreview = async ({
             explicitMaHoSo: payload?.maHoSoVuViec || payload?.maHoSo,
             maThamChieuToKhai: payload?.maThamChieuToKhai,
             existingDon: matchedDon,
-            reserve: false,
+            context,
+            txState: previewState,
+            reserve: Boolean(previewState),
             transaction,
         });
         proposedMaHoSoVuViec = caseRes.maHoSoVuViec;
@@ -1372,6 +2205,7 @@ export const buildResolutionPreview = async ({
         customerMatchBy: cust.customerMatchBy,
         matchedCustomer: cust.matchedCustomer,
         proposedCustomer: cust.proposedCustomer,
+        candidateCustomers: Array.isArray(cust.candidateCustomers) ? cust.candidateCustomers : [],
         proposedMaHoSoVuViec,
         guqStatus: guqRes.guqStatus,
         matchedGUQ: guqRes.matchedGUQ,

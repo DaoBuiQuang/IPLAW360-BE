@@ -565,13 +565,22 @@ export const approveDonSuaDoi_NH_KH = async (record, payload = {}, transaction =
     // 5. Copy DonDK_SPDV_KH sang đơn mới
     const maSPDVListMoi = payload.maSPDVList || duLieu.maSPDVList;
     if (Array.isArray(maSPDVListMoi) && maSPDVListMoi.length > 0) {
-        const spdvRecords = maSPDVListMoi.map((maSPDV) => ({
-            maDonDangKy: maDonDangKyMoi,
-            maSPDV: typeof maSPDV === "object" ? maSPDV.maSPDV : maSPDV,
-            isAutoImport: false,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-        }));
+        const spdvRecords = maSPDVListMoi.map((maSPDV) => {
+            const isObj = typeof maSPDV === "object" && maSPDV !== null;
+            const rawDetail = isObj
+                ? (maSPDV.danhMucChiTietSPDV !== undefined ? maSPDV.danhMucChiTietSPDV : maSPDV.danhSachChiTiet)
+                : null;
+            return {
+                maDonDangKy: maDonDangKyMoi,
+                maSPDV: isObj ? maSPDV.maSPDV : maSPDV,
+                danhMucChiTietSPDV: rawDetail !== undefined && rawDetail !== null && String(rawDetail).trim() !== ""
+                    ? String(rawDetail).trim()
+                    : null,
+                isAutoImport: false,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            };
+        });
         await DonDK_SPDV_KH.bulkCreate(spdvRecords, { transaction });
     } else {
         const spdvCuList = await DonDK_SPDV_KH.findAll({
@@ -583,6 +592,7 @@ export const approveDonSuaDoi_NH_KH = async (record, payload = {}, transaction =
                 spdvCuList.map((sp) => ({
                     maDonDangKy: maDonDangKyMoi,
                     maSPDV: sp.maSPDV,
+                    danhMucChiTietSPDV: sp.danhMucChiTietSPDV ?? null,
                     isAutoImport: sp.isAutoImport,
                     createdAt: new Date(),
                     updatedAt: new Date(),

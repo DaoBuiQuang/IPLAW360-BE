@@ -19,6 +19,7 @@ import {
     computeAffidavitWindow,
     computeHanPhanDoiSauCapBang,
     computeRenewalWindowKH,
+    resolveLaVanBangDienTuKH,
 } from "../../utils/gcnCamDateHelper.js";
 
 const addDaysToDate = (dateStr, days) => {
@@ -30,6 +31,12 @@ const addDaysToDate = (dateStr, days) => {
 const parseBoolFlag = (val, defaultVal = false) => {
     if (val === undefined || val === null || val === "") return defaultVal;
     return val === true || val === "true" || val === 1 || val === "1";
+};
+
+const cleanOptionalString = (val) => {
+    if (val === undefined || val === null) return null;
+    const trimmed = String(val).trim();
+    return trimmed === "" ? null : trimmed;
 };
 
 const buildActiveSoBangWhere = (soBang, excludeId = null) => {
@@ -363,7 +370,7 @@ const formatKHListRow = (gcn_nh, donMapByMaDon, donMapBySoDon) => {
         ngayCongBo: gcn_nh.ngayCongBo || null,
         soCongBao: gcn_nh.soCongBao || null,
         hanPhanDoi: gcn_nh.hanPhanDoi || (gcn_nh.ngayCongBo ? computeHanPhanDoiSauCapBang(gcn_nh.ngayCongBo) : null),
-        laVanBangDienTu: gcn_nh.laVanBangDienTu !== undefined ? Boolean(gcn_nh.laVanBangDienTu) : true,
+        laVanBangDienTu: Boolean(gcn_nh.laVanBangDienTu),
         fileVanBangDienTu: gcn_nh.fileVanBangDienTu || null,
         maXacThucDienTu: gcn_nh.maXacThucDienTu || null,
         chuKyHienTai: Number(gcn_nh.chuKyHienTai) || 0,
@@ -760,7 +767,7 @@ export const getGCN_NH_CAMDetail = async (req, res) => {
             ngayCongBo: gcn_nh.ngayCongBo || null,
             soCongBao: gcn_nh.soCongBao || null,
             hanPhanDoi: gcn_nh.hanPhanDoi || (gcn_nh.ngayCongBo ? computeHanPhanDoiSauCapBang(gcn_nh.ngayCongBo) : null),
-            laVanBangDienTu: gcn_nh.laVanBangDienTu !== undefined ? Boolean(gcn_nh.laVanBangDienTu) : true,
+            laVanBangDienTu: Boolean(gcn_nh.laVanBangDienTu),
             fileVanBangDienTu: gcn_nh.fileVanBangDienTu || null,
             maXacThucDienTu: gcn_nh.maXacThucDienTu || null,
             thongTinChuKySo: gcn_nh.thongTinChuKySo || null,
@@ -944,7 +951,7 @@ export const addGCN_NH_Cam = async (req, res) => {
                 ngayCongBo: ngayCongBo || null,
                 soCongBao: soCongBao || null,
                 hanPhanDoi: computedDates.hanPhanDoi,
-                laVanBangDienTu: laVanBangDienTu !== undefined ? parseBoolFlag(laVanBangDienTu, true) : true,
+                laVanBangDienTu: resolveLaVanBangDienTuKH(laVanBangDienTu, ngayCapBang),
                 fileVanBangDienTu: fileVanBangDienTu || null,
                 maXacThucDienTu: maXacThucDienTu || null,
                 thongTinChuKySo: thongTinChuKySo || null,
@@ -957,7 +964,7 @@ export const addGCN_NH_Cam = async (req, res) => {
                 ngayGiaHanGanNhat: ngayGiaHanGanNhat || null,
                 trangThaiHieuLucKH: computedDates.trangThaiHieuLucKH,
                 trangThaiBang: trangThaiBang || null,
-                quyetDinhSo: quyetDinhSo || null,
+                quyetDinhSo: cleanOptionalString(quyetDinhSo),
                 clientsRef: clientsRef ?? clientRef ?? null,
                 maQuocGia: "KH",
                 idKhachHang: idKhachHang || null,
@@ -1185,7 +1192,7 @@ export const editGCN_NH_CAM = async (req, res) => {
                 ngayCongBo: effectiveNgayCongBo,
                 soCongBao: soCongBao !== undefined ? (soCongBao || null) : record.soCongBao,
                 hanPhanDoi: computedDates.hanPhanDoi,
-                laVanBangDienTu: laVanBangDienTu !== undefined ? parseBoolFlag(laVanBangDienTu) : record.laVanBangDienTu,
+                laVanBangDienTu: resolveLaVanBangDienTuKH(laVanBangDienTu, effectiveNgayCapBang, record.laVanBangDienTu),
                 fileVanBangDienTu: fileVanBangDienTu !== undefined ? (fileVanBangDienTu || null) : record.fileVanBangDienTu,
                 maXacThucDienTu: maXacThucDienTu !== undefined ? (maXacThucDienTu || null) : record.maXacThucDienTu,
                 thongTinChuKySo: thongTinChuKySo !== undefined ? (thongTinChuKySo || null) : record.thongTinChuKySo,
@@ -1202,7 +1209,7 @@ export const editGCN_NH_CAM = async (req, res) => {
                 idDoiTac: normalizeOptionalInt(idDoiTac, record.idDoiTac),
                 maNhanHieu: normalizeOptionalInt(maNhanHieu, record.maNhanHieu),
                 maQuocGia: maQuocGia !== undefined ? maQuocGia : record.maQuocGia,
-                quyetDinhSo: quyetDinhSo !== undefined ? quyetDinhSo : record.quyetDinhSo,
+                quyetDinhSo: quyetDinhSo !== undefined ? cleanOptionalString(quyetDinhSo) : record.quyetDinhSo,
                 ngayHetHanBang: computedDates.ngayHetHanBang,
                 idGUQ: normalizeOptionalInt(idGUQ, record.idGUQ),
                 clientsRef: incomingClientsRef !== undefined ? incomingClientsRef : record.clientsRef,
@@ -1504,12 +1511,12 @@ export const createGCNFromApplication_CAM = async (req, res) => {
                 ngayCongBo: ngayCongBo || null,
                 soCongBao: soCongBao || null,
                 hanPhanDoi: computedDates.hanPhanDoi,
-                laVanBangDienTu: laVanBangDienTu !== undefined ? parseBoolFlag(laVanBangDienTu, true) : true,
+                laVanBangDienTu: resolveLaVanBangDienTuKH(laVanBangDienTu, effectiveNgayCapBang),
                 fileVanBangDienTu: fileVanBangDienTu || null,
                 maXacThucDienTu: maXacThucDienTu || null,
                 thongTinChuKySo: thongTinChuKySo || null,
                 trangThaiHieuLucKH: computedDates.trangThaiHieuLucKH,
-                quyetDinhSo: quyetDinhSo ?? don.quyetDinhSo ?? null,
+                quyetDinhSo: quyetDinhSo !== undefined ? cleanOptionalString(quyetDinhSo) : cleanOptionalString(don.quyetDinhSo),
                 ghiChu: ghiChu ?? don.ghiChu ?? null,
                 dsNhomSPDV: resolvedDsNhomSPDV,
                 chiTietNhomSPDV: resolvedChiTietNhomSPDV,

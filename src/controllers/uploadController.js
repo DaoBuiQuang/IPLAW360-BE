@@ -940,7 +940,7 @@ export const viewFile = (req, res) => {
             filePath: resolved.filePath,
             filename,
             download: false,
-            imagesOnly: category === "brands",
+            imagesOnly: category === "brands" || category === "autofill_images",
         });
     } catch (error) {
         return res.status(500).json({
@@ -971,7 +971,7 @@ export const downloadFile = (req, res) => {
             filePath: resolved.filePath,
             filename,
             download: true,
-            imagesOnly: category === "brands",
+            imagesOnly: category === "brands" || category === "autofill_images",
         });
     } catch (error) {
         return res.status(500).json({

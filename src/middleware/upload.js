@@ -50,6 +50,16 @@ export const uploadSingle = multer({
     },
 });
 
+// Riêng cho AutoFill: nới fieldSize (mặc định Busboy chỉ 1 MB/text field) và giới hạn 1 file
+export const uploadAutoFillSingle = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: Number(process.env.UPLOAD_MAX_SIZE) || 20 * 1024 * 1024,
+        fieldSize: Number(process.env.AUTOFILL_MAX_FIELD_SIZE) || 25 * 1024 * 1024,
+        files: 1,
+    },
+});
+
 export const uploadMemorySingle = multer({
     storage: multer.memoryStorage(),
     limits: {

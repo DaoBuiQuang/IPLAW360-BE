@@ -7,7 +7,6 @@ import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DoiTac } from "../models/doiTacModel.js";
 import { QuocGia } from "../models/quocGiaModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
-import { computeGeneralPOAKHExpiry } from "../utils/gcnCamDateHelper.js";
 import { DonDangKy } from "../models/donDangKyModel.js";
 import { DonDangKyNhanHieu_KH } from "../models/KH/donDangKyNhanHieu_KHModel.js";
 
@@ -484,15 +483,6 @@ export const addGiayUyQuyen = async (req, res) => {
             }
         }
 
-        // Đặc thù Campuchia: GUQ chung (loaiGUQ === 1) có thời hạn 10 năm nếu chưa nhập ngayHetHan
-        const resolvedNgayHetHan =
-            String(normalizedMaQuocGia || "").toUpperCase() === "KH" &&
-            Number(loaiGUQ) === 1 &&
-            normalizedNgayUyQuyen &&
-            !normalizedNgayHetHan
-                ? computeGeneralPOAKHExpiry(normalizedNgayUyQuyen)
-                : normalizedNgayHetHan;
-
         const newRecord = await GiayUyQuyen.create({
             soGUQ: normalizedSoGUQ,
             idKhachHang,
@@ -500,7 +490,7 @@ export const addGiayUyQuyen = async (req, res) => {
             maQuocGia: normalizedMaQuocGia,
             soDonGoc: normalizedSoDonGoc,
             ngayUyQuyen: normalizedNgayUyQuyen,
-            ngayHetHan: resolvedNgayHetHan,
+            ngayHetHan: normalizedNgayHetHan,
             linkAnh,
             ghiChu,
             maNhanSuCapNhap,
@@ -572,19 +562,6 @@ export const updateGiayUyQuyen = async (req, res) => {
         const normalizedNgayHetHan = ngayHetHan !== undefined ? cleanDateOnly(ngayHetHan) : undefined;
         const normalizedIdDoiTac = idDoiTac === "" ? null : idDoiTac;
 
-        const effectiveMaQuocGia = normalizedMaQuocGia !== undefined ? normalizedMaQuocGia : record.maQuocGia;
-        const effectiveLoaiGUQ = loaiGUQ !== undefined ? loaiGUQ : record.loaiGUQ;
-        const effectiveNgayUyQuyen = normalizedNgayUyQuyen !== undefined ? normalizedNgayUyQuyen : record.ngayUyQuyen;
-        const effectiveNgayHetHan = normalizedNgayHetHan !== undefined ? normalizedNgayHetHan : record.ngayHetHan;
-        const isEmptyEffectiveExpiry = !hasNonEmptyValue(effectiveNgayHetHan);
-        const resolvedNgayHetHan =
-            String(effectiveMaQuocGia || "").trim().toUpperCase() === "KH" &&
-            Number(effectiveLoaiGUQ) === 1 &&
-            effectiveNgayUyQuyen &&
-            isEmptyEffectiveExpiry
-                ? computeGeneralPOAKHExpiry(effectiveNgayUyQuyen)
-                : normalizedNgayHetHan;
-
         if (normalizedSoGUQ !== undefined && normalizedSoGUQ !== null) {
             updateField("soGUQ", normalizedSoGUQ);
         }
@@ -594,7 +571,7 @@ export const updateGiayUyQuyen = async (req, res) => {
         updateField("soDonGoc", normalizedSoDonGoc);
         updateField("loaiGUQ", loaiGUQ);
         updateField("ngayUyQuyen", normalizedNgayUyQuyen);
-        updateField("ngayHetHan", resolvedNgayHetHan);
+        updateField("ngayHetHan", normalizedNgayHetHan);
         updateField("linkAnh", linkAnh);
         updateField("ghiChu", ghiChu);
         updateField("nguoiKy", normalizedNguoiKy);

@@ -36,6 +36,12 @@ export const FIELD_LABELS_VI = {
     hanTraLoi: "Hạn trả lời",
     tongLePhiToKhai: "Tổng phí / lệ phí",
     soLuongSPDV: "Số hàng hóa / dịch vụ",
+    ngayHetHanBang: "Ngày hết hạn văn bằng",
+    trangThaiNguon: "Trạng thái nguồn",
+    linkAnhUrl: "URL mẫu nhãn",
+    linkWebNguon: "Link web nguồn",
+    nhomSPDV: "Nhóm SP/DV",
+    danhMucChiTietSPDV: "Chi tiết nhóm SP/DV",
 };
 
 export const formatFieldLabelVi = (key) => FIELD_LABELS_VI[key] || key;
@@ -127,6 +133,8 @@ const HEADER_ALIAS_MAP = {
     reg_date: "ngayCapBang",
     ngayhethanbang: "ngayHetHanBang",
     ngay_het_han_bang: "ngayHetHanBang",
+    ngay_het_han: "ngayHetHanBang",
+    ngayhethan: "ngayHetHanBang",
     hangiahan: "hanGiaHan",
     han_gia_han: "hanGiaHan",
     ngayquyetdinhcapbang: "ngayQuyetDinhCapBang",
@@ -160,6 +168,16 @@ const HEADER_ALIAS_MAP = {
     phan_chu_nhan_hieu: "phanChuNhanHieu",
     maunhanhieunote: "mauNhanHieuNote",
     mau_nhan_hieu: "mauNhanHieuNote",
+    mau_nhan: "linkAnhUrl",
+    maunhan: "linkAnhUrl",
+    link_anh: "linkAnhUrl",
+    linkanh: "linkAnhUrl",
+    link_anh_url: "linkAnhUrl",
+    linkanhurl: "linkAnhUrl",
+    link_web: "linkWebNguon",
+    linkweb: "linkWebNguon",
+    link_web_nguon: "linkWebNguon",
+    linkwebnguon: "linkWebNguon",
     lanhanhinhthuantuy: "laNhanHinhThuanTuy",
     la_nhan_hinh_thuan_tuy: "laNhanHinhThuanTuy",
     loainhanhieu: "loaiNhanHieu",
@@ -187,6 +205,8 @@ const HEADER_ALIAS_MAP = {
     so_dang_ky_quoc_te: "soDangKyQuocTe",
     trangthaidon: "trangThaiDon",
     trang_thai_don: "trangThaiDon",
+    trang_thai: "trangThaiNguon",
+    trangthai: "trangThaiNguon",
     trangthaivuviec: "trangThaiVuViec",
     trang_thai_vu_viec: "trangThaiVuViec",
     loaidon: "loaiDon",
@@ -228,6 +248,8 @@ const HEADER_ALIAS_MAP = {
     daidienshtt: "daiDienSHTT",
     dai_dien_shtt: "daiDienSHTT",
     dai_dien_shcn: "daiDienSHTT",
+    dai_dien: "daiDienSHTT",
+    daidien: "daiDienSHTT",
     ten_dai_dien: "daiDienSHTT",
     ma_so_dai_dien: "maSoDaiDien",
     dia_chi_dai_dien: "diaChiDaiDien",
@@ -235,10 +257,13 @@ const HEADER_ALIAS_MAP = {
     email_dai_dien: "emailDaiDien",
 
     // SPDV, GUQ, Phí, Ưu tiên, Tài liệu
+    nhom: "nhomSPDV",
     nhomspdv: "nhomSPDV",
     nhom_spdv: "nhomSPDV",
     nhom_hang_hoa_dich_vu: "nhomSPDV",
     maspdvlist: "nhomSPDV",
+    chi_tiet_nhom: "danhMucChiTietSPDV",
+    chitietnhom: "danhMucChiTietSPDV",
     danhmucchitietspdv: "danhMucChiTietSPDV",
     danh_muc_chi_tiet_spdv: "danhMucChiTietSPDV",
     danh_muc_hang_hoa_dich_vu: "danhMucChiTietSPDV",
@@ -396,7 +421,18 @@ export const parseFlexibleDateValue = (raw, fieldName = "date") => {
     }
 
     const str = String(raw).trim();
-    const formats = ["YYYY-MM-DD", "DD/MM/YYYY", "D/M/YYYY", "DD-MM-YYYY", "D-M-YYYY", "DD.MM.YYYY", "YYYY/MM/DD"];
+    const formats = [
+        "YYYY-MM-DD",
+        "YYYY.MM.DD",
+        "YYYY.M.D",
+        "DD/MM/YYYY",
+        "D/M/YYYY",
+        "DD-MM-YYYY",
+        "D-M-YYYY",
+        "DD.MM.YYYY",
+        "D.M.YYYY",
+        "YYYY/MM/DD",
+    ];
     for (const fmt of formats) {
         const parsed = dayjs(str, fmt, true);
         if (parsed.isValid()) {
@@ -406,8 +442,156 @@ export const parseFlexibleDateValue = (raw, fieldName = "date") => {
 
     return {
         value: null,
-        error: `Sai định dạng ngày ở cột "${formatFieldLabelVi(fieldName)}": "${str}" (hỗ trợ dạng DD/MM/YYYY hoặc YYYY-MM-DD)`,
+        error: `Sai định dạng ngày ở cột "${formatFieldLabelVi(fieldName)}": "${str}" (hỗ trợ dạng DD/MM/YYYY, YYYY.MM.DD hoặc YYYY-MM-DD)`,
     };
+};
+
+/**
+ * Tách chuỗi mô tả chi tiết theo từng nhóm Nice dạng `[35: Quảng cáo...], [41: Dịch vụ [về nghệ thuật]...]`.
+ * Bảo toàn ngoặc vuông lồng bên trong nội dung và chịu được chuỗi cắt cụt thiếu dấu `]` ở cuối.
+ * Trả về null nếu không phát hiện cấu trúc `[N: ...]`.
+ */
+export const parseGroupedClassDescriptions = (rawText, maSPDVList = []) => {
+    if (!rawText || typeof rawText !== "string") return null;
+    const text = rawText.trim();
+    if (!text) return null;
+
+    const markerRegex = /\[\s*(\d{1,2})\s*:/g;
+    const markers = [];
+    let m;
+    while ((m = markerRegex.exec(text)) !== null) {
+        const num = Number.parseInt(m[1], 10);
+        if (Number.isInteger(num) && num >= 1 && num <= 45) {
+            markers.push({
+                rawCode: m[1],
+                start: m.index,
+                contentStart: m.index + m[0].length,
+            });
+        }
+    }
+
+    if (markers.length === 0) return null;
+
+    const descMap = new Map();
+    for (let i = 0; i < markers.length; i++) {
+        const current = markers[i];
+        const nextStart = i + 1 < markers.length ? markers[i + 1].start : text.length;
+        let segment = text.slice(current.contentStart, nextStart).trim();
+
+        // Bỏ dấu phẩy/chấm phẩy phân cách cuối đoạn (nếu có trước marker kế tiếp)
+        segment = segment.replace(/[,;\s]+$/, "").trim();
+
+        // Nếu có dấu ']' dư thừa đóng cho marker mở '[N:' bên ngoài thì bỏ đúng 1 dấu ']' cuối cùng
+        if (segment.endsWith("]")) {
+            let openCount = 0;
+            let closeCount = 0;
+            for (const ch of segment) {
+                if (ch === "[") openCount += 1;
+                else if (ch === "]") closeCount += 1;
+            }
+            if (closeCount > openCount) {
+                segment = segment.slice(0, -1).trim();
+            }
+        }
+
+        const maSPDV = normalizeNiceClassCode(current.rawCode);
+        if (!maSPDV || !segment) continue;
+        if (descMap.has(maSPDV)) {
+            descMap.set(maSPDV, `${descMap.get(maSPDV)}; ${segment}`);
+        } else {
+            descMap.set(maSPDV, segment);
+        }
+    }
+
+    const orderedCodes = [];
+    const seen = new Set();
+    for (const rawCode of Array.isArray(maSPDVList) ? maSPDVList : []) {
+        const norm = normalizeNiceClassCode(rawCode);
+        if (norm && !seen.has(norm)) {
+            seen.add(norm);
+            orderedCodes.push(norm);
+        }
+    }
+    for (const code of descMap.keys()) {
+        if (!seen.has(code)) {
+            seen.add(code);
+            orderedCodes.push(code);
+        }
+    }
+
+    const spdvDetails = orderedCodes.map((maSPDV) => ({
+        maSPDV,
+        danhMucChiTietSPDV: descMap.get(maSPDV) || null,
+        soLuongSPDV: null,
+    }));
+
+    return {
+        matched: true,
+        maSPDVList: orderedCodes,
+        spdvDetails,
+    };
+};
+
+/**
+ * Chuẩn hóa URL ảnh từ Excel nguồn: lọc URL không hợp lệ và ảnh placeholder `no_logo.*`.
+ */
+export const normalizeIncomingImageUrl = (raw) => {
+    if (raw === undefined || raw === null) return null;
+    const str = String(raw).trim();
+    if (!str) return null;
+    if (/no_logo\./i.test(str)) return null;
+
+    let parsed;
+    try {
+        parsed = new URL(str);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return str;
+};
+
+/**
+ * Ánh xạ trạng thái nguồn (vietnamtrademark.net / Cục SHTT) sang quy ước hệ thống.
+ */
+export const mapSourceStatusToTrademarkFields = (trangThaiNguon) => {
+    const raw = String(trangThaiNguon || "").trim();
+    if (!raw) return null;
+    const norm = normalizeHeaderKey(raw);
+
+    if (norm === "dang_giai_quyet") {
+        return { trangThaiVuViec: "1" };
+    }
+    if (norm === "cap_bang") {
+        return { trangThaiVuViec: "2", trangThaiDon: "Hoàn tất nhận bằng" };
+    }
+    if (norm === "tu_choi") {
+        return { trangThaiVuViec: "3" };
+    }
+    if (norm === "rut_don") {
+        return { trangThaiVuViec: "4" };
+    }
+    if (norm === "het_han") {
+        return { trangThaiVuViec: "5", tinhTrangPhapLy: "HET_HIEU_LUC" };
+    }
+    if (raw === "1879") {
+        return {
+            trangThaiVuViec: "1",
+            trangThaiDon: "Thẩm định nội dung",
+            warning:
+                "Mã trạng thái nguồn 1879 (thông báo từ chối tạm thời / đang thẩm định nội dung) — cần kiểm tra lại công văn thực tế",
+            needsReview: true,
+        };
+    }
+    if (/^\d+$/.test(raw)) {
+        return {
+            trangThaiVuViec: "1",
+            trangThaiDon: "Thẩm định nội dung",
+            warning: `Mã trạng thái nguồn ${raw} (mã trạng thái lạ từ nguồn dữ liệu) — cần kiểm tra lại công văn thực tế`,
+            needsReview: true,
+        };
+    }
+    return null;
 };
 
 const parseFlexibleBool = (raw) => {
@@ -813,6 +997,12 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
 
     const dataRows = indexedNonEmptyRows.slice(headerRowIdx + 1);
     const parsedItems = [];
+    const hasAnyGuqColumn =
+        presentCanonicalFields.has("trangThaiBanGocGUQ") ||
+        presentCanonicalFields.has("giayUyQuyenGoc") ||
+        presentCanonicalFields.has("maUyQuyen");
+    const isImp04Parsing = ["EXCEL", "TO_KHAI_EFILING", "TO_KHAI_CU"].includes(resolvedNguon);
+    const seenSoDonRows = new Map();
 
     for (let rIdx = 0; rIdx < dataRows.length; rIdx++) {
         const { excelRowNumber, cells } = dataRows[rIdx];
@@ -886,9 +1076,73 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
             }
         });
 
+        // Chuẩn hóa địa chỉ chủ đơn từ cột chung `Địa chỉ`
+        if (!normalized.diaChiTrenDon && normalized.diaChi) {
+            normalized.diaChiTrenDon = normalized.diaChi;
+        }
+
+        // Trích URL ảnh từ cột `mau_nhan_hieu` nếu chứa http(s)://
+        if (
+            !normalized.linkAnhUrl &&
+            typeof normalized.mauNhanHieuNote === "string" &&
+            /^https?:\/\//i.test(normalized.mauNhanHieuNote.trim())
+        ) {
+            normalized.linkAnhUrl = normalized.mauNhanHieuNote.trim();
+        }
+
+        // Lọc ảnh placeholder `no_logo.*` và URL không hợp lệ
+        if (normalized.linkAnhUrl !== undefined) {
+            normalized.linkAnhUrl = normalizeIncomingImageUrl(normalized.linkAnhUrl);
+        }
+
         // Bổ sung tenNhanHieu từ phanChuNhanHieu nếu thiếu
         if (!normalized.tenNhanHieu && normalized.phanChuNhanHieu) {
             normalized.tenNhanHieu = normalized.phanChuNhanHieu;
+        }
+
+        // Nhãn thuần hình: không có tên nhưng có URL ảnh thật
+        if (!normalized.tenNhanHieu && normalized.linkAnhUrl && normalized.laNhanHinhThuanTuy === undefined) {
+            normalized.laNhanHinhThuanTuy = true;
+        }
+
+        // Nhận diện đơn Madrid quốc tế (số đơn 6-8 chữ số hoặc URL ảnh chứa /madrid/)
+        const rawSoDonStr = normalized.soDon ? String(normalized.soDon).trim() : "";
+        const isMadridSoDon = rawSoDonStr !== "" && /^\d{6,8}$/.test(rawSoDonStr);
+        const isMadridImgUrl = Boolean(normalized.linkAnhUrl && /\/madrid\//i.test(normalized.linkAnhUrl));
+        if (isMadridSoDon || isMadridImgUrl) {
+            if (!normalized.kenhNopDon) {
+                normalized.kenhNopDon = "MADRID";
+            }
+            if (!normalized.soDangKyQuocTe && rawSoDonStr) {
+                normalized.soDangKyQuocTe = rawSoDonStr;
+            }
+        }
+
+        // Ánh xạ cột Trạng thái nguồn sang trạng thái vụ việc / đơn / văn bằng
+        if (normalized.trangThaiNguon) {
+            const mappedStatus = mapSourceStatusToTrademarkFields(normalized.trangThaiNguon);
+            if (mappedStatus) {
+                if (!normalized.trangThaiVuViec && mappedStatus.trangThaiVuViec) {
+                    normalized.trangThaiVuViec = mappedStatus.trangThaiVuViec;
+                }
+                if (!normalized.trangThaiDon && mappedStatus.trangThaiDon) {
+                    normalized.trangThaiDon = mappedStatus.trangThaiDon;
+                }
+                if (!normalized.tinhTrangPhapLy && mappedStatus.tinhTrangPhapLy) {
+                    normalized.tinhTrangPhapLy = mappedStatus.tinhTrangPhapLy;
+                }
+                if (mappedStatus.warning) {
+                    itemWarnings.push(mappedStatus.warning);
+                }
+                if (mappedStatus.needsReview) {
+                    normalized.canTraSoatTrangThai = true;
+                }
+            }
+        }
+
+        // Không tự tạo GUQ rỗng nếu file không chứa cột GUQ nào
+        if (!hasAnyGuqColumn && normalized.autoCreateGUQIfMissing === undefined) {
+            normalized.autoCreateGUQIfMissing = false;
         }
 
         // Tự suy ra giayUyQuyenGoc từ trangThaiBanGocGUQ nếu chưa truyền tường minh
@@ -980,8 +1234,17 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
             ];
         }
 
-        // Gắn spdvDetails nếu có danhMucChiTietSPDV hoặc soLuongSPDV đi kèm maSPDVList
-        if (
+        // Gắn spdvDetails: ưu tiên tách theo ranh giới `[N: ...]`, fallback cũ nếu không có cấu trúc này
+        const groupedSpdv = normalized.danhMucChiTietSPDV
+            ? parseGroupedClassDescriptions(normalized.danhMucChiTietSPDV, normalized.maSPDVList || [])
+            : null;
+        if (groupedSpdv && groupedSpdv.matched) {
+            normalized.maSPDVList = groupedSpdv.maSPDVList;
+            normalized.spdvDetails = groupedSpdv.spdvDetails.map((detail, i) => ({
+                ...detail,
+                soLuongSPDV: i === 0 && normalized.soLuongSPDV !== undefined ? normalized.soLuongSPDV : null,
+            }));
+        } else if (
             Array.isArray(normalized.maSPDVList) &&
             normalized.maSPDVList.length > 0 &&
             (normalized.danhMucChiTietSPDV || normalized.soLuongSPDV !== undefined)
@@ -1017,9 +1280,19 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
         } else if (resolvedNguon === "CONG_VAN") {
             if (!normalized.soDon) rowErrors.push("Thiếu số đơn");
             if (!normalized.soCongVan) rowErrors.push("Thiếu số công văn");
-        } else if (["EXCEL", "TO_KHAI_EFILING", "TO_KHAI_CU"].includes(resolvedNguon)) {
+        } else if (isImp04Parsing) {
             if (!normalized.soDon && !normalized.maHoSoTTHC && !normalized.maHoSoVuViec && !normalized.maHoSo) {
                 rowErrors.push("Thiếu số đơn / mã TTHC / mã hồ sơ");
+            }
+            if (normalized.soDon) {
+                const normSoDonKey = String(normalized.soDon).trim().replace(/[\s-]+/g, "").toUpperCase();
+                if (normSoDonKey) {
+                    if (seenSoDonRows.has(normSoDonKey)) {
+                        rowErrors.push(`Trùng số đơn trong cùng tệp (đã xuất hiện ở dòng ${seenSoDonRows.get(normSoDonKey)})`);
+                    } else {
+                        seenSoDonRows.set(normSoDonKey, excelRowNumber);
+                    }
+                }
             }
         }
 
