@@ -3,6 +3,14 @@ import { DoiTac } from "../models/doiTacModel.js";
 import { QuocGia } from "../models/quocGiaModel.js";
 import { sendGenericNotification } from "../utils/notificationHelper.js";
 import { Sequelize } from "sequelize";
+import { fixMojibake } from "../utils/fixEncoding.js";
+
+const escapeLike = (val) =>
+    String(val ?? "")
+        .trim()
+        .replace(/\\/g, "\\\\")
+        .replace(/%/g, "\\%")
+        .replace(/_/g, "\\_");
 export const getPartners = async (req, res) => {
     try {
         const { tenDoiTac, maQuocGia, pageIndex = 1, pageSize = 20 } = req.body;
@@ -62,12 +70,12 @@ export const getPartners = async (req, res) => {
 
 export const getAllPartners = async (req, res) => {
     try {
-        const { tenDoiTac, searchText, query, maDoiTac } = req.body || {};
+        const { tenDoiTac, searchText, query, maDoiTac, limit } = req.body || {};
         const searchVal = String(tenDoiTac || searchText || query || maDoiTac || "").trim();
         const whereCondition = {};
 
         if (searchVal) {
-            const tokens = searchVal.split(/\s+/).filter(Boolean);
+            const tokens = searchVal.split(/\s+/).filter(Boolean).map(escapeLike);
             if (tokens.length === 1) {
                 whereCondition[Op.or] = [
                     { tenDoiTac: { [Op.like]: `%${tokens[0]}%` } },
@@ -83,13 +91,24 @@ export const getAllPartners = async (req, res) => {
             }
         }
 
-        const partners = await DoiTac.findAll({
+        const queryOptions = {
             where: whereCondition,
             attributes: ["id", "maDoiTac", "tenDoiTac", "maQuocGia", "diaChi", "sdt", "nguoiLienHe", "email", "moTa"],
             order: [["updatedAt", "DESC"], ["createdAt", "DESC"]],
-        });
+            raw: true,
+        };
 
-        res.status(200).json(partners);
+        if (limit !== undefined && limit !== null && String(limit).trim() !== "") {
+            queryOptions.limit = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 1000);
+        }
+
+        const partners = await DoiTac.findAll(queryOptions);
+        const result = partners.map((p) => ({
+            ...p,
+            tenDoiTac: p.tenDoiTac != null ? fixMojibake(p.tenDoiTac) : p.tenDoiTac,
+        }));
+
+        res.status(200).json(result);
     } catch (error) {
         res.status(500).json({ message: error.message });
     }

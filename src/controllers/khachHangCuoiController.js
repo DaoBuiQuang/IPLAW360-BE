@@ -8,6 +8,14 @@ import { HoSo_VuViec } from "../models/hoSoVuViecModel.js";
 import { Sequelize } from "sequelize";
 import { NhomKhachHang } from "../models/nhomKhachHangModel.js";
 import { NhanSu } from "../models/nhanSuModel.js";
+import { fixMojibake } from "../utils/fixEncoding.js";
+
+const escapeLike = (val) =>
+  String(val ?? "")
+    .trim()
+    .replace(/\\/g, "\\\\")
+    .replace(/%/g, "\\%")
+    .replace(/_/g, "\\_");
 
 const removeVietnameseTones = (str) => {
   return str
@@ -52,12 +60,12 @@ export const generateCustomerCode = async (req, res) => {
 
 export const getCustomerNamesAndCodes = async (req, res) => {
   try {
-    const { tenKhachHang, searchText, query, search, q } = req.body || {};
+    const { tenKhachHang, searchText, query, search, q, limit } = req.body || {};
     const searchVal = String(tenKhachHang || searchText || query || search || q || "").trim();
     const whereCondition = { daXoa: false };
 
     if (searchVal) {
-      const tokens = searchVal.split(/\s+/).filter(Boolean);
+      const tokens = searchVal.split(/\s+/).filter(Boolean).map(escapeLike);
       if (tokens.length === 1) {
         whereCondition[Op.or] = [
           { tenKhachHang: { [Op.like]: `%${tokens[0]}%` } },
@@ -85,10 +93,12 @@ export const getCustomerNamesAndCodes = async (req, res) => {
         }
       ],
       order: [["updatedAt", "DESC"], ["createdAt", "DESC"]],
+      raw: true,
+      nest: true,
     };
 
-    if (req.body?.limit) {
-      queryOptions.limit = Number(req.body.limit);
+    if (limit !== undefined && limit !== null && String(limit).trim() !== "") {
+      queryOptions.limit = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 1000);
     }
 
     const customers = await KhachHangCuoi.findAll(queryOptions);
@@ -97,7 +107,7 @@ export const getCustomerNamesAndCodes = async (req, res) => {
     const result = customers.map(c => ({
       id: c.id,
       maKhachHang: c.maKhachHang,
-      tenKhachHang: c.tenKhachHang,
+      tenKhachHang: c.tenKhachHang != null ? fixMojibake(c.tenKhachHang) : c.tenKhachHang,
       idDoiTac: c.doiTac?.id ?? null,
       maDoiTac: c.doiTac?.maDoiTac ?? null,
     }));

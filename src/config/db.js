@@ -3,12 +3,24 @@ import dotenv from "dotenv";
 
 dotenv.config(); // Load biến môi trường từ file .env
 
+const parseClampedInt = (value, fallback, min, max) => {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return fallback;
+  }
+  const parsed = Number.parseInt(String(value).trim(), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+};
+
 const parsedDbPort = Number(process.env.DB_PORT);
 const hasValidDbPort =
   process.env.DB_PORT !== undefined &&
   String(process.env.DB_PORT).trim() !== "" &&
   Number.isFinite(parsedDbPort) &&
   parsedDbPort > 0;
+
+const dbPoolMax = parseClampedInt(process.env.DB_POOL_MAX, 20, 5, 100);
+const dbPoolMin = Math.min(parseClampedInt(process.env.DB_POOL_MIN, 2, 0, 20), dbPoolMax);
 
 export const sequelize = new Sequelize(
   process.env.DB_NAME,
@@ -19,6 +31,12 @@ export const sequelize = new Sequelize(
     ...(hasValidDbPort ? { port: parsedDbPort } : {}),
     dialect: process.env.DB_DIALECT,
     logging: false,
+    pool: {
+      max: dbPoolMax,
+      min: dbPoolMin,
+      acquire: parseClampedInt(process.env.DB_POOL_ACQUIRE_MS, 30000, 5000, 120000),
+      idle: parseClampedInt(process.env.DB_POOL_IDLE_MS, 10000, 1000, 60000),
+    },
     dialectOptions: {
       charset: "utf8mb4",
     },
@@ -55,15 +73,6 @@ const TRANSIENT_NAMES = new Set([
   "SequelizeConnectionTimedOutError",
   "SequelizeConnectionError",
 ]);
-
-const parseClampedInt = (value, fallback, min, max) => {
-  if (value === undefined || value === null || String(value).trim() === "") {
-    return fallback;
-  }
-  const parsed = Number.parseInt(String(value).trim(), 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(Math.max(parsed, min), max);
-};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
