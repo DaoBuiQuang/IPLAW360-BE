@@ -27,9 +27,11 @@ export const authenticateUser = async (req, res, next) => {
     try {
         const decoded = jwt.verify(token,  process.env.JWT_SECRET,);
 
-        // Tìm user trong DB bằng ID từ token
+        // Tìm user trong DB bằng ID từ token (chỉ lấy cột cần thiết, raw: true)
         const user = await Auth.findOne({
             where: { AuthID: decoded.id },
+            attributes: ["AuthID", "Token", "maNhanSu", "Role"],
+            raw: true,
         });
 
         if (!user) {

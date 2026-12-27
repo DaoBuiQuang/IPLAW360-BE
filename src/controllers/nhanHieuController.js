@@ -1,6 +1,14 @@
 import { Op, Sequelize } from "sequelize";
 import { NhanHieu } from "../models/nhanHieuModel.js";
 import { isBrandImageRefPresent, saveBase64ToCategory } from "../utils/fileStorageHelper.js";
+import { fixMojibake } from "../utils/fixEncoding.js";
+
+const escapeLike = (val) =>
+    String(val ?? "")
+        .trim()
+        .replace(/\\/g, "\\\\")
+        .replace(/%/g, "\\%")
+        .replace(/_/g, "\\_");
 // Lấy danh sách nhãn hiệu (hỗ trợ phân trang & tìm kiếm tối ưu)
 export const getAllNhanHieu = async (req, res) => {
     try {
@@ -82,7 +90,7 @@ export const getShortListNhanHieu = async (req, res) => {
         const where = {};
 
         if (query) {
-            const tokens = query.split(/\s+/).filter(Boolean);
+            const tokens = query.split(/\s+/).filter(Boolean).map(escapeLike);
             if (tokens.length === 1) {
                 where.tenNhanHieu = { [Op.like]: `%${tokens[0]}%` };
             } else if (tokens.length > 1) {
@@ -96,14 +104,19 @@ export const getShortListNhanHieu = async (req, res) => {
             where,
             attributes: ["maNhanHieu", "tenNhanHieu"],
             order: [["updatedAt", "DESC"], ["createdAt", "DESC"]],
+            raw: true,
         };
-        if (limit) {
-            queryOptions.limit = Math.min(Math.max(Number(limit) || 20, 1), 200);
+        if (limit !== undefined && limit !== null && String(limit).trim() !== "") {
+            queryOptions.limit = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 200);
         }
 
         const nhanHieus = await NhanHieu.findAll(queryOptions);
+        const result = nhanHieus.map((nh) => ({
+            maNhanHieu: nh.maNhanHieu,
+            tenNhanHieu: nh.tenNhanHieu != null ? fixMojibake(nh.tenNhanHieu) : nh.tenNhanHieu,
+        }));
 
-        res.status(200).json(nhanHieus);
+        res.status(200).json(result);
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
