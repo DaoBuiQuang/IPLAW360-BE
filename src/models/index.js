@@ -91,6 +91,7 @@ import { DonDangKy_ChiTietPhi } from "./donDangKyChiTietPhiModel.js";
 import { AutoFillImportBatch } from "./autoFillImportBatchModel.js";
 import { AutoFillImportItem } from "./autoFillImportItemModel.js";
 import { AutoFillAuditLog } from "./autoFillAuditLogModel.js";
+import { SystemSetting } from "./systemSettingModel.js";
 
 Auth.belongsTo(NhanSu, {
     foreignKey: 'maNhanSu',
@@ -1067,4 +1068,5 @@ export {
     AutoFillImportBatch,
     AutoFillImportItem,
     AutoFillAuditLog,
+    SystemSetting,
 };

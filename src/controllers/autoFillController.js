@@ -66,6 +66,10 @@ import {
     resolveOrGenerateCaseCode,
 } from "../utils/autoFillResolutionHelper.js";
 import { resolveGCNDatesForSave } from "../utils/gcnDateHelper.js";
+import {
+    getAutoFillApprovalSetting,
+    updateAutoFillApprovalSetting,
+} from "../utils/autoFillSettingsHelper.js";
 
 const VALID_NGUON_DU_LIEU = new Set([
     "TO_KHAI_EFILING",
@@ -2295,7 +2299,81 @@ export const bulkReviewAutoFillItems = async (req, res) => {
     }
 };
 
+export const getAutoFillSettings = async (req, res) => {
+    try {
+        const setting = await getAutoFillApprovalSetting({ bypassCache: false });
+        const role = String(req.user?.role || "").trim().toLowerCase();
+        const pendingApprovalCount =
+            role === "admin" || role === "ceo"
+                ? await AutoFillImportBatch.count({
+                      where: { trangThaiBatch: "CHO_PHE_DUYET" },
+                  })
+                : 0;
+
+        return res.status(200).json({
+            requireApproval: setting.requireApproval,
+            updatedAt: setting.updatedAt,
+            updatedBy: setting.updatedBy,
+            pendingApprovalCount,
+        });
+    } catch (error) {
+        const safeErr = resolveSafeErrorResponse(error, "getAutoFillSettings");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
+export const updateAutoFillSettings = async (req, res) => {
+    if (typeof req.body?.requireApproval !== "boolean") {
+        return res.status(400).json({
+            message: "Giá trị requireApproval không hợp lệ (bắt buộc là true hoặc false).",
+        });
+    }
+
+    const t = await AutoFillImportBatch.sequelize.transaction();
+    try {
+        const updated = await updateAutoFillApprovalSetting({
+            requireApproval: req.body.requireApproval,
+            actorMaNhanSu: req.user?.maNhanSu || null,
+            transaction: t,
+        });
+        const pendingApprovalCount = await AutoFillImportBatch.count({
+            where: { trangThaiBatch: "CHO_PHE_DUYET" },
+            transaction: t,
+        });
+        await t.commit();
+
+        return res.status(200).json({
+            message: updated.requireApproval
+                ? "Đã bật chế độ phê duyệt cho module AutoFill."
+                : "Đã tắt chế độ phê duyệt cho module AutoFill.",
+            data: {
+                requireApproval: updated.requireApproval,
+                updatedAt: updated.updatedAt,
+                updatedBy: updated.updatedBy,
+                pendingApprovalCount,
+            },
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        const safeErr = resolveSafeErrorResponse(error, "updateAutoFillSettings");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+};
+
 export const submitAutoFillBatch = async (req, res) => {
+    try {
+        const { requireApproval } = await getAutoFillApprovalSetting({ bypassCache: true });
+        if (!requireApproval) {
+            return res.status(409).json({
+                message: "Chế độ phê duyệt đang tạm tắt. Vui lòng thực hiện nhập liệu trực tiếp.",
+                code: "APPROVAL_DISABLED",
+            });
+        }
+    } catch (error) {
+        const safeErr = resolveSafeErrorResponse(error, "submitAutoFillBatch");
+        return res.status(safeErr.status).json({ message: safeErr.message });
+    }
+
     const t = await AutoFillImportBatch.sequelize.transaction();
     try {
         const { id } = req.params;
@@ -3054,6 +3132,12 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
         }
     };
 
+    // 0. Đọc cấu hình phê duyệt trực tiếp từ DB (hoặc override qua deps.requireApproval cho unit test)
+    const requireApproval =
+        typeof deps.requireApproval === "boolean"
+            ? deps.requireApproval
+            : (await getAutoFillApprovalSetting({ bypassCache: true })).requireApproval;
+
     // 0. Pre-check không khóa DB + tải ảnh mẫu nhãn TRƯỚC KHI mở transaction
     try {
         const preBatch = await AutoFillImportBatch.findByPk(id);
@@ -3080,7 +3164,7 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
         const preIsSelfApproved = Boolean(
             preBatch.maNhanSuTrinh && req.user?.maNhanSu && preBatch.maNhanSuTrinh === req.user.maNhanSu
         );
-        if (preIsSelfApproved && !(preIsManagerOrAbove || preAllowStaffSelfApprove)) {
+        if (requireApproval && preIsSelfApproved && !(preIsManagerOrAbove || preAllowStaffSelfApprove)) {
             return res.status(403).json({
                 message:
                     "Tài khoản nhân viên chưa được tự phê duyệt lô do chính mình trình. Vui lòng chờ Quản lý hoặc Ban giám đốc phê duyệt.",
@@ -3089,7 +3173,8 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
 
         if (isImp04Source(preBatch.nguonDuLieu)) {
             const preWhere = { idBatch: preBatch.id };
-            if (preBatch.trangThaiBatch === "CHO_PHE_DUYET") {
+            const preUseSelectedMode = preBatch.trangThaiBatch === "CHO_PHE_DUYET" || !requireApproval;
+            if (preUseSelectedMode) {
                 preWhere.selectedForApply = true;
                 preWhere.trangThaiDoiSoat = { [Op.notIn]: ["TU_CHOI", "DA_AP_DUNG"] };
             } else {
@@ -3214,7 +3299,8 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
             });
         }
 
-        // 2. Phân quyền phê duyệt theo vai trò (Admin / CEO / Manager được tự phê duyệt lô của chính mình)
+        // 2. Phân quyền phê duyệt theo vai trò (chỉ áp dụng khi bật chế độ phê duyệt)
+        const previousBatchStatus = batch.trangThaiBatch;
         const actorRole = String(req.user?.role || "").trim().toLowerCase();
         const isManagerOrAbove = ["admin", "ceo", "manager"].includes(actorRole);
         const allowStaffSelfApprove = process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true";
@@ -3223,7 +3309,7 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
             batch.maNhanSuTrinh && req.user?.maNhanSu && batch.maNhanSuTrinh === req.user.maNhanSu
         );
 
-        if (isSelfApproved && !canSelfApprove) {
+        if (requireApproval && isSelfApproved && !canSelfApprove) {
             await t.rollback();
             cleanupImages();
             return res.status(403).json({
@@ -3232,10 +3318,10 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
             });
         }
 
-        // 3. Lấy danh sách dòng dữ liệu (hỗ trợ cả luồng đã trình duyệt CHO_PHE_DUYET lẫn luồng DA_DUYET)
-        const isWorkflowSubmitted = batch.trangThaiBatch === "CHO_PHE_DUYET";
+        // 3. Lấy danh sách dòng dữ liệu (hỗ trợ cả luồng đã trình duyệt CHO_PHE_DUYET, nhập thẳng khi tắt duyệt, lẫn luồng DA_DUYET)
+        const useSelectedMode = batch.trangThaiBatch === "CHO_PHE_DUYET" || !requireApproval;
         const itemWhere = { idBatch: batch.id };
-        if (isWorkflowSubmitted) {
+        if (useSelectedMode) {
             itemWhere.selectedForApply = true;
             itemWhere.trangThaiDoiSoat = { [Op.notIn]: ["TU_CHOI", "DA_AP_DUNG"] };
         } else {
@@ -4372,11 +4458,13 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
 
         const commitCode = generateCommitCode(batch.id);
         const now = new Date();
+        const isDirectApply = !requireApproval && previousBatchStatus !== "CHO_PHE_DUYET";
         await recomputeBatchStats(batch.id, { keepStatus: true, transaction: t });
         await batch.update(
             {
                 trangThaiBatch: "DA_AP_DUNG",
-                maNhanSuDuyet: actor,
+                maNhanSuTrinh: batch.maNhanSuTrinh || actor,
+                maNhanSuDuyet: requireApproval ? actor : null,
                 appliedAt: now,
                 commitCode,
             },
@@ -4386,7 +4474,7 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
         await writeAutoFillAuditLog({
             batchId: batch.id,
             revision: batch.revision || 1,
-            action: "APPROVED_AND_APPLIED",
+            action: isDirectApply ? "DIRECT_APPLIED" : "APPROVED_AND_APPLIED",
             req,
             detailJson: {
                 commitCode,
@@ -4397,6 +4485,9 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
                 autoCreatedGUQsCount,
                 imageDownloadSummary,
                 appliedResults,
+                ...(isDirectApply
+                    ? { directApply: true, requireApproval: false }
+                    : { requireApproval }),
             },
             transaction: t,
         });

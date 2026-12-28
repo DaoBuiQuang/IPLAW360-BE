@@ -40,6 +40,7 @@ import {
     NhanHieu,
     NhanSu,
     SanPham_DichVu,
+    SystemSetting,
 } from "../src/models/index.js";
 import { GiayUyQuyen } from "../src/models/GiayUyQuyenModel.js";
 import {
@@ -69,9 +70,21 @@ import {
     bulkReviewAutoFillItems,
     computeImp04FieldDiffs,
     createAutoFillBatch,
+    getAutoFillSettings,
+    rejectAutoFillBatch,
     reviewAutoFillItem,
+    reviseAutoFillBatch,
     submitAutoFillBatch,
+    updateAutoFillSettings,
 } from "../src/controllers/autoFillController.js";
+import { authorizeApplyRoles } from "../src/routers/autoFillRouter.js";
+import { authorizeRoles } from "../src/middleware/authMiddleware.js";
+import {
+    AUTOFILL_REQUIRE_APPROVAL_KEY,
+    getAutoFillApprovalSetting,
+    invalidateAutoFillApprovalSettingCache,
+    parseApprovalSettingValue,
+} from "../src/utils/autoFillSettingsHelper.js";
 
 // Minimal valid 1x1 JPEG bytes (SOI FF D8 FF E0)
 const VALID_JPEG_BUFFER = Buffer.from([
@@ -545,6 +558,21 @@ async function runFuzzyMatchAndSeverityUnitTests() {
 async function runIntegrationTests() {
     await sequelize.authenticate();
     await syncDatabase();
+
+    // Lưu trạng thái cấu hình phê duyệt hiện tại và tạm bật true cho bộ test Maker-Checker cũ
+    const originalSetting = await SystemSetting.findByPk(AUTOFILL_REQUIRE_APPROVAL_KEY);
+    const originalSettingSnapshot = originalSetting ? originalSetting.toJSON() : null;
+    if (originalSetting) {
+        await originalSetting.update({ settingValue: { enabled: true } });
+    } else {
+        await SystemSetting.create({
+            settingKey: AUTOFILL_REQUIRE_APPROVAL_KEY,
+            settingValue: { enabled: true },
+            description: "Test snapshot",
+            updatedBy: "TEST_VTN",
+        });
+    }
+    invalidateAutoFillApprovalSettingCache();
 
     const stamp = Date.now();
     const kh = await KhachHangCuoi.findOne({ where: { daXoa: false }, order: [["id", "ASC"]] });
@@ -1167,7 +1195,7 @@ async function runIntegrationTests() {
                     maHoSoVuViec: `HS_${orphanDon1Code}`,
                     soDon: orphanSoDon1,
                     idKhachHang: 0,
-                    maNhanHieu: 2470,
+                    maNhanHieu: orphanId,
                     trangThaiVuViec: "1",
                     donGoc: 0,
                     daXoa: false,
@@ -1181,7 +1209,7 @@ async function runIntegrationTests() {
                     maHoSoVuViec: `HS_${orphanDon2Code}`,
                     soDon: orphanSoDon2,
                     idKhachHang: kh.id,
-                    maNhanHieu: 2470,
+                    maNhanHieu: orphanId,
                     trangThaiVuViec: "1",
                     donGoc: 0,
                     daXoa: false,
@@ -1196,7 +1224,7 @@ async function runIntegrationTests() {
                     soDon: orphanSoDon3,
                     idKhachHang: 0,
                     idDoiTac: 999999992,
-                    maNhanHieu: 2470,
+                    maNhanHieu: orphanId,
                     trangThaiVuViec: "1",
                     donGoc: 0,
                     daXoa: false,
@@ -1254,7 +1282,7 @@ async function runIntegrationTests() {
         assert.equal(applyOrphanRes.status, 200, JSON.stringify(applyOrphanRes.body));
 
         const healedDon1 = await DonDangKy.findByPk(orphanDon1Code);
-        assert.ok(healedDon1.maNhanHieu && healedDon1.maNhanHieu !== 2470, "don1.maNhanHieu phải được chữa bằng ID mới");
+        assert.ok(healedDon1.maNhanHieu && healedDon1.maNhanHieu !== orphanId, "don1.maNhanHieu phải được chữa bằng ID mới");
         cleanup.maNhanHieuList.push(healedDon1.maNhanHieu);
         assert.ok(healedDon1.idGCN_NH);
         const orphanGcn1 = await GCN_NH.findByPk(healedDon1.idGCN_NH);
@@ -1514,6 +1542,512 @@ async function runIntegrationTests() {
         if (cleanup.khIds.length > 0) {
             await KhachHangCuoi.destroy({ where: { id: { [Op.in]: cleanup.khIds } } }).catch(() => {});
         }
+        // Khôi phục đúng trạng thái ban đầu của AUTOFILL_REQUIRE_APPROVAL
+        if (originalSettingSnapshot) {
+            await SystemSetting.upsert({
+                settingKey: originalSettingSnapshot.settingKey,
+                settingValue: originalSettingSnapshot.settingValue,
+                description: originalSettingSnapshot.description,
+                updatedBy: originalSettingSnapshot.updatedBy,
+            }).catch(() => {});
+        } else {
+            await SystemSetting.destroy({ where: { settingKey: AUTOFILL_REQUIRE_APPROVAL_KEY } }).catch(() => {});
+        }
+        invalidateAutoFillApprovalSettingCache();
+    }
+}
+
+const callMiddleware = async (mw, { req = {}, user = { maNhanSu: "TEST_MW", role: "staff" } } = {}) => {
+    let calledNext = false;
+    const out = { status: 200, body: null, nextCalled: false };
+    const res = {
+        status(code) {
+            out.status = code;
+            return this;
+        },
+        json(payload) {
+            out.body = payload;
+            return this;
+        },
+    };
+    await mw({ ...req, user }, res, () => {
+        calledNext = true;
+    });
+    out.nextCalled = calledNext;
+    return out;
+};
+
+async function runApprovalToggleTests() {
+    await sequelize.authenticate();
+    await syncDatabase();
+
+    // 1. Unit tests: parseApprovalSettingValue (object, boolean, string, fail-closed)
+    assert.equal(parseApprovalSettingValue({ enabled: false }), false);
+    assert.equal(parseApprovalSettingValue({ enabled: true }), true);
+    assert.equal(parseApprovalSettingValue(false), false);
+    assert.equal(parseApprovalSettingValue(true), true);
+    assert.equal(parseApprovalSettingValue('{"enabled":false}'), false);
+    assert.equal(parseApprovalSettingValue('{"enabled":true}'), true);
+    assert.equal(parseApprovalSettingValue(null), true);
+    assert.equal(parseApprovalSettingValue("not-json"), true);
+    assert.equal(parseApprovalSettingValue({}), true);
+
+    const originalSetting = await SystemSetting.findByPk(AUTOFILL_REQUIRE_APPROVAL_KEY);
+    const originalSettingSnapshot = originalSetting ? originalSetting.toJSON() : null;
+    const maxAuditLogIdBefore = (await AuditLog.max("id")) || 0;
+    const stamp = Date.now();
+    const kh = await KhachHangCuoi.findOne({ where: { daXoa: false }, order: [["id", "ASC"]] });
+    assert.ok(kh, "Cần dữ liệu nền KhachHangCuoi");
+
+    const cleanup = {
+        batchIds: [],
+        maDonList: [],
+        maNhanHieuList: [],
+        files: [],
+    };
+    const prevSelfApproveEnv = process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE;
+    delete process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE;
+
+    try {
+        // 2. RBAC & validation cho GET/PUT /autofill/settings
+        const putGuard = authorizeRoles("admin", "ceo");
+        for (const deniedRole of ["staff", "manager", "trainee", "timesheet_staff"]) {
+            const denied = await callMiddleware(putGuard, { user: { maNhanSu: "USER_X", role: deniedRole } });
+            assert.equal(denied.nextCalled, false);
+            assert.equal(denied.status, 403, `Role ${deniedRole} phải bị chặn 403 trên PUT /autofill/settings`);
+        }
+        for (const okRole of ["admin", "ceo"]) {
+            const allowed = await callMiddleware(putGuard, { user: { maNhanSu: "USER_OK", role: okRole } });
+            assert.equal(allowed.nextCalled, true, `Role ${okRole} phải được phép PUT /autofill/settings`);
+        }
+
+        for (const badVal of ["false", 1, 0, null, undefined, {}]) {
+            const badRes = await call(updateAutoFillSettings, {
+                body: { requireApproval: badVal },
+                user: { maNhanSu: "ADMIN_TOGGLE", role: "admin" },
+            });
+            assert.equal(badRes.status, 400, `Giá trị ${JSON.stringify(badVal)} phải trả 400`);
+        }
+
+        // Toggle true -> false -> true và kiểm tra AuditLog
+        const setTrueRes = await call(updateAutoFillSettings, {
+            body: { requireApproval: true },
+            user: { maNhanSu: "ADMIN_TOGGLE", role: "admin" },
+        });
+        assert.equal(setTrueRes.status, 200, JSON.stringify(setTrueRes.body));
+        assert.equal(setTrueRes.body.data.requireApproval, true);
+        assert.equal(setTrueRes.body.data.updatedBy, "ADMIN_TOGGLE");
+
+        // Cache hit vs bypassCache
+        const cachedBeforeRaw = await getAutoFillApprovalSetting({ bypassCache: false });
+        assert.equal(cachedBeforeRaw.requireApproval, true);
+        await SystemSetting.update(
+            { settingValue: { enabled: false }, updatedBy: "RAW_DB" },
+            { where: { settingKey: AUTOFILL_REQUIRE_APPROVAL_KEY } }
+        );
+        const stillCached = await getAutoFillApprovalSetting({ bypassCache: false });
+        assert.equal(stillCached.requireApproval, true, "Cache TTL phải giữ giá trị cũ khi bypassCache=false");
+        const bypassed = await getAutoFillApprovalSetting({ bypassCache: true });
+        assert.equal(bypassed.requireApproval, false, "bypassCache=true phải đọc thẳng DB");
+
+        // Admin PUT false (invalidate cache ngay lập tức)
+        const setFalseRes = await call(updateAutoFillSettings, {
+            body: { requireApproval: false },
+            user: { maNhanSu: "CEO_TOGGLE", role: "ceo" },
+        });
+        assert.equal(setFalseRes.status, 200, JSON.stringify(setFalseRes.body));
+        assert.equal(setFalseRes.body.data.requireApproval, false);
+        assert.equal(setFalseRes.body.data.updatedBy, "CEO_TOGGLE");
+        const afterInvalidate = await getAutoFillApprovalSetting({ bypassCache: false });
+        assert.equal(afterInvalidate.requireApproval, false, "Sau khi update phải xóa cache ngay");
+
+        const settingAuditLogs = await AuditLog.findAll({
+            where: {
+                id: { [Op.gt]: maxAuditLogIdBefore },
+                tableName: "SystemSettings",
+                recordId: AUTOFILL_REQUIRE_APPROVAL_KEY,
+            },
+            order: [["id", "ASC"]],
+        });
+        assert.equal(settingAuditLogs.length, 2);
+        assert.equal(settingAuditLogs[0].action, "UPDATE");
+        assert.equal(settingAuditLogs[0].changedBy, "ADMIN_TOGGLE");
+        assert.equal(settingAuditLogs[1].changedBy, "CEO_TOGGLE");
+        assert.deepEqual(settingAuditLogs[1].newData.settingValue, { enabled: false });
+
+        // Tạo 1 batch CHO_PHE_DUYET để test pendingApprovalCount
+        const pendingBatch = await AutoFillImportBatch.create({
+            maBatch: `AF_PEND_${stamp}`,
+            loaiImportCode: "IMP-04",
+            nguonDuLieu: "EXCEL",
+            tenFileNguon: "pending.xlsx",
+            checksumSha256: String(stamp).padEnd(64, "0"),
+            trangThaiBatch: "CHO_PHE_DUYET",
+            maNhanSuTao: "STAFF_TOGGLE",
+            maNhanSuTrinh: "STAFF_TOGGLE",
+        });
+        cleanup.batchIds.push(pendingBatch.id);
+
+        const getByStaff = await call(getAutoFillSettings, { user: { maNhanSu: "STAFF_1", role: "staff" } });
+        assert.equal(getByStaff.status, 200);
+        assert.equal(getByStaff.body.requireApproval, false);
+        assert.equal(getByStaff.body.pendingApprovalCount, 0);
+
+        const getByManager = await call(getAutoFillSettings, { user: { maNhanSu: "MGR_1", role: "manager" } });
+        assert.equal(getByManager.status, 200);
+        assert.equal(getByManager.body.pendingApprovalCount, 0);
+
+        const getByAdmin = await call(getAutoFillSettings, { user: { maNhanSu: "ADM_1", role: "admin" } });
+        assert.equal(getByAdmin.status, 200);
+        assert.ok(getByAdmin.body.pendingApprovalCount >= 1);
+
+        // 3. Chế độ requireApproval = false
+        for (const allowedRole of ["staff", "manager", "admin", "ceo"]) {
+            const mwRes = await callMiddleware(authorizeApplyRoles, {
+                user: { maNhanSu: `U_${allowedRole}`, role: allowedRole },
+            });
+            assert.equal(mwRes.nextCalled, true, `Khi tắt duyệt, ${allowedRole} phải được gọi /apply`);
+        }
+        for (const blockedRole of ["trainee", "timesheet_staff"]) {
+            const mwRes = await callMiddleware(authorizeApplyRoles, {
+                user: { maNhanSu: `U_${blockedRole}`, role: blockedRole },
+            });
+            assert.equal(mwRes.nextCalled, false);
+            assert.equal(mwRes.status, 403);
+        }
+
+        // Seed 1 đơn IMP-04 để test direct apply kèm tải ảnh & kiểm tra preUseSelectedMode
+        const nhDirect = await NhanHieu.create({ tenNhanHieu: `VTN_DIRECT_${stamp}` });
+        cleanup.maNhanHieuList.push(nhDirect.maNhanHieu);
+        const donDirect = await DonDangKy.create({
+            maDonDangKy: `VTN_DR_${stamp}`,
+            maHoSo: `HSVTN_DR_${stamp}`,
+            maHoSoVuViec: `HSVTN_DR_${stamp}`,
+            soDon: `4-2025-D${String(stamp).slice(-5)}`,
+            idKhachHang: kh.id,
+            maNhanHieu: nhDirect.maNhanHieu,
+            trangThaiVuViec: "1",
+            donGoc: 0,
+            daXoa: false,
+        });
+        cleanup.maDonList.push(donDirect.maDonDangKy);
+
+        const directBatchRes = await call(createAutoFillBatch, {
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: donDirect.soDon,
+                        ngayNopDon: "2025-02-15",
+                        linkAnhUrl: "https://r37.vietnamtrademark.net/trademarks/direct.jpg",
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(directBatchRes.status, 201, JSON.stringify(directBatchRes.body));
+        const directBatchId = directBatchRes.body.data.id;
+        cleanup.batchIds.push(directBatchId);
+
+        // submit phải trả 409 APPROVAL_DISABLED
+        const disabledSubmit = await call(submitAutoFillBatch, {
+            params: { id: String(directBatchId) },
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(disabledSubmit.status, 409);
+        assert.equal(disabledSubmit.body.code, "APPROVAL_DISABLED");
+
+        // Staff apply trực tiếp từ CHO_DOI_SOAT
+        const directImgPath = path.resolve(UPLOAD_ROOT_DIR, "brands", `test_direct_${stamp}.jpg`);
+        fs.mkdirSync(path.dirname(directImgPath), { recursive: true });
+        fs.writeFileSync(directImgPath, VALID_JPEG_BUFFER);
+        cleanup.files.push(directImgPath);
+
+        const directApplyRes = await call(
+            (req, res) =>
+                applyAutoFillBatchWithDeps(req, res, {
+                    downloadBatchImagesFn: async (tasks) => {
+                        const map = new Map();
+                        const paths = new Set([directImgPath]);
+                        for (const task of tasks) {
+                            map.set(task.itemId, `brands/test_direct_${stamp}.jpg`);
+                        }
+                        return {
+                            downloadedImageMap: map,
+                            savedFilePaths: paths,
+                            failedImageList: [],
+                            summary: {
+                                totalRequested: tasks.length,
+                                downloaded: map.size,
+                                skippedExisting: 0,
+                                failed: 0,
+                                failedItems: [],
+                            },
+                        };
+                    },
+                }),
+            {
+                params: { id: String(directBatchId) },
+                user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+            }
+        );
+        assert.equal(directApplyRes.status, 200, JSON.stringify(directApplyRes.body));
+        assert.equal(directApplyRes.body.imageDownloadSummary.downloaded, 1);
+
+        const directBatchDb = await AutoFillImportBatch.findByPk(directBatchId);
+        assert.equal(directBatchDb.trangThaiBatch, "DA_AP_DUNG");
+        assert.equal(directBatchDb.maNhanSuTrinh, "STAFF_TOGGLE");
+        assert.equal(directBatchDb.maNhanSuDuyet, null);
+
+        const directAudit = await AutoFillAuditLog.findOne({
+            where: { batchId: directBatchId, action: "DIRECT_APPLIED" },
+        });
+        assert.ok(directAudit, "Phải ghi audit log DIRECT_APPLIED");
+        assert.equal(directAudit.detailJson.directApply, true);
+        assert.equal(directAudit.detailJson.requireApproval, false);
+
+        const reloadedDirectNH = await NhanHieu.findByPk(nhDirect.maNhanHieu);
+        assert.equal(reloadedDirectNH.linkAnh, `brands/test_direct_${stamp}.jpg`);
+
+        // Các chốt an toàn vẫn hoạt động khi tắt duyệt:
+        // (a) Dòng lỗi / CHUA_XAC_DINH -> 400
+        const errBatchRes = await call(createAutoFillBatch, {
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: `4-2025-ER${String(stamp).slice(-4)}`,
+                        ngayNopDon: "2025-02-01",
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(errBatchRes.status, 201);
+        const errBatchId = errBatchRes.body.data.id;
+        cleanup.batchIds.push(errBatchId);
+        await AutoFillImportItem.update(
+            { selectedForApply: true, matchStatus: "ROW_ERROR", hanhDongDuKien: "CHUA_XAC_DINH", trangThaiDoiSoat: "LOI" },
+            { where: { idBatch: errBatchId } }
+        );
+        const blockedErrApply = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(errBatchId) },
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(blockedErrApply.status, 400);
+
+        // (b) Chưa duyệt KH mới -> 400
+        const unappKhBatchRes = await call(createAutoFillBatch, {
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: `4-2025-NK${String(stamp).slice(-4)}`,
+                        tenNhanHieu: `VTN_NK_${stamp}`,
+                        tenChuDonTrenDon: `OMEGA UNKNOWN CORP ${stamp}`,
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(unappKhBatchRes.status, 201);
+        cleanup.batchIds.push(unappKhBatchRes.body.data.id);
+        const blockedKhApply = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(unappKhBatchRes.body.data.id) },
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(blockedKhApply.status, 400);
+
+        // (c) Optimistic Locking conflict -> 409
+        const lockBatchRes = await call(createAutoFillBatch, {
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [{ soDon: donDirect.soDon, ghiChuNoiBo: "check lock", autoCreateGUQIfMissing: false }],
+            },
+        });
+        assert.equal(lockBatchRes.status, 201);
+        const lockBatchId = lockBatchRes.body.data.id;
+        cleanup.batchIds.push(lockBatchId);
+        await AutoFillImportItem.update(
+            { selectedForApply: true, trangThaiDoiSoat: "CHO_DUYET", hanhDongDuKien: "CAP_NHAT_BO_SUNG", expectedUpdatedAt: new Date(Date.now() - 15_000) },
+            { where: { idBatch: lockBatchId } }
+        );
+        const lockConflictRes = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(lockBatchId) },
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(lockConflictRes.status, 409);
+
+        // (d) Lô BI_TU_CHOI -> 409
+        const rejBatch = await AutoFillImportBatch.create({
+            maBatch: `AF_REJ_${stamp}`,
+            loaiImportCode: "IMP-04",
+            nguonDuLieu: "EXCEL",
+            tenFileNguon: "rejected.xlsx",
+            checksumSha256: String(stamp + 1).padEnd(64, "1"),
+            trangThaiBatch: "BI_TU_CHOI",
+            maNhanSuTao: "STAFF_TOGGLE",
+            lyDoTuChoi: "Test reject",
+        });
+        cleanup.batchIds.push(rejBatch.id);
+        const blockedRejApply = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(rejBatch.id) },
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(blockedRejApply.status, 409);
+
+        // 4. Chế độ requireApproval = true
+        const reEnableRes = await call(updateAutoFillSettings, {
+            body: { requireApproval: true },
+            user: { maNhanSu: "ADMIN_TOGGLE", role: "admin" },
+        });
+        assert.equal(reEnableRes.status, 200);
+
+        const staffBlockedMw = await callMiddleware(authorizeApplyRoles, {
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(staffBlockedMw.nextCalled, false);
+        assert.equal(staffBlockedMw.status, 403);
+        assert.equal(staffBlockedMw.body.code, "APPROVAL_REQUIRED_CHANGED");
+
+        for (const mgrRole of ["manager", "admin", "ceo"]) {
+            const mwRes = await callMiddleware(authorizeApplyRoles, {
+                user: { maNhanSu: `U_${mgrRole}`, role: mgrRole },
+            });
+            assert.equal(mwRes.nextCalled, true, `Khi bật duyệt, ${mgrRole} phải được phép apply`);
+        }
+
+        // Luồng submit -> 4-eyes block cho staff -> manager approve & apply
+        const onBatchRes = await call(createAutoFillBatch, {
+            user: { maNhanSu: "STAFF_MAKER", role: "staff" },
+            body: {
+                loaiImportCode: "IMP-04",
+                forceReimport: true,
+                items: [
+                    {
+                        soDon: donDirect.soDon,
+                        soBang: `4-ON-${String(stamp).slice(-5)}`,
+                        ngayCapBang: "2026-06-01",
+                        autoCreateGUQIfMissing: false,
+                    },
+                ],
+            },
+        });
+        assert.equal(onBatchRes.status, 201);
+        const onBatchId = onBatchRes.body.data.id;
+        cleanup.batchIds.push(onBatchId);
+
+        const submitOn = await call(submitAutoFillBatch, {
+            params: { id: String(onBatchId) },
+            user: { maNhanSu: "STAFF_MAKER", role: "staff" },
+        });
+        assert.equal(submitOn.status, 200, JSON.stringify(submitOn.body));
+
+        const selfApproveBlocked = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(onBatchId) },
+            user: { maNhanSu: "STAFF_MAKER", role: "staff" },
+        });
+        assert.equal(selfApproveBlocked.status, 403, "Nhân viên không được tự duyệt lô mình trình khi bật chế độ duyệt");
+
+        const mgrApplyOn = await call(applyAutoFillBatchWithDeps, {
+            params: { id: String(onBatchId) },
+            user: { maNhanSu: "MGR_CHECKER", role: "manager" },
+        });
+        assert.equal(mgrApplyOn.status, 200, JSON.stringify(mgrApplyOn.body));
+
+        const onBatchDb = await AutoFillImportBatch.findByPk(onBatchId);
+        assert.equal(onBatchDb.trangThaiBatch, "DA_AP_DUNG");
+        assert.equal(onBatchDb.maNhanSuTrinh, "STAFF_MAKER");
+        assert.equal(onBatchDb.maNhanSuDuyet, "MGR_CHECKER");
+
+        const approvedAudit = await AutoFillAuditLog.findOne({
+            where: { batchId: onBatchId, action: "APPROVED_AND_APPLIED" },
+        });
+        assert.ok(approvedAudit, "Phải ghi audit log APPROVED_AND_APPLIED khi bật duyệt");
+
+        // Kiểm tra reject/revise vẫn hoạt động bình thường trên lô CHO_PHE_DUYET tồn đọng
+        const rejectPending = await call(rejectAutoFillBatch, {
+            params: { id: String(pendingBatch.id) },
+            body: { lyDoTuChoi: "Kiểm tra reject lô tồn đọng" },
+            user: { maNhanSu: "MGR_CHECKER", role: "manager" },
+        });
+        assert.equal(rejectPending.status, 200);
+        const revisePending = await call(reviseAutoFillBatch, {
+            params: { id: String(pendingBatch.id) },
+            body: { ghiChu: "Mở lại" },
+            user: { maNhanSu: "STAFF_TOGGLE", role: "staff" },
+        });
+        assert.equal(revisePending.status, 200);
+
+        console.log("✅ Approval toggle tests (settings API, RBAC, direct apply, safety gates, 4-eyes re-enable): ĐẠT");
+    } finally {
+        if (prevSelfApproveEnv === undefined) {
+            delete process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE;
+        } else {
+            process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE = prevSelfApproveEnv;
+        }
+        for (const fp of cleanup.files) {
+            if (fs.existsSync(fp)) {
+                try {
+                    fs.unlinkSync(fp);
+                } catch {}
+            }
+        }
+        if (cleanup.batchIds.length > 0) {
+            await AutoFillAuditLog.destroy({ where: { batchId: { [Op.in]: cleanup.batchIds } } }).catch(() => {});
+            await AutoFillImportItem.destroy({ where: { idBatch: { [Op.in]: cleanup.batchIds } } }).catch(() => {});
+            await AutoFillImportBatch.destroy({ where: { id: { [Op.in]: cleanup.batchIds } } }).catch(() => {});
+        }
+        if (cleanup.maDonList.length > 0) {
+            const dons = await DonDangKy.findAll({
+                where: { maDonDangKy: { [Op.in]: cleanup.maDonList } },
+                attributes: ["maDonDangKy", "idGCN_NH"],
+            }).catch(() => []);
+            const gcnIds = dons.map((d) => d.idGCN_NH).filter(Boolean);
+            await AuditLog.destroy({
+                where: { tableName: "DonDangKy", recordId: { [Op.in]: cleanup.maDonList } },
+            }).catch(() => {});
+            await LichSuThamDinh.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
+            await DonDangKy_ChuDon.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
+            await DonDK_SPDV.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
+            await DonDangKy.update({ idGCN_NH: null }, { where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
+            if (gcnIds.length > 0) {
+                await AuditLog.destroy({
+                    where: { tableName: "GCN_NH", recordId: { [Op.in]: gcnIds.map(String) } },
+                }).catch(() => {});
+                await GCN_NH.destroy({ where: { id: { [Op.in]: gcnIds } } }).catch(() => {});
+            }
+            await DonDangKy.destroy({ where: { maDonDangKy: { [Op.in]: cleanup.maDonList } } }).catch(() => {});
+        }
+        if (cleanup.maNhanHieuList.length > 0) {
+            await NhanHieu.destroy({ where: { maNhanHieu: { [Op.in]: cleanup.maNhanHieuList } } }).catch(() => {});
+        }
+        await AuditLog.destroy({
+            where: {
+                id: { [Op.gt]: maxAuditLogIdBefore },
+                tableName: "SystemSettings",
+                recordId: AUTOFILL_REQUIRE_APPROVAL_KEY,
+            },
+        }).catch(() => {});
+        if (originalSettingSnapshot) {
+            await SystemSetting.upsert({
+                settingKey: originalSettingSnapshot.settingKey,
+                settingValue: originalSettingSnapshot.settingValue,
+                description: originalSettingSnapshot.description,
+                updatedBy: originalSettingSnapshot.updatedBy,
+            }).catch(() => {});
+        } else {
+            await SystemSetting.destroy({ where: { settingKey: AUTOFILL_REQUIRE_APPROVAL_KEY } }).catch(() => {});
+        }
+        invalidateAutoFillApprovalSettingCache();
     }
 }
 
@@ -1522,6 +2056,7 @@ async function main() {
     await runSsrfAndImageHelperTests();
     await runFuzzyMatchAndSeverityUnitTests();
     await runIntegrationTests();
+    await runApprovalToggleTests();
     console.log("🎉 Tất cả kiểm thử AutoFill IMP-04 (VietnamTrademarkNet) đều ĐẠT!");
 }
 
