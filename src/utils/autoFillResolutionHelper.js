@@ -12,6 +12,7 @@ import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DonDangKyNhanHieu_KH } from "../models/KH/donDangKyNhanHieu_KHModel.js";
 import { KhachHangCuoi } from "../models/khanhHangCuoiModel.js";
 import { QuocGia } from "../models/quocGiaModel.js";
+import { SanPham_DichVu } from "../models/sanPham_DichVuModel.js";
 import { fixMojibake } from "./fixEncoding.js";
 import { BusinessValidationError } from "./vnTrademarkHelper.js";
 
@@ -623,7 +624,7 @@ export const buildBatchResolutionContext = async (itemsInput = [], { transaction
     const allCustomerCodesUpper = new Set();
     const maxCustomerNumByLetter = new Map();
 
-    const [activeKhRows, allKhCodeRows] = await Promise.all([
+    const [activeKhRows, allKhCodeRows, spdvCatalogRows] = await Promise.all([
         KhachHangCuoi.findAll({
             where: { daXoa: false },
             attributes: [
@@ -648,7 +649,14 @@ export const buildBatchResolutionContext = async (itemsInput = [], { transaction
             raw: true,
             transaction,
         }),
+        SanPham_DichVu.findAll({
+            attributes: ["maSPDV"],
+            raw: true,
+            transaction,
+        }),
     ]);
+
+    const validSpdvSet = new Set(spdvCatalogRows.map((r) => cleanStr(r.maSPDV)).filter(Boolean));
 
     for (const kh of activeKhRows) {
         indexCustomerRow(kh, { byId, byCodeAll, byCodeActive, byMstActive, byNormNameActive });
@@ -949,6 +957,8 @@ export const buildBatchResolutionContext = async (itemsInput = [], { transaction
         donPreloaded: true,
         gcnPreloaded: true,
         guqsPreloaded: true,
+        spdvCatalogPreloaded: true,
+        validSpdvSet,
         byId,
         byCodeAll,
         byCodeActive,

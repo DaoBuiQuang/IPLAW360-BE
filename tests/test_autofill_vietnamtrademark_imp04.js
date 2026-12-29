@@ -1328,7 +1328,7 @@ async function runIntegrationTests() {
         assert.equal(orphanGcn3.idKhachHang, null);
         assert.equal(orphanGcn3.idDoiTac, null);
 
-        // 4. Per-item error context on applyAutoFillBatch failure (invalid Nice class)
+        // 4. Per-item error context on applyAutoFillBatch failure (invalid optional FK idDoiTac)
         const errBatchRes = await call(createAutoFillBatch, {
             body: {
                 loaiImportCode: "IMP-04",
@@ -1338,7 +1338,7 @@ async function runIntegrationTests() {
                         dongSo: 7,
                         soDon: `4-2025-ERR${String(stamp).slice(-4)}`,
                         tenNhanHieu: `VTN_ERR_${stamp}`,
-                        maSPDVList: ["999"],
+                        idDoiTac: 999999999,
                         autoCreateGUQIfMissing: false,
                     },
                 ],

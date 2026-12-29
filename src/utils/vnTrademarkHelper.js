@@ -65,6 +65,180 @@ export const normalizeNiceClassCode = (raw) => {
     return str;
 };
 
+const NICE_TOKEN_EDGE_PUNCT_REGEX = /^[,;:|/\\.&+()[\]{}'"`:\u201c\u201d\u2018\u2019]+|[,;:|/\\.&+()[\]{}'"`:\u201c\u201d\u2018\u2019]+$/g;
+const NICE_DASH_ONLY_REGEX = /^[-–—]+$/;
+const NICE_PREFIX_SPACE_REGEX = /(?:^|\s)(?:nh[oó]m|nhom|class)\s*[:.\-]?\s+(?=\S)/gi;
+const NICE_PREFIX_PUNCT_REGEX = /(?:^|\s)(?:nh[oó]m|nhom|class)\s*[:.\-]\s*(?=\d)/gi;
+
+/**
+ * Chuẩn hóa & phân tách đầu vào nhóm SP/DV (string | number | array | null | undefined).
+ * Chỉ dùng regex tuyến tính + giới hạn độ dài để chống ReDoS.
+ * Tuyệt đối không tự đoán tách "0505" hay mở rộng dải "03-05".
+ */
+export const parseNiceClassInput = (
+    rawInput,
+    { minClass = 1, maxClass = 45, maxLength = 4096 } = {}
+) => {
+    const emptyResult = {
+        validCodes: [],
+        invalidTokens: [],
+        hadDuplicates: false,
+        hadLooseSeparator: false,
+        wasAutoCleaned: false,
+        rawDisplay: "",
+    };
+
+    if (rawInput === undefined || rawInput === null) return emptyResult;
+
+    let rawItems = [];
+    let rawDisplay = "";
+
+    if (Array.isArray(rawInput)) {
+        const displayParts = [];
+        for (const el of rawInput) {
+            if (el === undefined || el === null) continue;
+            if (typeof el !== "string" && typeof el !== "number") continue;
+            const s = String(el).trim().slice(0, maxLength);
+            if (!s) continue;
+            rawItems.push(s);
+            displayParts.push(s);
+        }
+        rawDisplay = displayParts.join(", ").slice(0, maxLength);
+    } else if (typeof rawInput === "string" || typeof rawInput === "number") {
+        const s = String(rawInput).trim().slice(0, maxLength);
+        if (!s) return emptyResult;
+        rawItems = [s];
+        rawDisplay = s;
+    } else {
+        return emptyResult;
+    }
+
+    if (rawItems.length === 0) return emptyResult;
+
+    const validCodes = [];
+    const validSet = new Set();
+    const invalidTokens = [];
+    const invalidSet = new Set();
+    let hadDuplicates = false;
+    let hadLooseSeparator = false;
+
+    for (const rawItem of rawItems) {
+        const sanitized = String(rawItem)
+            .slice(0, maxLength)
+            .normalize("NFC")
+            .replace(/_x000d_/gi, " ")
+            .replace(/[\r\n\t\u00a0\x00-\x1f\x7f]+/g, " ")
+            .replace(/(?:^|[\s,;|/&+])v[aà](?=$|[\s,;|/&+])/gi, ",");
+
+        const segments = sanitized.split(/[,;|/&+]+/);
+
+        for (const rawSegment of segments) {
+            let segment = rawSegment.trim();
+            if (!segment) continue;
+
+            // Bỏ tiền tố lặp (VD "Nhóm Nhóm 03", "Class: 09") bằng 2 lượt regex tuyến tính
+            for (let pass = 0; pass < 2; pass++) {
+                segment = segment
+                    .replace(NICE_PREFIX_SPACE_REGEX, " ")
+                    .replace(NICE_PREFIX_PUNCT_REGEX, " ")
+                    .trim();
+            }
+            if (!segment) continue;
+
+            const rawTokens = segment.split(/\s+/);
+            const meaningfulTokens = [];
+            for (const rawTok of rawTokens) {
+                const cleaned = rawTok.replace(NICE_TOKEN_EDGE_PUNCT_REGEX, "").trim();
+                if (!cleaned || NICE_DASH_ONLY_REGEX.test(cleaned)) continue;
+                meaningfulTokens.push(cleaned);
+            }
+
+            if (meaningfulTokens.length > 1) {
+                hadLooseSeparator = true;
+            }
+
+            for (const token of meaningfulTokens) {
+                if (/^\d+$/.test(token)) {
+                    const num = Number.parseInt(token, 10);
+                    if (Number.isInteger(num) && num >= minClass && num <= maxClass) {
+                        const code = String(num);
+                        if (validSet.has(code)) {
+                            hadDuplicates = true;
+                        } else {
+                            validSet.add(code);
+                            validCodes.push(code);
+                        }
+                        continue;
+                    }
+                }
+
+                if (!invalidSet.has(token)) {
+                    invalidSet.add(token);
+                    invalidTokens.push(token);
+                }
+            }
+        }
+    }
+
+    return {
+        validCodes,
+        invalidTokens,
+        hadDuplicates,
+        hadLooseSeparator,
+        wasAutoCleaned: hadDuplicates || hadLooseSeparator,
+        rawDisplay,
+    };
+};
+
+/**
+ * Đối chiếu danh sách mã nhóm SP/DV với bảng `SanPham_DichVu` (ưu tiên O(1) qua Set preload).
+ */
+export const validateNiceClassCodes = async (
+    codes = [],
+    validSpdvSet = null,
+    { transaction = null } = {}
+) => {
+    if (!Array.isArray(codes) || codes.length === 0) {
+        return { validCodes: [], invalidCodes: [] };
+    }
+
+    const candidateCodes = [];
+    const seen = new Set();
+    for (const rawCode of codes) {
+        const norm = normalizeNiceClassCode(rawCode);
+        if (norm && !seen.has(norm)) {
+            seen.add(norm);
+            candidateCodes.push(norm);
+        }
+    }
+
+    if (candidateCodes.length === 0) {
+        return { validCodes: [], invalidCodes: [] };
+    }
+
+    let lookupSet = validSpdvSet instanceof Set ? validSpdvSet : null;
+    if (!lookupSet) {
+        const validRows = await SanPham_DichVu.findAll({
+            attributes: ["maSPDV"],
+            raw: true,
+            transaction,
+        });
+        lookupSet = new Set(validRows.map((r) => String(r.maSPDV).trim()));
+    }
+
+    const validCodes = [];
+    const invalidCodes = [];
+    for (const code of candidateCodes) {
+        if (lookupSet.has(code)) {
+            validCodes.push(code);
+        } else {
+            invalidCodes.push(code);
+        }
+    }
+
+    return { validCodes, invalidCodes };
+};
+
 /**
  * Dual-sync DaiDienSHTT:
  * - Nếu nhận idDaiDienSHTT -> tự điền daiDienSHTT text theo tenDaiDien.
@@ -595,6 +769,7 @@ export const syncDonDKSPDV = async ({
     isAutoImport = false,
     replaceAll = true,
     fillEmptyOnly = false,
+    validSpdvSet = null,
     transaction = null,
 } = {}) => {
     const itemsMap = new Map();
@@ -632,14 +807,7 @@ export const syncDonDKSPDV = async ({
 
     if (itemsMap.size > 0) {
         const candidateCodes = [...itemsMap.keys()];
-        const validRows = await SanPham_DichVu.findAll({
-            where: { maSPDV: { [Op.in]: candidateCodes } },
-            attributes: ["maSPDV"],
-            raw: true,
-            transaction,
-        });
-        const validSet = new Set(validRows.map((r) => String(r.maSPDV).trim()));
-        const invalidCodes = candidateCodes.filter((code) => !validSet.has(code));
+        const { invalidCodes } = await validateNiceClassCodes(candidateCodes, validSpdvSet, { transaction });
         if (invalidCodes.length > 0) {
             throw new BusinessValidationError(
                 `Mã nhóm hàng hóa/dịch vụ không tồn tại trong danh mục: ${invalidCodes.join(", ")}. Vui lòng kiểm tra lại dòng dữ liệu trước khi phê duyệt.`,

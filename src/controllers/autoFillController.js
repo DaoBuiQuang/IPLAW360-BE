@@ -16,6 +16,7 @@ import { GiayUyQuyen } from "../models/GiayUyQuyenModel.js";
 import { DaiDienSHTT } from "../models/daiDienSHTTModel.js";
 import { NhanHieu } from "../models/nhanHieuModel.js";
 import { LichSuThamDinh } from "../models/lichSuThamDinhModel.js";
+import { SanPham_DichVu } from "../models/sanPham_DichVuModel.js";
 import { AuditLog } from "../models/auditLogModel.js";
 import {
     AUTOFILL_EXTENSIONS,
@@ -47,12 +48,14 @@ import {
     buildGCNInheritedPayloadFromDon,
     normalizeGUQFields,
     normalizeNiceClassCode,
+    parseNiceClassInput,
     resolveDaiDienSHTT,
     safeUpsertNhanHieuForDon,
     syncDonDangKyChiTietPhi,
     syncDonDangKyChuDon,
     syncDonDangKyQuyenUuTien,
     syncDonDKSPDV,
+    validateNiceClassCodes,
 } from "../utils/vnTrademarkHelper.js";
 import {
     buildBatchResolutionContext,
@@ -895,6 +898,320 @@ const RESOLUTION_CONTROL_PAYLOAD_KEYS = new Set([
     "idGUQ",
 ]);
 
+const SPDV_PAYLOAD_KEYS = new Set([
+    "dsNhomSPDV",
+    "maSPDVList",
+    "spdvDetails",
+    "invalidSPDVTokens",
+]);
+
+const loadValidSpdvSet = async (validSpdvSet = null, transaction = null) => {
+    if (validSpdvSet instanceof Set) return validSpdvSet;
+    const rows = await SanPham_DichVu.findAll({
+        attributes: ["maSPDV"],
+        raw: true,
+        transaction,
+    });
+    return new Set(rows.map((r) => cleanStr(r.maSPDV)).filter(Boolean));
+};
+
+const pickDetailMeta = (detail = {}) => ({
+    danhMucChiTietSPDV: detail?.danhMucChiTietSPDV ?? null,
+    danhMucSPDV_EN: detail?.danhMucSPDV_EN ?? null,
+    soLuongSPDV: detail?.soLuongSPDV ?? null,
+});
+
+const mergeDetailMeta = (existingMeta, incomingMeta) => ({
+    danhMucChiTietSPDV:
+        hasVal(incomingMeta?.danhMucChiTietSPDV)
+            ? incomingMeta.danhMucChiTietSPDV
+            : existingMeta?.danhMucChiTietSPDV ?? null,
+    danhMucSPDV_EN:
+        hasVal(incomingMeta?.danhMucSPDV_EN)
+            ? incomingMeta.danhMucSPDV_EN
+            : existingMeta?.danhMucSPDV_EN ?? null,
+    soLuongSPDV:
+        incomingMeta?.soLuongSPDV !== undefined && incomingMeta?.soLuongSPDV !== null
+            ? incomingMeta.soLuongSPDV
+            : existingMeta?.soLuongSPDV ?? null,
+});
+
+/**
+ * Đồng bộ lại `spdvDetails` theo danh sách `validCodes`, bảo toàn `danhMucChiTietSPDV`,
+ * `danhMucSPDV_EN`, `soLuongSPDV` (kể cả trường hợp mã cũ là "05 05" khi sửa thành "5").
+ */
+const syncSpdvDetailsWithCodes = (validCodes = [], sourceDetails = []) => {
+    const exactMetaMap = new Map();
+    const looseMetaMap = new Map();
+
+    for (const detail of Array.isArray(sourceDetails) ? sourceDetails : []) {
+        if (!detail || typeof detail !== "object") continue;
+        const meta = pickDetailMeta(detail);
+        const exactCode = normalizeNiceClassCode(detail.maSPDV);
+        if (exactCode) {
+            exactMetaMap.set(
+                exactCode,
+                exactMetaMap.has(exactCode) ? mergeDetailMeta(exactMetaMap.get(exactCode), meta) : meta
+            );
+        }
+        const parsed = parseNiceClassInput(detail.maSPDV);
+        for (const c of parsed.validCodes) {
+            looseMetaMap.set(c, looseMetaMap.has(c) ? mergeDetailMeta(looseMetaMap.get(c), meta) : meta);
+        }
+    }
+
+    return validCodes.map((code) => {
+        const meta = exactMetaMap.get(code) || looseMetaMap.get(code) || {
+            danhMucChiTietSPDV: null,
+            danhMucSPDV_EN: null,
+            soLuongSPDV: null,
+        };
+        return {
+            maSPDV: code,
+            danhMucChiTietSPDV: meta.danhMucChiTietSPDV,
+            danhMucSPDV_EN: meta.danhMucSPDV_EN,
+            soLuongSPDV: meta.soLuongSPDV,
+        };
+    });
+};
+
+const addUniqueToken = (target, seen, raw) => {
+    const s = cleanStr(raw);
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    target.push(s);
+};
+
+/**
+ * Kiểm tra & (tùy chọn) chuẩn hóa nhóm SP/DV của 1 dòng AutoFill.
+ * - sanitize = false (dùng cho evaluateItemMatch / submit / apply): KHÔNG tự sửa ngầm payload cũ;
+ *   bắt chặt cả "05 05" còn nằm trong DB, `invalidSPDVTokens`, lẫn mã không có trong `SanPham_DichVu`.
+ * - sanitize = true (dùng khi nhân viên sửa ở Bước 4): chuẩn hóa qua `parseNiceClassInput`,
+ *   đồng bộ `maSPDVList`, `dsNhomSPDV`, `spdvDetails` (bảo toàn mô tả), xóa `invalidSPDVTokens` khi sạch lỗi.
+ */
+export const inspectAndSanitizeItemSpdv = async (
+    payload = {},
+    { validSpdvSet = null, transaction = null, sanitize = false, prevPayload = null, changedFields = null } = {}
+) => {
+    const src = payload && typeof payload === "object" ? payload : {};
+    const effectiveSet = await loadValidSpdvSet(validSpdvSet, transaction);
+
+    if (sanitize) {
+        const next = { ...src };
+        const changed = changedFields && typeof changedFields === "object" ? changedFields : {};
+        const hasSourceDetails =
+            (Array.isArray(next.spdvDetails) && next.spdvDetails.length > 0) ||
+            (Array.isArray(prevPayload?.spdvDetails) && prevPayload.spdvDetails.length > 0);
+        const combinedSourceDetails = [
+            ...(Array.isArray(prevPayload?.spdvDetails) ? prevPayload.spdvDetails : []),
+            ...(Array.isArray(next.spdvDetails) ? next.spdvDetails : []),
+        ];
+
+        const parsedValidCodes = [];
+        const parsedValidSeen = new Set();
+        const parsedInvalidTokens = [];
+        const parsedInvalidSeen = new Set();
+        let wasAutoCleaned = false;
+
+        const appendParsed = (res) => {
+            if (!res) return;
+            if (res.wasAutoCleaned) wasAutoCleaned = true;
+            for (const c of res.validCodes) {
+                if (!parsedValidSeen.has(c)) {
+                    parsedValidSeen.add(c);
+                    parsedValidCodes.push(c);
+                }
+            }
+            for (const inv of res.invalidTokens) {
+                addUniqueToken(parsedInvalidTokens, parsedInvalidSeen, inv);
+            }
+        };
+
+        let detailMetaOverride = null;
+        if (changed.spdvDetails) {
+            detailMetaOverride = new Map();
+            const incomingDetails = Array.isArray(next.spdvDetails) ? next.spdvDetails : [];
+            for (const d of incomingDetails) {
+                if (!d || typeof d !== "object") continue;
+                const parsedDetail = parseNiceClassInput(d.maSPDV);
+                appendParsed(parsedDetail);
+                const meta = pickDetailMeta(d);
+                for (const c of parsedDetail.validCodes) {
+                    detailMetaOverride.set(
+                        c,
+                        detailMetaOverride.has(c) ? mergeDetailMeta(detailMetaOverride.get(c), meta) : meta
+                    );
+                }
+            }
+            if (changed.maSPDVList) {
+                appendParsed(parseNiceClassInput(next.maSPDVList));
+            }
+        } else if (changed.maSPDVList) {
+            appendParsed(parseNiceClassInput(next.maSPDVList));
+        } else if (changed.dsNhomSPDV) {
+            appendParsed(parseNiceClassInput(next.dsNhomSPDV));
+        } else if (next.maSPDVList !== undefined) {
+            appendParsed(parseNiceClassInput(next.maSPDVList));
+        } else if (next.dsNhomSPDV !== undefined) {
+            appendParsed(parseNiceClassInput(next.dsNhomSPDV));
+        }
+
+        const { validCodes: dbValidCodes, invalidCodes: dbInvalidCodes } = await validateNiceClassCodes(
+            parsedValidCodes,
+            effectiveSet,
+            { transaction }
+        );
+
+        const allInvalid = [...parsedInvalidTokens];
+        const allInvalidSeen = new Set(parsedInvalidSeen);
+        for (const inv of dbInvalidCodes) {
+            addUniqueToken(allInvalid, allInvalidSeen, inv);
+        }
+
+        next.maSPDVList = dbValidCodes;
+        next.dsNhomSPDV = dbValidCodes.join(", ");
+
+        if (changed.spdvDetails || hasSourceDetails) {
+            if (detailMetaOverride) {
+                next.spdvDetails = dbValidCodes.map((code) => {
+                    const meta = detailMetaOverride.get(code) || {
+                        danhMucChiTietSPDV: null,
+                        danhMucSPDV_EN: null,
+                        soLuongSPDV: null,
+                    };
+                    return {
+                        maSPDV: code,
+                        danhMucChiTietSPDV: meta.danhMucChiTietSPDV,
+                        danhMucSPDV_EN: meta.danhMucSPDV_EN,
+                        soLuongSPDV: meta.soLuongSPDV,
+                    };
+                });
+            } else {
+                next.spdvDetails = syncSpdvDetailsWithCodes(dbValidCodes, combinedSourceDetails);
+            }
+        }
+
+        if (allInvalid.length > 0) {
+            next.invalidSPDVTokens = allInvalid;
+        } else {
+            delete next.invalidSPDVTokens;
+        }
+
+        return {
+            ok: allInvalid.length === 0,
+            payload: next,
+            validCodes: dbValidCodes,
+            invalidCodes: allInvalid,
+            dbInvalidCodes,
+            storedInvalidTokens: parsedInvalidTokens,
+            wasAutoCleaned,
+            errorMessage:
+                allInvalid.length > 0
+                    ? `Mã nhóm hàng hóa/dịch vụ không hợp lệ hoặc không tồn tại trong danh mục: ${allInvalid.join(", ")} (vui lòng kiểm tra lại, chỉ nhập các mã nhóm 1–45 phân tách bằng dấu phẩy).`
+                    : null,
+        };
+    }
+
+    // Chế độ kiểm tra chặt (sanitize = false): không tự sửa ngầm payload cũ
+    const storedInvalidTokens = [];
+    const storedInvalidSeen = new Set();
+    if (Array.isArray(src.invalidSPDVTokens)) {
+        for (const tok of src.invalidSPDVTokens) {
+            addUniqueToken(storedInvalidTokens, storedInvalidSeen, tok);
+        }
+    }
+
+    const rawCodes = [];
+    const rawCodeSeen = new Set();
+    const pushRawCode = (raw) => {
+        const norm = normalizeNiceClassCode(raw);
+        if (norm && !rawCodeSeen.has(norm)) {
+            rawCodeSeen.add(norm);
+            rawCodes.push(norm);
+        }
+    };
+
+    if (Array.isArray(src.maSPDVList)) {
+        for (const c of src.maSPDVList) pushRawCode(c);
+    }
+    if (Array.isArray(src.spdvDetails)) {
+        for (const d of src.spdvDetails) {
+            if (d && typeof d === "object") pushRawCode(d.maSPDV);
+        }
+    }
+
+    const hasListOrDetails = rawCodes.length > 0;
+    if (typeof src.dsNhomSPDV === "string" && src.dsNhomSPDV.trim() !== "") {
+        const parsedDs = parseNiceClassInput(src.dsNhomSPDV);
+        for (const tok of parsedDs.invalidTokens) {
+            addUniqueToken(storedInvalidTokens, storedInvalidSeen, tok);
+        }
+        if (!hasListOrDetails) {
+            for (const c of parsedDs.validCodes) pushRawCode(c);
+        }
+    }
+
+    const { validCodes, invalidCodes: dbInvalidCodes } = await validateNiceClassCodes(
+        rawCodes,
+        effectiveSet,
+        { transaction }
+    );
+
+    const allInvalid = [...storedInvalidTokens];
+    const allInvalidSeen = new Set(storedInvalidSeen);
+    for (const inv of dbInvalidCodes) {
+        addUniqueToken(allInvalid, allInvalidSeen, inv);
+    }
+
+    return {
+        ok: allInvalid.length === 0,
+        payload: src,
+        validCodes,
+        invalidCodes: allInvalid,
+        dbInvalidCodes,
+        storedInvalidTokens,
+        wasAutoCleaned: false,
+        errorMessage:
+            allInvalid.length > 0
+                ? `Mã nhóm hàng hóa/dịch vụ không hợp lệ hoặc không tồn tại trong danh mục: ${allInvalid.join(", ")} (vui lòng kiểm tra lại, chỉ nhập các mã nhóm 1–45 phân tách bằng dấu phẩy).`
+                : null,
+    };
+};
+
+const findInvalidSpdvItems = async (items = [], { validSpdvSet = null, transaction = null } = {}) => {
+    const effectiveSet = await loadValidSpdvSet(validSpdvSet, transaction);
+    const invalidItems = [];
+    for (const item of items || []) {
+        const payload = parseJsonSafe(item?.normalizedPayloadJson) || {};
+        const check = await inspectAndSanitizeItemSpdv(payload, {
+            validSpdvSet: effectiveSet,
+            transaction,
+            sanitize: false,
+        });
+        if (!check.ok) {
+            invalidItems.push({
+                id: item?.id ?? null,
+                dongSo: item?.dongSo ?? null,
+                soDon: item?.soDon || payload.soDon || null,
+                invalidCodes: check.invalidCodes,
+            });
+        }
+    }
+    return invalidItems;
+};
+
+const formatInvalidSpdvMessage = (invalidItems = [], actionLabel = "trình phê duyệt") => {
+    const sample = invalidItems
+        .slice(0, 5)
+        .map(
+            (b) =>
+                `dòng ${b.dongSo ?? "?"}${b.soDon ? ` (${b.soDon})` : ""}: ${b.invalidCodes.join(", ")}`
+        )
+        .join("; ");
+    const suffix = invalidItems.length > 5 ? ` và ${invalidItems.length - 5} dòng khác` : "";
+    return `Còn ${invalidItems.length} dòng có mã nhóm SP/DV không hợp lệ hoặc không tồn tại trong danh mục (${sample}${suffix}). Vui lòng sửa lại ở Bước 4 trước khi ${actionLabel}.`;
+};
+
 const evaluateItemMatch = async ({
     nguonDuLieu,
     raw = {},
@@ -933,9 +1250,26 @@ const evaluateItemMatch = async ({
         transaction,
     });
 
+    const hardErrors = [...rowErrors];
     const warnings = [...rowErrors];
     let hasHardError = rowErrors.length > 0;
     let hasConflict = false;
+
+    const spdvCheck = await inspectAndSanitizeItemSpdv(normalized, {
+        validSpdvSet: context?.validSpdvSet,
+        transaction,
+        sanitize: false,
+    });
+    if (!spdvCheck.ok) {
+        hasHardError = true;
+        const alreadyReportedParserSpdvError =
+            spdvCheck.dbInvalidCodes.length === 0 &&
+            hardErrors.some((msg) => /^Mã nhóm hàng hóa\/dịch vụ không hợp lệ:/i.test(String(msg || "")));
+        if (!alreadyReportedParserSpdvError && spdvCheck.errorMessage) {
+            hardErrors.push(spdvCheck.errorMessage);
+            warnings.push(spdvCheck.errorMessage);
+        }
+    }
 
     const parserNote = cleanStr(raw.luuYTraSoat ?? normalized.luuYTraSoat);
     if (parserNote) {
@@ -1118,7 +1452,7 @@ const evaluateItemMatch = async ({
         matchStatus,
         selectedForApply,
         luuYTraSoat: dedupedWarnings.length > 0 ? dedupedWarnings.join(" | ") : null,
-        loiChiTiet: hasHardError ? rowErrors.join(" | ") : null,
+        loiChiTiet: hasHardError ? [...new Set(hardErrors.filter(Boolean))].join(" | ") : null,
         expectedUpdatedAt: primaryForLock ? expectedUpdatedAt : null,
         currentDbSnapshotJson: snapshotWithPreview,
     };
@@ -1779,6 +2113,8 @@ const applyReviewPatchAndReevaluateItem = async ({
 
     const fieldChanges = {};
     let payloadEdited = false;
+    let effectiveValidSpdvSet = context?.validSpdvSet instanceof Set ? context.validSpdvSet : null;
+    const prevWasRowError = item.matchStatus === "ROW_ERROR" || item.trangThaiDoiSoat === "LOI";
     const effectiveReason = lyDoHieuChinh !== undefined ? lyDoHieuChinh : defaultLyDoHieuChinh;
 
     if (normalizedPayloadJson !== undefined) {
@@ -1789,10 +2125,24 @@ const applyReviewPatchAndReevaluateItem = async ({
         ) {
             return { error: { status: 400, message: "Dữ liệu chỉnh sửa gửi lên không hợp lệ." } };
         }
-        const nextPayload = buildNextNormalizedPayload(item.normalizedPayloadJson, normalizedPayloadJson, {
+        const prevPayload = parseJsonSafe(item.normalizedPayloadJson) || {};
+        let nextPayload = buildNextNormalizedPayload(prevPayload, normalizedPayloadJson, {
             mergePayload,
         });
-        const payloadDiff = computePayloadDiffSummary(item.normalizedPayloadJson || {}, nextPayload);
+        const preSanitizeDiff = computePayloadDiffSummary(prevPayload, nextPayload);
+        const spdvChanged = Object.keys(preSanitizeDiff).some((k) => SPDV_PAYLOAD_KEYS.has(k));
+        if (spdvChanged) {
+            effectiveValidSpdvSet = await loadValidSpdvSet(effectiveValidSpdvSet, transaction);
+            const spdvRes = await inspectAndSanitizeItemSpdv(nextPayload, {
+                validSpdvSet: effectiveValidSpdvSet,
+                transaction,
+                sanitize: true,
+                prevPayload,
+                changedFields: preSanitizeDiff,
+            });
+            nextPayload = { ...spdvRes.payload };
+        }
+        const payloadDiff = computePayloadDiffSummary(prevPayload, nextPayload);
         const changedKeys = Object.keys(payloadDiff);
         if (changedKeys.length > 0) {
             payloadEdited = true;
@@ -1859,9 +2209,10 @@ const applyReviewPatchAndReevaluateItem = async ({
                 ? undefined
                 : item.hanhDongDuKien;
         const selectedForReEval =
-            payloadEdited && selectedForApply === undefined && item.hanhDongDuKien === "BO_QUA"
+            payloadEdited && selectedForApply === undefined && (item.hanhDongDuKien === "BO_QUA" || prevWasRowError)
                 ? undefined
                 : item.selectedForApply;
+        const evalContext = context || (effectiveValidSpdvSet ? { validSpdvSet: effectiveValidSpdvSet } : null);
         const reEval = await evaluateItemMatch({
             nguonDuLieu: batch.nguonDuLieu,
             raw: {
@@ -1873,7 +2224,7 @@ const applyReviewPatchAndReevaluateItem = async ({
             rowErrors: [],
             forcedMaDonDangKy: item.maDonDangKyMatched,
             forcedIdGCN: item.idGCNMatched,
-            context,
+            context: evalContext,
             previewState,
             transaction,
         });
@@ -1894,6 +2245,12 @@ const applyReviewPatchAndReevaluateItem = async ({
         }
         if (luuYTraSoat === undefined) {
             item.luuYTraSoat = reEval.luuYTraSoat;
+        }
+        if (reEval.matchStatus === "ROW_ERROR") {
+            item.selectedForApply = false;
+            if (trangThaiDoiSoat === undefined || trangThaiDoiSoat !== "TU_CHOI") {
+                item.trangThaiDoiSoat = "LOI";
+            }
         }
     }
 
@@ -2442,6 +2799,17 @@ export const submitAutoFillBatch = async (req, res) => {
 
         // Refresh nhẹ expectedUpdatedAt & snapshot DB tại thời điểm khóa snapshot (dùng context preload tránh N+1)
         const submitContext = await buildBatchResolutionContext(selectedItems, { transaction: t });
+        const invalidSpdvItems = await findInvalidSpdvItems(selectedItems, {
+            validSpdvSet: submitContext.validSpdvSet,
+            transaction: t,
+        });
+        if (invalidSpdvItems.length > 0) {
+            await t.rollback();
+            return res.status(400).json({
+                message: formatInvalidSpdvMessage(invalidSpdvItems, "trình phê duyệt"),
+                invalidSpdvItems,
+            });
+        }
         const submitPreviewState = createApplyTxState();
         for (const item of selectedItems) {
             const matchedDon = item.maDonDangKyMatched
@@ -3208,6 +3576,15 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
             }
 
             preContext = await buildBatchResolutionContext(activePreItems);
+            const preInvalidSpdv = await findInvalidSpdvItems(activePreItems, {
+                validSpdvSet: preContext.validSpdvSet,
+            });
+            if (preInvalidSpdv.length > 0) {
+                return res.status(400).json({
+                    message: formatInvalidSpdvMessage(preInvalidSpdv, "phê duyệt/cập nhật"),
+                    invalidSpdvItems: preInvalidSpdv,
+                });
+            }
             const downloadTasks = [];
             let skippedExisting = 0;
 
@@ -3369,6 +3746,23 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
             await t.rollback();
             cleanupImages();
             return res.status(400).json({ message: "Không có dòng hợp lệ nào để cập nhật vào hệ thống." });
+        }
+
+        let applyValidSpdvSet = null;
+        if (isImp04Source(batch.nguonDuLieu)) {
+            applyValidSpdvSet = await loadValidSpdvSet(null, t);
+            const applyInvalidSpdv = await findInvalidSpdvItems(
+                items.filter((i) => i.hanhDongDuKien !== "BO_QUA"),
+                { validSpdvSet: applyValidSpdvSet, transaction: t }
+            );
+            if (applyInvalidSpdv.length > 0) {
+                await t.rollback();
+                cleanupImages();
+                return res.status(400).json({
+                    message: formatInvalidSpdvMessage(applyInvalidSpdv, "phê duyệt/cập nhật"),
+                    invalidSpdvItems: applyInvalidSpdv,
+                });
+            }
         }
 
         const actor = req.user?.maNhanSu || "SYSTEM";
@@ -3734,6 +4128,7 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
                         spdvDetails: payload.spdvDetails,
                         isAutoImport: true,
                         replaceAll: true,
+                        validSpdvSet: applyValidSpdvSet,
                         transaction: t,
                     });
                     if (Array.isArray(payload.quyenUuTiens)) {
@@ -4027,6 +4422,7 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
                     isAutoImport: true,
                     replaceAll: overrideMode,
                     fillEmptyOnly: !overrideMode,
+                    validSpdvSet: applyValidSpdvSet,
                     transaction: t,
                 });
                 if (Array.isArray(payload.quyenUuTiens)) {
