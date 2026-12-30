@@ -10,20 +10,42 @@ import {
     getAutoFillBatchAuditLogs,
     getAutoFillBatchDetail,
     getAutoFillBatches,
+    getAutoFillSettings,
     rejectAutoFillBatch,
     reviewAutoFillItem,
     reviseAutoFillBatch,
     submitAutoFillBatch,
+    updateAutoFillSettings,
 } from "../controllers/autoFillController.js";
+import { getAutoFillApprovalSetting } from "../utils/autoFillSettingsHelper.js";
 
 const router = express.Router();
 
-const authorizeApplyRoles = (req, res, next) => {
-    const allowed = ["admin", "manager", "ceo"];
-    if (process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true") {
-        allowed.push("staff");
+export const authorizeApplyRoles = async (req, res, next) => {
+    try {
+        const { requireApproval } = await getAutoFillApprovalSetting({ bypassCache: true });
+        if (!requireApproval) {
+            return authorizeRoles("admin", "manager", "ceo", "staff")(req, res, next);
+        }
+
+        const userRole = req.user?.role?.toString().toLowerCase().trim();
+        const allowStaffSelfApprove = process.env.AUTOFILL_ALLOW_STAFF_SELF_APPROVE === "true";
+        if (userRole === "staff" && !allowStaffSelfApprove) {
+            return res.status(403).json({
+                message: "Hệ thống đang bật chế độ phê duyệt. Vui lòng trình phê duyệt để Quản lý duyệt.",
+                code: "APPROVAL_REQUIRED_CHANGED",
+            });
+        }
+
+        const allowed = ["admin", "manager", "ceo"];
+        if (allowStaffSelfApprove) {
+            allowed.push("staff");
+        }
+        return authorizeRoles(...allowed)(req, res, next);
+    } catch (error) {
+        console.error("[AutoFill] authorizeApplyRoles error:", error?.message || error);
+        return res.status(500).json({ message: "Không thể kiểm tra cấu hình phê duyệt AutoFill." });
     }
-    return authorizeRoles(...allowed)(req, res, next);
 };
 
 // Hỗ trợ cả JSON lẫn multipart/form-data (file Excel/CSV/PDF)
@@ -52,6 +74,48 @@ const optionalMultipartFile = (req, res, next) => {
         return res.status(400).json({ message: "Không thể đọc dữ liệu tải lên. Vui lòng thử lại." });
     });
 };
+
+/**
+ * @swagger
+ * /autofill/settings:
+ *   get:
+ *     summary: Lấy cấu hình bật/tắt phê duyệt của module AutoFill
+ *     tags: [AutoFill]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Cấu hình hiện tại của AutoFill
+ */
+router.get(
+    "/autofill/settings",
+    authenticateUser,
+    authorizeRoles("admin", "staff", "manager", "ceo"),
+    getAutoFillSettings
+);
+
+/**
+ * @swagger
+ * /autofill/settings:
+ *   put:
+ *     summary: Cập nhật cấu hình bật/tắt phê duyệt của module AutoFill (chỉ Admin/CEO)
+ *     tags: [AutoFill]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Cập nhật cấu hình thành công
+ *       400:
+ *         description: Giá trị requireApproval không hợp lệ
+ *       403:
+ *         description: Không có quyền thay đổi cấu hình
+ */
+router.put(
+    "/autofill/settings",
+    authenticateUser,
+    authorizeRoles("admin", "ceo"),
+    updateAutoFillSettings
+);
 
 /**
  * @swagger

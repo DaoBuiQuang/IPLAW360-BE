@@ -1,7 +1,7 @@
 import xlsx from "xlsx";
 import dayjs from "dayjs";
 import customParseFormat from "dayjs/plugin/customParseFormat.js";
-import { normalizeNiceClassCode } from "./vnTrademarkHelper.js";
+import { normalizeNiceClassCode, parseNiceClassInput } from "./vnTrademarkHelper.js";
 
 dayjs.extend(customParseFormat);
 
@@ -260,6 +260,8 @@ const HEADER_ALIAS_MAP = {
     nhom: "nhomSPDV",
     nhomspdv: "nhomSPDV",
     nhom_spdv: "nhomSPDV",
+    dsnhomspdv: "nhomSPDV",
+    ds_nhom_spdv: "nhomSPDV",
     nhom_hang_hoa_dich_vu: "nhomSPDV",
     maspdvlist: "nhomSPDV",
     chi_tiet_nhom: "danhMucChiTietSPDV",
@@ -1047,13 +1049,22 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
             }
 
             if (canonical === "nhomSPDV") {
-                const text = String(cellVal ?? "").trim();
-                if (text) {
-                    const codes = text
-                        .split(/[,;|]+/)
-                        .map((s) => normalizeNiceClassCode(s))
-                        .filter(Boolean);
-                    normalized.maSPDVList = [...new Set(codes)];
+                if (cellVal !== undefined && cellVal !== null && String(cellVal).trim() !== "") {
+                    const parsed = parseNiceClassInput(cellVal);
+                    if (parsed.validCodes.length > 0 || parsed.invalidTokens.length > 0) {
+                        normalized.maSPDVList = parsed.validCodes;
+                        normalized.dsNhomSPDV = parsed.validCodes.join(", ");
+                    }
+                    if (parsed.invalidTokens.length > 0) {
+                        normalized.invalidSPDVTokens = parsed.invalidTokens;
+                        rowErrors.push(
+                            `Mã nhóm hàng hóa/dịch vụ không hợp lệ: ${parsed.invalidTokens.join(", ")} (vui lòng kiểm tra lại, chỉ nhập các mã nhóm 1–45 phân tách bằng dấu phẩy).`
+                        );
+                    } else if (parsed.wasAutoCleaned && parsed.validCodes.length > 0) {
+                        itemWarnings.push(
+                            `Đã tự chuẩn hóa nhóm SP/DV thành: ${parsed.validCodes.join(", ")} (đã tách khoảng trắng/xuống dòng hoặc bỏ trùng).`
+                        );
+                    }
                 }
                 return;
             }
@@ -1235,11 +1246,13 @@ export const parseAutoFillSpreadsheetBuffer = (buffer, { originalName = "", nguo
         }
 
         // Gắn spdvDetails: ưu tiên tách theo ranh giới `[N: ...]`, fallback cũ nếu không có cấu trúc này
+        // Không làm mất invalidSPDVTokens / rowErrors khi nhomSPDV có lỗi
         const groupedSpdv = normalized.danhMucChiTietSPDV
             ? parseGroupedClassDescriptions(normalized.danhMucChiTietSPDV, normalized.maSPDVList || [])
             : null;
         if (groupedSpdv && groupedSpdv.matched) {
             normalized.maSPDVList = groupedSpdv.maSPDVList;
+            normalized.dsNhomSPDV = groupedSpdv.maSPDVList.join(", ");
             normalized.spdvDetails = groupedSpdv.spdvDetails.map((detail, i) => ({
                 ...detail,
                 soLuongSPDV: i === 0 && normalized.soLuongSPDV !== undefined ? normalized.soLuongSPDV : null,
