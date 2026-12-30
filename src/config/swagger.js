@@ -58,7 +58,8 @@ const options = {
       { name: 'Notification', description: 'Thông báo Firebase Cloud Messaging' },
       { name: 'Document', description: 'Quản lý tệp và tài liệu' },
       { name: 'Đại diện SHTT', description: 'Danh mục tổ chức đại diện sở hữu công nghiệp' },
-      { name: 'AutoFill', description: 'Staging đối soát và áp dụng tự động điền đơn (Tờ khai / Công báo / Công văn)' }
+      { name: 'AutoFill', description: 'Staging đối soát và áp dụng tự động điền đơn (Tờ khai / Công báo / Công văn)' },
+      { name: 'SystemImport', description: 'Import hàng loạt Đối tác & Khách hàng (mục Hệ thống)' }
     ],
     components: {
       securitySchemes: {

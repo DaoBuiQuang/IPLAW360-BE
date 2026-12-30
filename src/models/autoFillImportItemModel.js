@@ -48,6 +48,14 @@ export const AutoFillImportItem = sequelize.define("AutoFillImportItem", {
         type: DataTypes.INTEGER,
         allowNull: true,
     },
+    targetEntityId: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    targetEntityCode: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+    },
     hanhDongDuKien: {
         type: DataTypes.STRING(30),
         allowNull: false,
