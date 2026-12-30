@@ -78,8 +78,6 @@ const PARTNER_HEADER_ALIASES = {
     mo_ta: "moTa",
     description: "moTa",
     desc: "moTa",
-    title: "moTa",
-    chuc_danh: "moTa",
     // ghiChu
     ghichu: "ghiChu",
     ghi_chu: "ghiChu",
@@ -191,8 +189,6 @@ const CUSTOMER_HEADER_ALIASES = {
     mo_ta: "moTa",
     description: "moTa",
     desc: "moTa",
-    title: "moTa",
-    chuc_danh: "moTa",
     // ghiChu
     ghichu: "ghiChu",
     ghi_chu: "ghiChu",
@@ -226,6 +222,131 @@ const CUSTOMER_HEADER_ALIASES = {
     client_group: "idNhomKhachHang",
     customer_group: "idNhomKhachHang",
     group: "idNhomKhachHang",
+};
+
+const CUSTOMER_AUX_HEADER_ALIASES = {
+    title: "title",
+    chuc_danh: "title",
+    chuc_vu: "title",
+    type_of_ip: "typeOfIp",
+    loai_ip: "typeOfIp",
+    ip_type: "typeOfIp",
+    year: "year",
+    nam: "year",
+    first_instruction: "firstInstruction",
+    ngay_chi_thi_dau_tien: "firstInstruction",
+    chi_thi_dau_tien: "firstInstruction",
+};
+
+const DIRTY_PARTNER_VALUES = new Set(["n/a", "x", "2026"]);
+const EMAIL_EXTRACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const DOI_THANH_RE = /[đd][ổo]i\s+th[àa]nh/i;
+const DATE_LIKE_RE =
+    /^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}[-/\s]+[A-Za-z]{3,9}[-/\s]+\d{2,4}|[A-Za-z]{3,9}[-/\s]+\d{4}|\d{4})$/;
+
+const isDateLikeValue = (val) => {
+    const s = cleanStr(val);
+    if (!s) return false;
+    return DATE_LIKE_RE.test(s);
+};
+
+const appendCustomerNote = (payload, text) => {
+    const note = cleanStr(text);
+    if (!note) return;
+    const cur = cleanStr(payload.ghiChu);
+    if (!cur) {
+        payload.ghiChu = note;
+        return;
+    }
+    if (cur.toLowerCase().includes(note.toLowerCase())) return;
+    payload.ghiChu = `${cur} | ${note}`;
+};
+
+const uniqueEmails = (text) => {
+    const matches = String(text || "").match(EMAIL_EXTRACT_RE) || [];
+    const seen = new Set();
+    const out = [];
+    for (const m of matches) {
+        const lower = m.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        out.push(m);
+    }
+    return out;
+};
+
+const sanitizeCustomerEmail = (rawEmail, payload) => {
+    const raw = cleanStr(rawEmail);
+    if (!raw) return null;
+
+    if (DOI_THANH_RE.test(raw)) {
+        const parts = raw.split(DOI_THANH_RE);
+        const afterPart = parts.slice(1).join(" ");
+        const afterEmails = uniqueEmails(afterPart);
+        if (afterEmails.length > 0) {
+            appendCustomerNote(payload, raw);
+            return afterEmails.join("; ");
+        }
+    }
+
+    const found = uniqueEmails(raw);
+    if (found.length === 0) {
+        // Không chứa email hợp lệ nào -> giữ nguyên để adapter bắt ROW_ERROR
+        return raw;
+    }
+
+    const leftover = raw
+        .replace(EMAIL_EXTRACT_RE, " ")
+        .replace(/[<>]/g, " ")
+        .replace(/[\r\n;,/]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    if (leftover && !/^[-–—:()\[\]]*$/.test(leftover)) {
+        appendCustomerNote(payload, `Email gốc: ${leftover}`);
+    }
+
+    return found.join("; ");
+};
+
+const sanitizeCustomerPhone = (rawPhone, payload) => {
+    const raw = cleanStr(rawPhone);
+    if (!raw) return null;
+
+    const hasPhoneLabelOrNote =
+        /^\s*(?:phone|tel|sđt|sdt|dt|call)\b/i.test(raw) ||
+        /\((?=[^)]*[a-zA-Z])[^)]*\)/.test(raw) ||
+        /\b(?:wechat|zalo|whatsapp|viber|skype|ext\.?)\b/i.test(raw);
+
+    if (!hasPhoneLabelOrNote) return raw;
+
+    const notes = [];
+    let working = raw.replace(/^\s*(?:phone|tel|sđt|sdt|dt|call)\s*[:.]?\s*/i, "");
+
+    // Chỉ tách ngoặc có chữ cái (tránh tách mã vùng kiểu (+84))
+    working = working.replace(/\(([^)]*[a-zA-Z][^)]*)\)/g, (full) => {
+        notes.push(full.trim());
+        return " ";
+    });
+
+    // Tách hậu tố ghi chú kiểu "WeChat: abc" / "Zalo xxx"
+    const trailMatch = working.match(/\b((?:wechat|zalo|whatsapp|viber|skype)\b.*)$/i);
+    if (trailMatch) {
+        notes.push(trailMatch[1].trim());
+        working = working.slice(0, trailMatch.index);
+    }
+
+    const cleanedPhone = working.replace(/\s+/g, " ").replace(/^[,;:\s/-]+|[,;:\s/-]+$/g, "").trim();
+    const digitCount = (cleanedPhone.match(/\d/g) || []).length;
+
+    if (digitCount < 6) {
+        return raw;
+    }
+
+    if (notes.length > 0) {
+        appendCustomerNote(payload, `SĐT ghi chú: ${notes.join(" ")}`);
+    }
+    return cleanedPhone;
 };
 
 const PARSER_CONFIGS = {
@@ -272,7 +393,7 @@ const resolveSheetName = (wb, requestedSheetName) => {
     return names[0];
 };
 
-const detectHeaderRow = (matrix, aliases) => {
+const detectHeaderRow = (matrix, aliases, auxAliases = {}) => {
     const maxScan = Math.min(matrix.length, 10);
     let bestRowIdx = 0;
     let bestScore = -1;
@@ -284,6 +405,7 @@ const detectHeaderRow = (matrix, aliases) => {
             const norm = normalizeHeaderKey(cell);
             if (!norm) continue;
             if (aliases[norm]) matchedFields.add(aliases[norm]);
+            else if (auxAliases[norm]) matchedFields.add(`aux:${auxAliases[norm]}`);
         }
         if (matchedFields.size > bestScore) {
             bestScore = matchedFields.size;
@@ -338,7 +460,9 @@ export const parseSystemImportBuffer = (
         throw createSystemImportError(400, `Sheet "${selectedSheetName}" không có dữ liệu.`);
     }
 
-    const headerRowIdx = detectHeaderRow(matrix, config.aliases);
+    const isCustomer = typeKey === "KHACH_HANG";
+    const auxAliases = isCustomer ? CUSTOMER_AUX_HEADER_ALIASES : {};
+    const headerRowIdx = detectHeaderRow(matrix, config.aliases, auxAliases);
     const headerRow = Array.isArray(matrix[headerRowIdx]) ? matrix[headerRowIdx] : [];
 
     // Ưu tiên cột không phải "title" nếu cả "moTa" và "title" đều xuất hiện
@@ -352,6 +476,7 @@ export const parseSystemImportBuffer = (
         if (!rawHeader) continue;
         const normKey = normalizeHeaderKey(rawHeader);
         const mappedField = config.aliases[normKey] || null;
+        const auxField = !mappedField && auxAliases[normKey] ? auxAliases[normKey] : null;
         if (mappedField) {
             mappedFieldSet.add(mappedField);
             recognizedHeaders.push({ colIndex: c, rawHeader, field: mappedField });
@@ -359,11 +484,21 @@ export const parseSystemImportBuffer = (
                 colIndex: c,
                 rawHeader,
                 field: mappedField,
+                auxField: null,
                 isSecondaryAlias: normKey === "title" || normKey === "chuc_danh",
+            });
+        } else if (auxField) {
+            recognizedHeaders.push({ colIndex: c, rawHeader, field: `aux:${auxField}` });
+            columnBindings.push({
+                colIndex: c,
+                rawHeader,
+                field: null,
+                auxField,
+                isSecondaryAlias: false,
             });
         } else {
             unrecognizedHeaders.push(rawHeader);
-            columnBindings.push({ colIndex: c, rawHeader, field: null, isSecondaryAlias: false });
+            columnBindings.push({ colIndex: c, rawHeader, field: null, auxField: null, isSecondaryAlias: false });
         }
     }
 
@@ -391,10 +526,12 @@ export const parseSystemImportBuffer = (
     }
 
     const rows = [];
+    let skippedInvalidRows = 0;
     for (let r = headerRowIdx + 1; r < matrix.length; r++) {
         const cells = Array.isArray(matrix[r]) ? matrix[r] : [];
         const rawExtractedJson = {};
         const normalizedPayloadJson = {};
+        const auxValues = {};
         const primarySetFields = new Set();
         let hasAnyValue = false;
 
@@ -404,7 +541,13 @@ export const parseSystemImportBuffer = (
                 hasAnyValue = true;
                 rawExtractedJson[binding.rawHeader] = val;
             }
-            if (!binding.field || val === null) continue;
+            if (val === null) continue;
+
+            if (binding.auxField) {
+                if (!auxValues[binding.auxField]) auxValues[binding.auxField] = val;
+                continue;
+            }
+            if (!binding.field) continue;
 
             if (binding.isSecondaryAlias) {
                 if (!primarySetFields.has(binding.field) && !normalizedPayloadJson[binding.field]) {
@@ -420,6 +563,86 @@ export const parseSystemImportBuffer = (
 
         if (!hasAnyValue) continue;
 
+        if (isCustomer) {
+            // Bỏ qua dòng rác thiếu cả maKhachHang lẫn tenKhachHang
+            if (!cleanStr(normalizedPayloadJson.maKhachHang) && !cleanStr(normalizedPayloadJson.tenKhachHang)) {
+                skippedInvalidRows += 1;
+                continue;
+            }
+
+            // Cắt hậu tố "(bỏ)" ở maKhachHang
+            if (normalizedPayloadJson.maKhachHang) {
+                const cleanedCode = normalizedPayloadJson.maKhachHang.replace(/\s*\(\s*b[ỏo]\s*\)\s*$/i, "").trim();
+                normalizedPayloadJson.maKhachHang = cleanedCode || normalizedPayloadJson.maKhachHang;
+            }
+
+            // Bỏ giá trị rác của maDoiTac
+            if (normalizedPayloadJson.maDoiTac) {
+                const dtLow = normalizedPayloadJson.maDoiTac.trim().toLowerCase();
+                if (DIRTY_PARTNER_VALUES.has(dtLow)) {
+                    delete normalizedPayloadJson.maDoiTac;
+                }
+            }
+
+            // Gộp Title vào nguoiLienHe (tránh lặp cả 2 chiều)
+            if (auxValues.title) {
+                const curContact = cleanStr(normalizedPayloadJson.nguoiLienHe);
+                if (!curContact) {
+                    normalizedPayloadJson.nguoiLienHe = auxValues.title;
+                } else if (auxValues.title.toLowerCase().includes(curContact.toLowerCase())) {
+                    normalizedPayloadJson.nguoiLienHe = auxValues.title;
+                } else if (!curContact.toLowerCase().includes(auxValues.title.toLowerCase())) {
+                    normalizedPayloadJson.nguoiLienHe = `${curContact} (${auxValues.title})`;
+                }
+            }
+
+            // Xử lý First instruction: ngày -> moTa, text ghi chú -> ghiChu
+            let firstInstructionDate = null;
+            if (auxValues.firstInstruction) {
+                if (isDateLikeValue(auxValues.firstInstruction)) {
+                    firstInstructionDate = auxValues.firstInstruction;
+                } else {
+                    appendCustomerNote(normalizedPayloadJson, auxValues.firstInstruction);
+                }
+            }
+
+            // Tự ghép moTa khi trống
+            if (!cleanStr(normalizedPayloadJson.moTa)) {
+                const descParts = [];
+                if (normalizedPayloadJson.maNhanSu) {
+                    descParts.push(`PIC: ${normalizedPayloadJson.maNhanSu}`);
+                }
+                if (auxValues.typeOfIp) {
+                    descParts.push(`Loại IP: ${auxValues.typeOfIp}`);
+                }
+                if (auxValues.year) {
+                    descParts.push(`Năm: ${auxValues.year}`);
+                }
+                if (firstInstructionDate) {
+                    descParts.push(`First instruction: ${firstInstructionDate}`);
+                }
+                if (descParts.length > 0) {
+                    normalizedPayloadJson.moTa = descParts.join(" | ");
+                }
+            }
+
+            // Làm sạch email
+            if (normalizedPayloadJson.email) {
+                normalizedPayloadJson.email = sanitizeCustomerEmail(
+                    normalizedPayloadJson.email,
+                    normalizedPayloadJson
+                );
+            }
+
+            // Làm sạch SĐT kèm ghi chú (WeChat...)
+            if (normalizedPayloadJson.sdt) {
+                normalizedPayloadJson.sdt = sanitizeCustomerPhone(
+                    normalizedPayloadJson.sdt,
+                    normalizedPayloadJson
+                );
+            }
+        }
+
         rows.push({
             dongSo: r + 1,
             rawExtractedJson,
@@ -432,6 +655,10 @@ export const parseSystemImportBuffer = (
                 `Tệp vượt quá giới hạn tối đa ${MAX_SYSTEM_IMPORT_ROWS.toLocaleString("vi-VN")} dòng dữ liệu/lô. Vui lòng tách nhỏ tệp để nhập.`
             );
         }
+    }
+
+    if (isCustomer) {
+        headerValidationJson.skippedInvalidRows = skippedInvalidRows;
     }
 
     return {

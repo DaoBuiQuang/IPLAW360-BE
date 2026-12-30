@@ -573,6 +573,58 @@ const appendUnresolvedNotes = (notes = [], unresolvedRefs = {}) => {
     return out;
 };
 
+const suggestUniqueCustomerCode = (baseCode, context, fileCodeCounts = new Map()) => {
+    if (!context.reservedSuggestedCodes) {
+        context.reservedSuggestedCodes = new Set();
+    }
+    const reserved = context.reservedSuggestedCodes;
+    const isTaken = (candidate) => {
+        const key = normalizeCodeKey(candidate);
+        if (!key) return true;
+        return (
+            context.activeByCode.has(key) ||
+            context.deletedByCode.has(key) ||
+            (fileCodeCounts.get(key) || 0) > 0 ||
+            reserved.has(key)
+        );
+    };
+
+    for (let i = 0; i < 26; i++) {
+        const suffix = String.fromCharCode(97 + i); // a..z
+        const candidate = `${baseCode}${suffix}`;
+        if (!isTaken(candidate)) {
+            reserved.add(normalizeCodeKey(candidate));
+            return candidate;
+        }
+    }
+
+    const prefixMatch = String(baseCode || "").match(/^([A-Za-z]+)(\d+)$/);
+    if (prefixMatch) {
+        const prefix = prefixMatch[1];
+        const width = prefixMatch[2].length;
+        let num = Number.parseInt(prefixMatch[2], 10) + 1;
+        while (num < 1000000) {
+            const candidate = `${prefix}${String(num).padStart(width, "0")}`;
+            if (!isTaken(candidate)) {
+                reserved.add(normalizeCodeKey(candidate));
+                return candidate;
+            }
+            num += 1;
+        }
+    }
+
+    let idx = 1;
+    while (idx < 10000) {
+        const candidate = `${baseCode}_${idx}`;
+        if (!isTaken(candidate)) {
+            reserved.add(normalizeCodeKey(candidate));
+            return candidate;
+        }
+        idx += 1;
+    }
+    return `${baseCode}_${Date.now()}`;
+};
+
 const attachUnresolved = (diffJson, unresolvedRefs) => {
     const base = diffJson || {
         fields: [],
@@ -908,42 +960,7 @@ export const customerImportAdapter = {
             };
         }
 
-        // 1. Trùng mã ngay trong file upload
-        if (codeKey && (fileCodeCounts.get(codeKey) || 0) > 1) {
-            const activeMatches = context.activeByCode.get(codeKey) || [];
-            const firstMatch = activeMatches[0] || null;
-            return {
-                targetEntityId: firstMatch?.id || null,
-                targetEntityCode: firstMatch?.maKhachHang || maKhachHang,
-                matchStatus: "MATCH_CONFLICT",
-                trangThaiDoiSoat: "CAN_TRA_SOAT",
-                hanhDongDuKien: "BO_QUA",
-                selectedForApply: false,
-                expectedUpdatedAt: firstMatch?.updatedAt || null,
-                currentDbSnapshotJson: buildCustomerSnapshot(firstMatch, {
-                    conflictReason: "DUPLICATE_IN_FILE",
-                    candidates: activeMatches.slice(0, 3).map((c) => formatCustomerCandidate(c, 100)),
-                }),
-                diffJson: attachUnresolved(
-                    {
-                        fields: [],
-                        fillEmptyFields: [],
-                        valueDiffFields: [],
-                        hasChanges: false,
-                        selectedOverwriteFields: resolvedOverwrite,
-                    },
-                    unresolvedRefs
-                ),
-                normalizedPayloadJson: normalized,
-                loiChiTiet: null,
-                luuYTraSoat: [
-                    `Mã khách hàng "${maKhachHang}" bị trùng ${fileCodeCounts.get(codeKey)} lần ngay trong tệp tải lên.`,
-                    ...finalNotes,
-                ].join(" "),
-            };
-        }
-
-        const buildMatchedResult = (existing) => {
+        const buildMatchedResult = (existing, extraNote = null) => {
             const diffJson = attachUnresolved(
                 computeEntityFieldDiffs({
                     dbRecord: existing,
@@ -955,6 +972,7 @@ export const customerImportAdapter = {
                 }),
                 unresolvedRefs
             );
+            const mergedNotes = extraNote ? [extraNote, ...finalNotes] : finalNotes;
             if (!diffJson.hasChanges) {
                 return {
                     targetEntityId: existing.id,
@@ -969,8 +987,8 @@ export const customerImportAdapter = {
                     normalizedPayloadJson: normalized,
                     loiChiTiet: null,
                     luuYTraSoat:
-                        finalNotes.length > 0
-                            ? finalNotes.join(" ")
+                        mergedNotes.length > 0
+                            ? mergedNotes.join(" ")
                             : "Dữ liệu trùng khớp hoàn toàn với hệ thống.",
                 };
             }
@@ -990,13 +1008,76 @@ export const customerImportAdapter = {
                 diffJson,
                 normalizedPayloadJson: normalized,
                 loiChiTiet: null,
-                luuYTraSoat: finalNotes.length > 0 ? finalNotes.join(" ") : null,
+                luuYTraSoat: mergedNotes.length > 0 ? mergedNotes.join(" ") : null,
             };
         };
 
-        // 2. User chọn trực tiếp khách hàng đích hợp lệ (forcedTargetEntityId)
+        // 0. User chọn trực tiếp khách hàng đích hợp lệ (forcedTargetEntityId)
         if (forcedTarget) {
             return buildMatchedResult(forcedTarget);
+        }
+
+        // 1. Trùng mã ngay trong file upload — xử lý thông minh 3 bước ưu tiên
+        if (codeKey && (fileCodeCounts.get(codeKey) || 0) > 1) {
+            const activeMatches = context.activeByCode.get(codeKey) || [];
+
+            // Bước 1: Khớp đúng DB theo cùng mã + tên tương đồng >= 70%
+            const sameCodeNameMatches = activeMatches.filter(
+                (db) => computeCompanyNameSimilarity(tenKhachHang, db.tenKhachHang) >= 70
+            );
+            if (sameCodeNameMatches.length === 1) {
+                return buildMatchedResult(
+                    sameCodeNameMatches[0],
+                    "Tệp có dòng khác trùng mã nhưng dòng này khớp đúng tên trên hệ thống."
+                );
+            }
+
+            // Bước 2: Tự ghép nếu tên đã tồn tại duy nhất ở một mã khác trên DB
+            const dupNormName = normalizeCompanyName(tenKhachHang);
+            const crossCodeMatches = dupNormName ? (context.activeByNormName.get(dupNormName) || []) : [];
+            if (crossCodeMatches.length === 1) {
+                const matched = crossCodeMatches[0];
+                const originalCode = maKhachHang;
+                normalized.maKhachHang = matched.maKhachHang;
+                return buildMatchedResult(
+                    matched,
+                    `Tệp ghi trùng mã "${originalCode}" — đã tự ghép sang "${matched.maKhachHang}" trên hệ thống.`
+                );
+            }
+
+            // Bước 3: Chưa có trên DB (hoặc mơ hồ nhiều KH) -> MATCH_CONFLICT + suggestedNewCode
+            const firstMatch = activeMatches[0] || null;
+            const suggestedNewCode = suggestUniqueCustomerCode(maKhachHang, context, fileCodeCounts);
+            return {
+                targetEntityId: null,
+                targetEntityCode: maKhachHang,
+                matchStatus: "MATCH_CONFLICT",
+                trangThaiDoiSoat: "CAN_TRA_SOAT",
+                hanhDongDuKien: "BO_QUA",
+                selectedForApply: false,
+                expectedUpdatedAt: null,
+                currentDbSnapshotJson: buildCustomerSnapshot(firstMatch, {
+                    conflictReason: "DUPLICATE_IN_FILE",
+                    suggestedNewCode,
+                    candidates: activeMatches.slice(0, 3).map((c) => formatCustomerCandidate(c, 100)),
+                }),
+                diffJson: attachUnresolved(
+                    {
+                        fields: [],
+                        fillEmptyFields: [],
+                        valueDiffFields: [],
+                        hasChanges: false,
+                        selectedOverwriteFields: resolvedOverwrite,
+                    },
+                    unresolvedRefs
+                ),
+                normalizedPayloadJson: normalized,
+                loiChiTiet: null,
+                luuYTraSoat: [
+                    `Mã ${maKhachHang} bị trùng trong tệp và chưa khớp KH nào — gợi ý tách mã mới: ${suggestedNewCode}.`,
+                    ...finalNotes,
+                ].join(" "),
+            };
         }
 
         // 3. Khớp mã ở bản ghi đang hoạt động (activeByCode)
