@@ -59,6 +59,7 @@ import hopDongLiXang_GCN_KHRouter from "./src/routers/hopDongLiXang_GCN_KHRouter
 import traineeRequestRouter from "./src/routers/traineeRequestRouter.js";
 import daiDienSHTTRouter from "./src/routers/daiDienSHTTRouter.js";
 import autoFillRouter from "./src/routers/autoFillRouter.js";
+import systemImportRouter from "./src/routers/systemImportRouter.js";
 import { getCambodiaAlertsSummary, runCambodiaDeadlineMaintenance } from "./src/services/cambodiaDeadlineCron.js";
 import { swaggerUi, swaggerSpec } from "./src/config/swagger.js";
 
@@ -140,6 +141,9 @@ app.use("/api", donCapLai_GCN_NhanHieu_VNRouter);
 app.use("/api", traineeRequestRouter);
 app.use("/api", daiDienSHTTRouter);
 app.use("/api", autoFillRouter);
+if (process.env.ENABLE_SYSTEM_IMPORT !== "false") {
+  app.use("/api", systemImportRouter);
+}
 
 const PORT = process.env.PORT || 3000;
 const getLocalIp = () => {

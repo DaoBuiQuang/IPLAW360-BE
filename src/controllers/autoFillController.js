@@ -74,6 +74,12 @@ import {
     updateAutoFillApprovalSetting,
 } from "../utils/autoFillSettingsHelper.js";
 
+export const SYSTEM_IMPORT_OBJECT_TYPES = ["DOI_TAC", "KHACH_HANG"];
+const SYSTEM_IMPORT_REDIRECT_MESSAGE =
+    "Lô dữ liệu này thuộc module Import Hệ thống (Đối tác / Khách hàng). Vui lòng thao tác qua /api/system-import/*.";
+const isSystemImportBatch = (batch) =>
+    SYSTEM_IMPORT_OBJECT_TYPES.includes(String(batch?.loaiDoiTuong || "").trim().toUpperCase());
+
 const VALID_NGUON_DU_LIEU = new Set([
     "TO_KHAI_EFILING",
     "TO_KHAI_CU",
@@ -325,7 +331,7 @@ const toEpochSeconds = (dt) => {
  * - Luôn log chi tiết lỗi ra server.
  * - Tuyệt đối không trả trực tiếp thông báo Sequelize/SQL (tên DB, bảng, constraint) ra client.
  */
-const resolveSafeErrorResponse = (error, context = "") => {
+export const resolveSafeErrorResponse = (error, context = "") => {
     console.error(`[AutoFill]${context ? ` [${context}]` : ""} Error:`, error);
 
     if (error instanceof BusinessValidationError || (Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode < 500)) {
@@ -1890,12 +1896,23 @@ export const createAutoFillBatch = async (req, res) => {
 
 export const getAutoFillBatches = async (req, res) => {
     try {
-        const { nguonDuLieu, loaiImportCode, trangThaiBatch, searchText, pageIndex = 1, pageSize = 20 } = req.query || {};
+        const { nguonDuLieu, loaiImportCode, loaiDoiTuong, trangThaiBatch, searchText, pageIndex = 1, pageSize = 20 } = req.query || {};
         const page = Math.max(1, parseInt(pageIndex, 10) || 1);
         const size = Math.min(Math.max(1, parseInt(pageSize, 10) || 20), 100);
         const offset = (page - 1) * size;
 
         const where = {};
+        if (cleanStr(loaiDoiTuong)) {
+            const requestedType = cleanStr(loaiDoiTuong).toUpperCase();
+            if (SYSTEM_IMPORT_OBJECT_TYPES.includes(requestedType)) {
+                return res.status(400).json({
+                    message: "Loại đối tượng Đối tác / Khách hàng thuộc module Import Hệ thống. Vui lòng gọi /api/system-import/batches.",
+                });
+            }
+            where.loaiDoiTuong = requestedType;
+        } else {
+            where.loaiDoiTuong = { [Op.notIn]: SYSTEM_IMPORT_OBJECT_TYPES };
+        }
         if (cleanStr(nguonDuLieu)) where.nguonDuLieu = cleanStr(nguonDuLieu).toUpperCase();
         if (cleanStr(loaiImportCode)) where.loaiImportCode = cleanStr(loaiImportCode).toUpperCase();
         if (cleanStr(trangThaiBatch)) where.trangThaiBatch = cleanStr(trangThaiBatch).toUpperCase();
@@ -1940,6 +1957,9 @@ export const getAutoFillBatchDetail = async (req, res) => {
         if (!batch) {
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
+        if (isSystemImportBatch(batch)) {
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
+        }
 
         const itemWhere = { idBatch: batch.id };
         if (cleanStr(trangThaiDoiSoat)) {
@@ -1983,6 +2003,9 @@ const lockEditableBatchForReview = async (batchId, transaction) => {
     });
     if (!batch) {
         return { error: { status: 404, message: "Không tìm thấy lô nhập liệu này." } };
+    }
+    if (isSystemImportBatch(batch)) {
+        return { error: { status: 400, message: SYSTEM_IMPORT_REDIRECT_MESSAGE } };
     }
     if (batch.snapshotLockedAt || LOCKED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
         return {
@@ -2660,18 +2683,30 @@ export const getAutoFillSettings = async (req, res) => {
     try {
         const setting = await getAutoFillApprovalSetting({ bypassCache: false });
         const role = String(req.user?.role || "").trim().toLowerCase();
-        const pendingApprovalCount =
-            role === "admin" || role === "ceo"
-                ? await AutoFillImportBatch.count({
-                      where: { trangThaiBatch: "CHO_PHE_DUYET" },
-                  })
-                : 0;
+        const isApprover = role === "admin" || role === "ceo";
+        const [pendingApprovalCount, pendingSystemApprovalCount] = isApprover
+            ? await Promise.all([
+                  AutoFillImportBatch.count({
+                      where: {
+                          trangThaiBatch: "CHO_PHE_DUYET",
+                          loaiDoiTuong: { [Op.notIn]: SYSTEM_IMPORT_OBJECT_TYPES },
+                      },
+                  }),
+                  AutoFillImportBatch.count({
+                      where: {
+                          trangThaiBatch: "CHO_PHE_DUYET",
+                          loaiDoiTuong: { [Op.in]: SYSTEM_IMPORT_OBJECT_TYPES },
+                      },
+                  }),
+              ])
+            : [0, 0];
 
         return res.status(200).json({
             requireApproval: setting.requireApproval,
             updatedAt: setting.updatedAt,
             updatedBy: setting.updatedBy,
             pendingApprovalCount,
+            pendingSystemApprovalCount,
         });
     } catch (error) {
         const safeErr = resolveSafeErrorResponse(error, "getAutoFillSettings");
@@ -2693,10 +2728,22 @@ export const updateAutoFillSettings = async (req, res) => {
             actorMaNhanSu: req.user?.maNhanSu || null,
             transaction: t,
         });
-        const pendingApprovalCount = await AutoFillImportBatch.count({
-            where: { trangThaiBatch: "CHO_PHE_DUYET" },
-            transaction: t,
-        });
+        const [pendingApprovalCount, pendingSystemApprovalCount] = await Promise.all([
+            AutoFillImportBatch.count({
+                where: {
+                    trangThaiBatch: "CHO_PHE_DUYET",
+                    loaiDoiTuong: { [Op.notIn]: SYSTEM_IMPORT_OBJECT_TYPES },
+                },
+                transaction: t,
+            }),
+            AutoFillImportBatch.count({
+                where: {
+                    trangThaiBatch: "CHO_PHE_DUYET",
+                    loaiDoiTuong: { [Op.in]: SYSTEM_IMPORT_OBJECT_TYPES },
+                },
+                transaction: t,
+            }),
+        ]);
         await t.commit();
 
         return res.status(200).json({
@@ -2708,6 +2755,7 @@ export const updateAutoFillSettings = async (req, res) => {
                 updatedAt: updated.updatedAt,
                 updatedBy: updated.updatedBy,
                 pendingApprovalCount,
+                pendingSystemApprovalCount,
             },
         });
     } catch (error) {
@@ -2741,6 +2789,10 @@ export const submitAutoFillBatch = async (req, res) => {
         if (!batch) {
             await t.rollback();
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        if (isSystemImportBatch(batch)) {
+            await t.rollback();
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
         }
 
         if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
@@ -2930,6 +2982,10 @@ export const rejectAutoFillBatch = async (req, res) => {
             await t.rollback();
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
+        if (isSystemImportBatch(batch)) {
+            await t.rollback();
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
+        }
 
         if (batch.trangThaiBatch !== "CHO_PHE_DUYET") {
             await t.rollback();
@@ -2979,6 +3035,10 @@ export const reviseAutoFillBatch = async (req, res) => {
         if (!batch) {
             await t.rollback();
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        if (isSystemImportBatch(batch)) {
+            await t.rollback();
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
         }
 
         if (FINALIZED_BATCH_STATUSES.has(batch.trangThaiBatch)) {
@@ -3040,9 +3100,12 @@ export const reviseAutoFillBatch = async (req, res) => {
 export const getAutoFillBatchAuditLogs = async (req, res) => {
     try {
         const { id } = req.params;
-        const batch = await AutoFillImportBatch.findByPk(id, { attributes: ["id", "maBatch"] });
+        const batch = await AutoFillImportBatch.findByPk(id, { attributes: ["id", "maBatch", "loaiDoiTuong"] });
         if (!batch) {
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        if (isSystemImportBatch(batch)) {
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
         }
 
         const logs = await AutoFillAuditLog.findAll({
@@ -3077,6 +3140,10 @@ export const deleteAutoFillBatch = async (req, res) => {
         if (!batch) {
             await t.rollback();
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        if (isSystemImportBatch(batch)) {
+            await t.rollback();
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
         }
 
         const statusUpper = String(batch.trangThaiBatch || "").toUpperCase();
@@ -3512,6 +3579,9 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
         if (!preBatch) {
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
         }
+        if (isSystemImportBatch(preBatch)) {
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
+        }
         batchSnapshotForLog = { id: preBatch.id, revision: preBatch.revision || 1 };
 
         if (FINALIZED_BATCH_STATUSES.has(preBatch.trangThaiBatch)) {
@@ -3656,6 +3726,11 @@ export const applyAutoFillBatchWithDeps = async (req, res, deps = {}) => {
             await t.rollback();
             cleanupImages();
             return res.status(404).json({ message: "Không tìm thấy lô nhập liệu này." });
+        }
+        if (isSystemImportBatch(batch)) {
+            await t.rollback();
+            cleanupImages();
+            return res.status(400).json({ message: SYSTEM_IMPORT_REDIRECT_MESSAGE });
         }
         batchSnapshotForLog = { id: batch.id, revision: batch.revision || 1 };
 
